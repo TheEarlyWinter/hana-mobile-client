@@ -14,11 +14,9 @@
 
 ---
 
-Hana 的手机端：一个**同源网关**、一套**自己写的移动前端**、一个**极薄的 Android WebView 壳**。后端仍然是官方 `hana-server`，作者那行代码一行没改。
+后端仍然是官方 `hana-server`，源码一行未改。手机上打开就是一个完整的移动端聊天界面——会话列表、流式回复、卡片、文件、闲聊、语音通话、归档都在；但它不是官方 App 的移植，是重新实现的。
 
-手机上打开就是一个正常的聊天界面——会话列表、流式回复、卡片、文件、闲聊、归档都在；但它不是官方 App 的移植，是重新实现的。
-
-实时思考条已接入五种像素花，绘制与播放独立于聊天事件。后台完成通知也已接入；部分系统仍需开启应用专属后台许可，常驻前台服务不能保证免于冻结。已完成的能力、已知缺口与未做真机验收的部分，都写在本文末尾的「边界」一节。
+实时思考条已接入五种像素花，绘制与播放独立于聊天事件。后台完成通知与语音通话保活也已接入；部分系统仍需开启应用专属后台许可，常驻前台服务不能保证免于冻结。
 
 ```
 手机 / 浏览器
@@ -33,7 +31,7 @@ Hana 的手机端：一个**同源网关**、一套**自己写的移动前端**�
 │  hana-server（官方）     │  源码未改
 └─────────────────────────┘
 
-Android 壳（WebView）──> 连接 / 返回 / 文件选择与下载 / 通知 / 文字分享 / 图片保存 / 系统主题
+Android 壳（WebView）──> 接入方式 / 返回键 / 文件选择与下载 / 通知 / 文字与文件分享 / 图片保存 / 系统主题 / 语音通话保活
 ```
 
 ## 让你的 AI Agent 一键部署
@@ -92,7 +90,7 @@ Android 壳（WebView）──> 连接 / 返回 / 文件选择与下载 / 通知
 | 目录 | 是什么 |
 |---|---|
 | `gateway/` | 网关：静态托管、API 反代、WebSocket 中继、卡片托管、边界策略 |
-| `web/` | 原生 ES 模块前端，`app.js` 负责装配；构建产物在 `web/dist/`（不进仓库） |
+| `web/` | 137 个原生 ES 模块 + 37 份样式表，`app.js` 负责装配；构建产物在 `web/dist/`（不进仓库） |
 | `web/features/` | 按功能拆出来的部件（闲聊、搜索、归档），注册表负责顺序与销毁 |
 | `android/` | 壳：`MainActivity.java` + 手写构建脚本（aapt2 + javac + d8，无 Gradle） |
 | `scripts/` | 全量测试 runner、前端打包、发版脚本、真机调试工具 |
@@ -113,6 +111,16 @@ npm run build:watch  # 开发时自动重建
 
 产物名带内容哈希（`app.<8hex>.js` / `app.<8hex>.css`、`chunk-*.js` + `manifest.json`），首页在响应时按清单注入真名。重模块（文件预览、会话导出、治理面板等）已通过动态 `import()` 拆成按需分块；构建期还会为 `>= 1024B` 的产物预生成 `.br` / `.gz`，由网关按 `Accept-Encoding` 协商发送。哈希产物发 `immutable` 长缓存，页面本身 `no-store`，所以**改代码下次打开就是新的，没改的 bundle 一条请求都不发**（真机实测：第二次冷启动 `/dist/` 请求 0 条）。
 
+## 你需要的环境
+
+| 需要 | 说明 |
+|---|---|
+| **Node.js ≥ 20.9（推荐 Node 22 LTS）** | 运行时依赖 `sharp@0.35.5` 硬要求 `node >= 20.9.0`；网关、构建脚本与测试直接跑源码 |
+| **一台已安装并启动官方 HanaAgent 桌面端的电脑** | 网关不跑模型，只反代本机 `127.0.0.1:23917`（已验证区间：`HanaAgent 1.6.2-beta ~ 1.6.22-beta`） |
+| **Windows 10 / 11（推荐）** | 启停与守护脚本（`gateway/*.ps1`、`supervise.cmd`）兼容系统自带 PowerShell 5.1 与 PowerShell 7；macOS / Linux 可用 `node gateway/server.mjs` 直启（见 [`DEPLOY_FOR_AGENT.md`](DEPLOY_FOR_AGENT.md) 附录） |
+| **手机浏览器或通用 Android APK** | 手机浏览器免安装即可打开；Android 壳可直接从 GitHub Releases 下载通用 APK（建议 Android 11+ / WebView ≥ 108；局域网明文 HTTP 下聊天/文件可用，**语音通话需 HTTPS 或 USB `127.0.0.1`**） |
+| **可选的 Android SDK + JDK 17** | 只有自己编译 APK 时才需要；普通使用直接下 Releases 现成 APK 即可 |
+
 ## 跑起来
 
 ```powershell
@@ -120,8 +128,8 @@ npm run build:watch  # 开发时自动重建
 npm ci
 node gateway/set-password.mjs --username <你的用户名>
 
-# 1. 起网关（会自动把宿主 API 反代到 24000）
-gateway/start.ps1 -Mode lan
+# 1. 起网关（会自动把宿主 API 反代到 24000；加 -ExecutionPolicy Bypass 兼容默认执行策略）
+powershell -ExecutionPolicy Bypass -File gateway\start.ps1 -Mode lan
 
 # 2. 手机和电脑连同一个 Wi-Fi，浏览器打开
 #    http://<电脑IP>:24000
@@ -151,15 +159,15 @@ http://<网关所在电脑的IP>:24000
 
 ```powershell
 # 1. 拿代码（clone 或直接拷目录都行），安装项目依赖
-npm install
+npm ci
 
 # 2. 若桌面端为 HanaAgent 1.6.2-beta+，设置一次网关本地登录凭据
 node gateway/set-password.mjs --username <你的用户名>
 
 # 3. 起网关（会自动把宿主 API 反代到 24000）
-gateway/start.ps1 -Mode lan
+powershell -ExecutionPolicy Bypass -File gateway\start.ps1 -Mode lan
 
-# 4. 另开一个窗口确认它在听
+# 4. 另开一个窗口确认它在听且鉴权生效
 (Invoke-WebRequest http://127.0.0.1:24000/ -UseBasicParsing).StatusCode   # 期望 200
 ```
 
@@ -170,14 +178,14 @@ gateway/start.ps1 -Mode lan
 | 现象 | 原因 | 怎么办 |
 |---|---|---|
 | 网关起不来，报端口占用 | 24000 被上次的进程或别的程序占着 | `Get-NetTCPConnection -State Listen -LocalPort 24000` 找到 PID，确认后再处理 |
-| 首页能开，登录失败 / 接口 403 | 宿主不在这台机器的回环上，或宿主没登录 | 网关必须和宿主同一台机器，且走 `127.0.0.1:23917` |
-| 首页白屏，控制台找不到 `/dist/app.*.js` | `web/dist` 不进仓库，那台机器没构建过 | `npm install && npm run build`；网关启动也会自动补，但需要 esbuild 在 |
-| 本机能开，手机连不上 | Windows 防火墙拦了入站 | 首次弹窗时勾「专用网络」，或手动放行 24000 |
-| macOS / Linux 上 `start.ps1` 跑不了 | 网关的启动与守护脚本是 Windows 专用的（`Get-NetTCPConnection`、`Get-CimInstance`、`supervise.cmd`） | 目前没有等价脚本；真要跨平台得自己写启动与守护，光装 PowerShell 7 不够 |
+| 首页能开，登录失败 / 接口 401、403 或 503 | `401` 多为未建本地账号或会话过期；`403` 多为 Origin 不在白名单；`503` 多为宿主未启动或未在本机 `127.0.0.1:23917` | 确认桌面端已启动且在本机运行，再核对 `gateway/auth.local.json` 与 `gateway/remote.json` |
+| 首页白屏，控制台找不到 `/dist/app.*.js` | `web/dist` 不进仓库，那台机器没构建过 | `npm ci && npm run build`；网关启动也会自动补，但需要依赖已装 |
+| 本机能开，手机连不上 | Windows 防火墙拦了入站 | 首次弹窗时勾「专用网络」，或手动放行入站 TCP 24000 |
+| macOS / Linux 上 `start.ps1` 跑不了 | 守护脚本是 Windows 专用的（`Get-NetTCPConnection`、`Get-CimInstance`、`supervise.cmd`） | 网关本体跨平台，可直接用 `node gateway/server.mjs` 手动启动（见 [`DEPLOY_FOR_AGENT.md`](DEPLOY_FOR_AGENT.md) 附录） |
 
 两台电脑各跑各的网关没问题，但**别让 A 的网关指向 B 的宿主**：这条路依赖本机回环和宿主侧的 Cookie 策略，跨机会被判成跨站。
 
-公网访问（隧道）是额外一套，默认不开；需要时看本文「公网隧道（VPS + Cloudflare + frp）」一节。
+公网访问（隧道）是额外一套，默认不开；需要时看本文「公网隧道（自有反代 / SSH 反向隧道）」一节。
 
 ## 三种连法：局域网 / 公网隧道 / 本机 USB（附 Tailscale）
 
@@ -191,7 +199,7 @@ gateway/start.ps1 -Mode lan
 | 连法 | 网关怎么起 | 监听地址 | 手机壳里选 | 填什么 | 加密 | 谁能连到 |
 |---|---|---|---|---|---|---|
 | 局域网 | `-Mode lan` | `0.0.0.0:24000` | 自定义 | `http://<电脑IP>:24000` | ❌ 明文 | 同一 Wi-Fi 下的任何人 |
-| 公网隧道 | `-Mode tunnel` | `127.0.0.1:24000` | 公网隧道 | `https://<你的域名>/` | ✅ CF 边缘终止 TLS | 整个互联网（靠登录拦） |
+| 公网隧道 | `-Mode tunnel` | `127.0.0.1:24000` | 公网隧道 | `https://<你的域名>/` | ✅ 外部反代/隧道终止 TLS | 整个互联网（靠登录拦） |
 | 本机 / USB | `-Mode usb` | `127.0.0.1:24000` | 本机 / USB | `http://127.0.0.1:24000/` | 不过网络 | 只有这台电脑 |
 | Tailscale | `-Mode tailscale` | `<100.x 地址>:24000` | Tailscale | `http://100.x.y.z:24000` | ✅ Tailscale 加密 | 你自己的 tailnet |
 
@@ -211,7 +219,7 @@ powershell -ExecutionPolicy Bypass -File gateway\status.ps1
 最少的步骤，也是唯一没有加密的那条。
 
 ```powershell
-gateway/start.ps1 -Mode lan
+powershell -ExecutionPolicy Bypass -File gateway\start.ps1 -Mode lan
 ```
 
 它做两件事：监听 `0.0.0.0:24000`（不再只是本机），并显式设 `HANA_GW_ALLOW_INSECURE_LAN=1`——网关默认拒绝“非回环 + 明文”的组合，不打开这个开关就起不来。
@@ -225,76 +233,54 @@ gateway/start.ps1 -Mode lan
 (Invoke-WebRequest http://<电脑IP>:24000/ -UseBasicParsing).StatusCode    # 走局域网，期望 200
 ```
 
-**风险要说清楚**：这条路上没有 TLS，同一 Wi-Fi 下的人可以嗅到登录 cookie，也可以直接访问你的会话。只在自家或自己办公室的网络上开，别在咖啡馆用。
+**风险与边界**：这条路上没有 TLS，同一 Wi-Fi 下的人可以嗅到登录 Cookie，只在自家或可信局域网开；且由于浏览器安全上下文限制，局域网明文 HTTP 下聊天和文件预览可用，但**实时语音通话无法开麦**（开麦请走 HTTPS 或 USB）。
 
 | 现象 | 原因 | 怎么办 |
 |---|---|---|
-| 本机能开，手机打不开 | 防火墙拦了入站 | 首次弹窗勾「专用网络」，或手动放行 24000 |
-| 起不来，报需要 ALLOW_INSECURE_LAN | 只改了 `HANA_GW_HOST` 没走脚本 | 用 `start.ps1 -Mode lan`，别手改环境变量 |
-| 页面能开，接口返回 403 | 宿主没登录，或请求根本没到宿主 | 先在电脑上看看桌面端 Hana 是否已登录 |
+| 本机能开，手机打不开 | 防火墙拦了入站 | 首次弹窗勾「专用网络」，或手动放行入站 TCP 24000 |
+| 起不来，报需要 ALLOW_INSECURE_LAN | 只改了 `HANA_GW_HOST` 没走脚本 | 用 `start.ps1 -Mode lan`，或手动补 `HANA_GW_ALLOW_INSECURE_LAN=1` |
+| 页面能开，接口返回 401 / 503 | `401` 为未登录或未建本地账号；`503` 为宿主未启动 | 先建账号并登录（`node gateway/set-password.mjs`），确认桌面端 Hana 正在运行 |
 | 手机打开是错误页 | 地址写错（不是 24000，或用了 https） | 局域网模式是 `http://`，端口跟 `-Port` 一致 |
 
-### 公网隧道（VPS + Cloudflare + frp）
+### 公网隧道（自有反代 / SSH 反向隧道）
 
-不在同一网络时用这条。五段各管一段，弄混了就会查错地方：
+不在同一网络、且需要公网 HTTPS（含实时语音通话）时用这条。网关在 `-Mode tunnel` 下始终只监听本机回环 `127.0.0.1:24000`，由你自己的反代/隧道（Cloudflare Tunnel、Caddy/Nginx + SSH 反向隧道等）终止 TLS 并把流量转回 `127.0.0.1:24000`：
 
 ```
-手机 ──https:443──> Cloudflare 边缘        ← 证书、TLS、HTTP/2 都在这里终结
-                          │ 命名隧道
-              VPS 136.x.x.x 上的 cloudflared  ← 把域名映射到本机某个回环端口
-                          │ http://127.0.0.1:24080
-                VPS 上的 frps                    ← 只绑回环，公网摸不到
-                          │ frp over TCP 7000 + tcpMux + token
-                家里电脑的 frpc                  ← 断线自动重连
-                          │ http://127.0.0.1:24000
-                    网关（-Mode tunnel）
+手机 ──https:443──> 外部反代 / 隧道（终止 TLS）
+                         │ 转发至本机回环
+                    http://127.0.0.1:24000
+                     网关（-Mode tunnel）
 ```
 
-| 组件 | 在哪 | 配置文件 | 职责 |
-|---|---|---|---|
-| Cloudflare | 云 | 面板里的 DNS + 隧道 | 终结 TLS，把 `https://<域名>` 送到 VPS |
-| cloudflared | VPS | 系统服务 | 命名隧道的服务端，ingress 指向 `127.0.0.1:24080` |
-| frps | VPS | `frps.toml` | 接 frpc 的连接，把 24080 转到隧道上 |
-| frpc | 本机 | `%USERPROFILE%\hana-tunnel\frpc.toml` | 把本机 24000 送出去，token 鉴权 |
-| 网关 | 本机 | `gateway/remote.json` | 只监听回环，`EXTERNAL_HTTPS=1` 让 cookie 带 `Secure` |
+1. 复制 `gateway/remote.json.example` 为 `gateway/remote.json`，填入你的公网 `publicBaseUrl` 与 `allowedOrigins`（字段细节见 [`gateway/remote.md`](gateway/remote.md)）。
+2. 启动网关：
+   ```powershell
+   powershell -ExecutionPolicy Bypass -File gateway\start.ps1 -Mode tunnel
+   ```
+   该模式下网关监听 `127.0.0.1:24000`、自动注入 `HANA_GW_EXTERNAL_HTTPS=1`（给 Cookie 补 `Secure`），并按 `remote.json` 校验写请求 Origin。
+3. 如使用自备 VPS + SSH 反向隧道，可直接复用仓库内置的守护脚本 `gateway/tunnel.ps1`（将你的 VPS 主机、端口、私钥路径写在仓库外的 `%USERPROFILE%\.hana-mobile\tunnel.json`，不在仓库中留任何真实主机或密钥）。
+
+验证（重点看 `cache-control` 和状态码）：
 
 ```powershell
-gateway/start.ps1 -Mode tunnel
-```
-
-这个模式下：监听 `127.0.0.1`（公网唯一入口是 CF 的 443）、`HANA_GW_EXTERNAL_HTTPS=1`（Set-Cookie 补 `Secure`）、允许的 Origin 从 `gateway/remote.json` 读。手机壳里选「公网隧道」，填 `https://<你的域名>/`。
-
-**几个容易误解的地方**
-
-- **TLS 是 Cloudflare 给的，不是你自己签的。** 好处是不用管证书、不用开 80；代价是流量经过它。
-- **为什么不直接连 VPS 的 443**：如果你的 VPS 上 443 已被别的服务占着，腾不出来就只能让 CF 做前端。腾出来之后可以换成 Caddy 终结证书 + `ssh -R`，链路能少一跳。
-- **frp 用 TCP 不用 QUIC**：这个版本开 QUIC 会报 `work connection pool is full, discarding`，并发一上来就 502。
-- **token 不在仓库里**：两端各存一份，`remote.json` 只放域名和允许的 Origin。
-- **网关不对外**：`HANA_GW_HOST=127.0.0.1`。就算 CF 挂了，公网也连不到你的电脑。
-
-验证（重点看 `cache-control` 和状态码，而不是只看能不能打开）：
-
-```powershell
-curl.exe -sS -D- -o NUL https://<你的域名>/            # 期望 200 + no-store
-curl.exe -sS -D- -o NUL https://<你的域名>/dist/<app 哈希>.js   # 期望 immutable
+curl.exe -sS -D- -o NUL https://<你的域名>/                      # 期望 200 + no-store
+curl.exe -sS -D- -o NUL https://<你的域名>/dist/<app 哈希>.js     # 期望 immutable
 ```
 
 | 现象 | 原因 | 怎么办 |
 |---|---|---|
-| 502 / `Unable to reach the origin` | frpc 断了，或 frps 没起 | 看 frpc 进程与 VPS 上 `systemctl status frps` |
-| 能开页，登录 403 | 宿主没登录，或 origin 不在白名单 | 先确认本机 200；再查 `remote.json` 的 `allowedOrigins` |
-| 并发时偶发 502 | QUIC 连接池满 | 换回 TCP（`transport.protocol = "tcp"`） |
-| 公网打得开、本机反而打不开 | 网关没起，只是隧道通着 | `powershell -ExecutionPolicy Bypass -File gateway\status.ps1` 看监听与 PID |
-
-部署顺序：frps → frpc → 网关 → 手机。顺序反了也能起来，但排障时看不出是哪一段先断的。
+| 502 / 网关不可达 | 隧道断开，或本机网关未启动 | 先跑 `powershell -ExecutionPolicy Bypass -File gateway\status.ps1` 确认本机网关在听，再查隧道进程 |
+| 能开页，登录或写请求 403 | 公网 Origin 未登记进白名单 | 核对 `gateway/remote.json` 的 `allowedOrigins` 是否与浏览器地址栏完全一致 |
+| 接口返回 401 / 503 | 未登录 / 未建账号（`401`），或宿主未启动（`503`） | 确认已建本地账号并确认桌面端 Hana 在运行 |
 
 ### 本机 / USB
 
-改代码、验收、排查全走这条：不经过任何网络，不依赖 Wi-Fi，也不涉及 TLS。
+改代码、验收、排查全走这条：不经过任何网络，不依赖 Wi-Fi，也不涉及 TLS（`127.0.0.1` 同样满足浏览器安全上下文，可直接测语音通话）。
 
 ```powershell
 adb reverse tcp:24000 tcp:24000      # 手机的 127.0.0.1:24000 → 电脑的 24000
-gateway/start.ps1 -Mode usb
+powershell -ExecutionPolicy Bypass -File gateway\start.ps1 -Mode usb
 ```
 
 手机壳里选「本机 / USB」，地址固定 `http://127.0.0.1:24000/`。手机上的“本机”经 `adb reverse` 落到电脑的回环，所以这条路上**两边都以为自己在说 localhost**。
@@ -307,14 +293,14 @@ adb reverse --list        # 看映射还在不在
 
 ### Tailscale
 
-不想开端口、也不想让流量经过 CDN 时用这条。
+不想开公网端口、也不想让流量经过第三方 CDN 时用这条。
 
 ```powershell
-tailscale up                       # 首次
-gateway/start.ps1 -Mode tailscale  # 监听 tailnet 的 100.x 地址
+tailscale up                                                              # 首次
+powershell -ExecutionPolicy Bypass -File gateway\start.ps1 -Mode tailscale  # 监听 tailnet 的 100.x 地址
 ```
 
-它要求 `tailscale` 命令存在且已登录，否则直接报错退出——**不会悄悄退回其他模式**。手机侧装同一个 tailnet 的 Tailscale，壳里选「Tailscale」，填 `http://100.x.y.z:24000`。
+它要求 `tailscale` 命令存在且已登录，否则直接报错退出——**不会悄悄退回其他模式**。手机侧装同一个 tailnet 的 Tailscale，壳里选「Tailscale」，填 `http://100.x.y.z:24000`（若需在 Tailscale 下使用实时语音通话，可搭配 `tailscale serve` 提供 HTTPS）。
 
 好处：端到端加密、不暴露公网端口、不依赖任何第三方 CDN。代价：两端都要装 Tailscale；打洞失败时走中继，速度看中继质量。
 
@@ -324,7 +310,7 @@ gateway/start.ps1 -Mode tailscale  # 监听 tailnet 的 100.x 地址
 |---|---|
 | 网关重启成新 `-Mode` | 代码、APK、`web/dist` 都不用动 |
 | 壳里换「接入方式」+ 地址 | 不用重装 APK |
-| 隧道相关的：`remote.json` 的 Origin、CF 的 ingress、frpc 的目标 | 前端一行不改 |
+| 隧道相关的：`remote.json` 的 Origin、反代/隧道转发目标 | 前端一行不改 |
 
 还有两个容易忽略的副作用：
 

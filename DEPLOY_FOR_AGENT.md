@@ -209,7 +209,7 @@ try { (Invoke-WebRequest "<checkOrigin>/api/mobile/bootstrap" -UseBasicParsing).
 npm ci
 npm run build
 node gateway/set-password.mjs --username <用户名>
-HANA_GW_HOST=0.0.0.0 HANA_GW_PORT=24000 HANA_GW_AUTH_MODE=local node gateway/server.mjs
+HANA_GW_HOST=0.0.0.0 HANA_GW_PORT=24000 HANA_GW_ALLOW_INSECURE_LAN=1 HANA_GW_AUTH_MODE=local node gateway/server.mjs
 ```
 
 检查方式与 Step 5 相同，把 `<checkOrigin>` 换成 `http://127.0.0.1:24000`。
