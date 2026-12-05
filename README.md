@@ -277,6 +277,12 @@ powershell -ExecutionPolicy Bypass -File gateway\start.ps1 -Mode lan
    该模式下网关监听 `127.0.0.1:24000`、自动注入 `HANA_GW_EXTERNAL_HTTPS=1`（给 Cookie 补 `Secure`），并按 `remote.json` 校验写请求 Origin。
 3. 如使用自备 VPS + SSH 反向隧道，可直接复用仓库内置的守护脚本 `gateway/tunnel.ps1`（将你的 VPS 主机、端口、私钥路径写在仓库外的 `%USERPROFILE%\.hana-mobile\tunnel.json`，不在仓库中留任何真实主机或密钥）。
 
+> [!TIP]
+> **出门连家里怎么选服务器？**
+> - **国内轻量服务器 / 小鸡（最推荐）**：百元级/年即可，不挑配置、只做转发；配合反代终结 HTTPS + 反向隧道（如 `gateway/tunnel.ps1` 或 frp）把本机 `127.0.0.1:24000` 映出去。国内直连延迟低、断流少，手机在外面 4G/5G 下流式打字、传大文件和实时语音通话体验最稳（用域名走常规公网 HTTPS 需域名备案）。
+> - **海外小鸡（免备案省事）**：域名免备案，配 Caddy/Nginx 自动签 Let's Encrypt 证书或套 Cloudflare Tunnel 就能拿到系统直接信任的 HTTPS。缺点是跨国线路延迟较高、晚高峰易抖动，日常文字聊天够用，大文件与实时语音通话不如国内线路稳（建议优先选香港 / 日本 / 新加坡等近距离节点）。
+> - **不想买服务器**：优先用下面的 **Tailscale**（免费、加密、零公网配置）。
+
 验证（重点看 `cache-control` 和状态码）：
 
 ```powershell
