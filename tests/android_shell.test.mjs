@@ -438,6 +438,17 @@ t('WebView 锁定字体缩放，字号交给 App 内置四档', () => {
   );
 });
 
+t('SSL 证书失败一律 cancel 并弹出错误页与接入方式，不静默白屏', () => {
+  const ssl = method(java, 'public void onReceivedSslError(WebView view, SslErrorHandler handler, SslError error)');
+  assert.ok(ssl, 'WebViewClient 必须重写 onReceivedSslError：否则证书不被信任时会静默白屏');
+  assert.match(ssl, /handler\.cancel\s*\(\s*\)/, '不受信证书必须无条件 cancel');
+  assert.doesNotMatch(ssl, /\.proceed\s*\(/, '严禁调用 handler.proceed() 绕过 TLS 证书校验');
+  assert.match(ssl, /sameOrigin\s*\(\s*failedUrl\s*,\s*current\s*\)/, '只对主入口同源 SSL 失败接管页面，避免跨源子资源顶掉主页面');
+  assert.match(ssl, /showSslErrorPage\s*\(\s*displayUrl\s*\)/, '主入口证书失败应展示明确错误页');
+  assert.match(ssl, /promptForStartUrl\s*\(/, '主入口证书失败应弹出接入方式对话框');
+  assert.match(ssl, /HTTPS 证书不受信任/, '提示文案要明确告知是证书不受信任');
+});
+
 if (bad > 0) {
   console.log(`\n${bad} TESTS FAILED`);
   process.exit(1);

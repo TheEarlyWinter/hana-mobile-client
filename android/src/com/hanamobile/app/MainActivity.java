@@ -28,6 +28,7 @@ import android.graphics.drawable.InsetDrawable;
 import android.graphics.drawable.RippleDrawable;
 import android.graphics.drawable.StateListDrawable;
 import android.net.Uri;
+import android.net.http.SslError;
 import android.os.Build;
 import android.os.Bundle;
 import android.os.Environment;
@@ -53,6 +54,7 @@ import android.webkit.ConsoleMessage;
 import android.webkit.CookieManager;
 import android.webkit.MimeTypeMap;
 import android.webkit.PermissionRequest;
+import android.webkit.SslErrorHandler;
 import android.webkit.ValueCallback;
 import android.webkit.WebBackForwardList;
 import android.webkit.WebChromeClient;
@@ -659,6 +661,23 @@ public class MainActivity extends Activity {
                 showErrorPage(url);
                 promptForStartUrl(url.isEmpty() ? null : "连不上 " + url, url.isEmpty() ? null : url);
             }
+
+            @Override
+            public void onReceivedSslError(WebView view, SslErrorHandler handler, SslError error) {
+                // 绝不放行不受信证书：先无条件 cancel，避免系统静默取消后卡成空白屏。
+                if (handler != null) handler.cancel();
+                String failedUrl = error == null ? null : error.getUrl();
+                String current = startUrl == null ? "" : startUrl;
+                // 仅当失败来源与主入口同源（或无法取得 URL 时）接管，避免跨源子资源证书失败顶掉主页面。
+                boolean isMainTarget = failedUrl == null || failedUrl.isEmpty() || sameOrigin(failedUrl, current);
+                if (!isMainTarget) return;
+                String displayUrl = current.isEmpty() ? (failedUrl == null ? "" : failedUrl) : current;
+                Log.w(TAG, "main frame SSL error: " + redactUrlForLog(displayUrl));
+                showSslErrorPage(displayUrl);
+                promptForStartUrl(
+                        displayUrl.isEmpty() ? "HTTPS 证书不受信任" : "HTTPS 证书不受信任：" + displayUrl,
+                        displayUrl.isEmpty() ? null : displayUrl);
+            }
         });
 
         web.setDownloadListener((url, userAgent, contentDisposition, mimeType, contentLength) ->
@@ -867,6 +886,12 @@ public class MainActivity extends Activity {
     private void showErrorPage(String url) {
         String shown = (url == null || url.isEmpty()) ? "还没选好接入方式" : url;
         renderSetupPage("连不上", shown);
+    }
+
+    /** HTTPS 证书校验失败时给一张明确提示页，保留「接入方式」入口而不静默白屏。 */
+    private void showSslErrorPage(String url) {
+        String shown = (url == null || url.isEmpty()) ? "HTTPS 证书不受信任" : url;
+        renderSetupPage("证书不受信任", shown);
     }
 
     private boolean isSystemNightMode() {
