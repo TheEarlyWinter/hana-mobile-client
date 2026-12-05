@@ -1,5 +1,19 @@
 # hana-mobile
 
+## 这是什么 / 不是什么
+
+**是什么**：一份自用的 Hana 手机端实现——同源网关 + 重新编写的移动前端 + 极薄的 Android WebView 壳。
+
+**不是什么**：
+
+- **不是官方客户端**，与上游 `hana-server` 的维护者**没有任何隶属或授权关系**；这里的判断、缺陷与取舍都不代表上游。
+- **不保证兼容**。它依赖上游**未公开的内部接口**（`127.0.0.1:23917` 上的 HTTP 与 WebSocket 契约）。上游随时可以改，改了这里就可能坏；出现这种情况本仓库没有义务跟上。
+- **不提供支持**。没有 issue 响应承诺、没有版本兼容声明、没有升级迁移保证。自己部署后遇到的问题请自行排查（安全相关的报告方式见 [SECURITY.md](SECURITY.md)）。
+
+如果你要的是稳定、可预期的官方支持，用官方桌面端，不要在手机上架这一套。
+
+---
+
 Hana 的手机端：一个**同源网关**、一套**自己写的移动前端**、一个**极薄的 Android WebView 壳**。后端仍然是官方 `hana-server`，作者那行代码一行没改。
 
 手机上打开就是一个正常的聊天界面——会话列表、流式回复、卡片、文件、闲聊、归档都在；但它不是官方 App 的移植，是重新实现的。
@@ -42,7 +56,7 @@ Android 壳（WebView）──> 连接 / 返回 / 文件选择与下载 / 通知
 - **适配官方 `HanaAgent 1.6.2-beta ~ 1.6.22-beta`**：本地自管认证、50 MiB 流式二进制上传、工具审批、工作区搜索与写操作、模型/服务档位/斜杠命令与治理面板。
 - **闲聊实时语音通话**：全双工语音、`VoiceCallService` 前台保活、灵动岛最小化胶囊、通话内审批、`packageRef` 沙盒卡片。
 - **聊天与阅读增强**：KaTeX 懒加载、移动端会话分支、Skill 胶囊去重、系统分享多文件入站、长历史阅读锚点与防跳动。
-- **可移植性与跳机型加固**：Windows PowerShell 5.1 开箱兼容、WebView 锁定 `textZoom(100)` 配合内置四档字号、安全区 CSS 全量收口。
+- **可移植性与跨机型加固**：Windows PowerShell 5.1 开箱兼容、WebView 锁定 `textZoom(100)` 配合内置四档字号、安全区 CSS 全量收口。
 
 > 以上是代码层面的改动摘要。「所有机型布局都没问题」这类结论本轮没有做过系统性真机验收，不当承诺看。
 
@@ -184,7 +198,7 @@ gateway/start.ps1 -Mode lan
 不知道自己现在跑的是哪种、手机该填什么，直接问：
 
 ```powershell
-pwsh -File gateway\status.ps1
+powershell -ExecutionPolicy Bypass -File gateway\status.ps1
 # （示例输出）
 #  模式       : tunnel
 #  监听地址   : 127.0.0.1:24000（本项目 node PID 27516）
@@ -270,7 +284,7 @@ curl.exe -sS -D- -o NUL https://<你的域名>/dist/<app 哈希>.js   # 期望 i
 | 502 / `Unable to reach the origin` | frpc 断了，或 frps 没起 | 看 frpc 进程与 VPS 上 `systemctl status frps` |
 | 能开页，登录 403 | 宿主没登录，或 origin 不在白名单 | 先确认本机 200；再查 `remote.json` 的 `allowedOrigins` |
 | 并发时偶发 502 | QUIC 连接池满 | 换回 TCP（`transport.protocol = "tcp"`） |
-| 公网打得开、本机反而打不开 | 网关没起，只是隧道通着 | `pwsh -File gateway\status.ps1` 看监听与 PID |
+| 公网打得开、本机反而打不开 | 网关没起，只是隧道通着 | `powershell -ExecutionPolicy Bypass -File gateway\status.ps1` 看监听与 PID |
 
 部署顺序：frps → frpc → 网关 → 手机。顺序反了也能起来，但排障时看不出是哪一段先断的。
 
@@ -362,7 +376,7 @@ scripts/release.ps1 -VersionName 0.9.11 -VersionCode 911
 ## 几条不该被推翻的决定
 
 - **不改宿主源码**。它升级时我们不该被拖住，所以适配全部放在网关和前端。
-- **保持原生前端，不引重框架**。ES 模块由 esbuild 打包，TypeScript 用于静态检查；PDF 预览使用按需加载的 `pdfjs-dist`，网关头像缩放使用 `sharp`。依赖以 `package.json` 为准，不再称“唯一依赖”或“零运行时依赖”。Android 侧仍用手写脚本，不用 Gradle。
+- **保持原生前端，不引重框架**。ES 模块由 esbuild 打包，TypeScript 用于静态检查；PDF 预览使用按需加载的 `pdfjs-dist`，数学/化学公式渲染使用按需加载的 `katex`，网关头像缩放使用 `sharp`。依赖以 `package.json` 为准，不再称“唯一依赖”或“零运行时依赖”。Android 侧仍用手写脚本，不用 Gradle。
 - **壳不许 `addJavascriptInterface`**。那个接口对所有 frame 生效，卡片 iframe 也能摸到原生对象。网页与原生只走 `WebMessageChannel`，端口只能由壳创建。
 - **前端更新不靠 APK 版本号**。先更新构建产物，再刷新网页；页面 `no-store`，哈希资源按内容缓存。不需要重装 APK，也不需要重启网关。只改源码而未更新产物时，正在运行的网关不会自动得到新界面。
 

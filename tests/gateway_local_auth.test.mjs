@@ -508,6 +508,17 @@ try {
     assert.equal(del.code, 0, del.err);
     assert.equal(loadAuthConfig(cliFile).users.length, 1);
 
+    // PowerShell 管道喂 stdin 时可能携带 UTF-8 BOM + CRLF，必须剥掉开头 BOM 防止密码首字符错位导致 401
+    const bomUpdate = await runSpawn(
+      ['--file', cliFile, '--username', 'hanako', '--password-stdin'],
+      '\uFEFFbom-pass-99\r\n',
+    );
+    assert.equal(bomUpdate.code, 0, bomUpdate.err);
+    const bomUser = loadAuthConfig(cliFile).users.find((u) => u.username === 'hanako');
+    assert.ok(bomUser);
+    assert.equal(verifyPassword('bom-pass-99', bomUser.salt, bomUser.hash), true, '带 UTF-8 BOM 的 stdin 密码应剥离 BOM 后可正常校验');
+    assert.equal(verifyPassword('\uFEFFbom-pass-99', bomUser.salt, bomUser.hash), false, 'BOM 不应保留为密码首字符');
+
     // keep exported runCli imported cleanly
     assert.equal(typeof runSetPasswordCli, 'function');
   });

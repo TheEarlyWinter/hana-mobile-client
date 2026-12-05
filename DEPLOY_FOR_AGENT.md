@@ -239,5 +239,5 @@ node gateway/set-password.mjs --delete <名>                    # 删账号
 ### 已验证与未验证的边界
 
 - 上游兼容区间：**HanaAgent 1.6.2-beta ~ 1.6.22-beta**。
-- 部署链路（Windows + Node 22 + PowerShell 5.1/7）：**已在本机实跑验证**。
+- 部署链路（Windows + Node ≥ 20.9 + PowerShell 5.1/7）：**已在本机（Node v25）实跑验证，CI 目标环境为 Node 22**。
 - 多品牌 Android 真机安装、系统字体/显示大小的真机表现、真机语音通话：**未做系统性真机验收**。布局相关的自动化用例覆盖了窄屏与安全区，但不能替代真机。

@@ -89,7 +89,7 @@ function readPasswordFromStdin() {
     process.stdin.on('data', (chunk) => chunks.push(chunk));
     process.stdin.on('end', () => {
       const raw = Buffer.concat(chunks).toString('utf8');
-      resolve(raw.replace(/\r?\n$/, ''));
+      resolve(raw.replace(/^\uFEFF/, '').replace(/\r?\n$/, ''));
     });
     process.stdin.on('error', reject);
   });
