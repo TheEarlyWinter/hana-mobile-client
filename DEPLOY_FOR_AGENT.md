@@ -112,7 +112,7 @@ node gateway/set-password.mjs --list
 powershell -ExecutionPolicy Bypass -File gateway\start.ps1 -Mode lan
 ```
 
-监听 `0.0.0.0:24000`。首次运行 Windows 防火墙会弹窗，需要用户确认放行入站 TCP `24000`；没弹窗就说明被静默拦了，手机一定连不上。
+监听 `0.0.0.0:24000`。首次运行可能弹出 Windows 防火墙提示，是否放行入站 TCP `24000` 由用户确认；已有允许规则或系统策略时可能不弹窗，**不能据此判断被拦**。端口是否可达，应以实际连接结果判断：先用手机打开实际局域网 URL（`http://<电脑局域网IP>:24000`）。如有同一网段的另一台 Windows，也可执行 `Test-NetConnection <网关电脑LAN-IP> -Port 24000`，查看 `TcpTestSucceeded`。再结合 Step 5 的本机 HTTP 自检，区分本机网关问题与网络/防火墙问题。手机和电脑应在同一个可信局域网内。
 
 **Tailscale（跨网络，推荐给"不在同一个 Wi-Fi"的场景）**
 
