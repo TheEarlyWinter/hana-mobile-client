@@ -34,6 +34,17 @@
 Android 壳（WebView）──> 接入方式 / 返回键 / 文件选择与下载 / 通知 / 文字与文件分享 / 图片保存 / 系统主题 / 语音通话保活
 ```
 
+## 界面预览
+
+<table>
+  <tr>
+    <td align="center"><img src="docs/screenshots/home.jpg" width="210" alt="首页与快捷入口" /><br /><sub>首页 · 日报与最近对话</sub></td>
+    <td align="center"><img src="docs/screenshots/drawer.jpg" width="210" alt="会话与项目侧边栏" /><br /><sub>侧边栏 · 会话与项目</sub></td>
+    <td align="center"><img src="docs/screenshots/settings-model.jpg" width="210" alt="模型与外观设置" /><br /><sub>设置 · 模型、字号与外观</sub></td>
+    <td align="center"><img src="docs/screenshots/settings-system.jpg" width="210" alt="权限审批与接入方式" /><br /><sub>设置 · 权限审批与接入方式</sub></td>
+  </tr>
+</table>
+
 ## 让你的 AI Agent 一键部署
 
 不想照着文档一步步敲？把下面这段丢给你的 AI Agent：
