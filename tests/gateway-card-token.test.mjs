@@ -264,6 +264,7 @@ function gatewayEnv({ port, upPort, ttlMs, maxTokens, logDir }) {
     HANA_UPSTREAM_PORT: String(upPort),
     HANA_GW_HOST: '127.0.0.1',
     HANA_GW_PORT: String(port),
+    HANA_GW_AUTH_MODE: 'upstream',
     HANA_GW_LOG_WS: '',
   };
   if (ttlMs) env.HANA_GW_CARD_TOKEN_TTL_MS = String(ttlMs);
@@ -499,6 +500,8 @@ t('卡片 HTML 源版本头：GET/HEAD 同值，按注入前原文件哈希，�
   assert.match(get.headers['x-hana-card-source-version'] || '', /^sha256:[0-9a-f]{64}$/);
   assert.equal(get.headers['x-hana-card-source-version'], expected);
   assert.equal(head.headers['x-hana-card-source-version'], expected, 'HEAD 必须返回同一可信版本');
+  assert.equal(head.headers['content-length'], get.headers['content-length'], 'HEAD 和 GET 应报告同一注入后长度');
+  assert.equal(Number(get.headers['content-length']), get.body.length);
 
   const unauth = await request(mainGw.port, cardUrl(cardA));
   assert.equal(unauth.status, 401);

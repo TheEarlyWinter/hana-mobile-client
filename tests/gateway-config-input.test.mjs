@@ -61,6 +61,23 @@ function waitTcp(port, timeoutMs = 10_000) {
   });
 }
 
+/**
+ * 等一个条件成立。
+ *
+ * 为什么不能用 waitTcp 代替：端口能连上只说明子进程 listen 成功，而它的 stdout 是跨进程管道，
+ * 父进程的 data 回调要晚一拍才把 `gateway listening` 追加进 log。机器一忙（比如在全量 runner 里
+ * 跑）这拍可以拉到大几百毫秒，于是 `assert.match(gw.log(), …)` 拿到空串——这是测试的时序缺陷，
+ * 不是网关没起来。2026-11-10 全量就红在这里，单跑 2 次均绿。
+ */
+async function waitFor(predicate, timeoutMs = 10_000, label = 'condition') {
+  const deadline = Date.now() + timeoutMs;
+  while (Date.now() < deadline) {
+    if (predicate()) return;
+    await new Promise((resolve) => setTimeout(resolve, 25));
+  }
+  throw new Error(`等待超时：${label}`);
+}
+
 function run(exe, args, { stdin = '', timeoutMs = 60_000, env = process.env } = {}) {
   return new Promise((resolve, reject) => {
     const child = spawn(exe, args, { cwd: ROOT, env, stdio: ['pipe', 'pipe', 'pipe'], windowsHide: true });
@@ -88,12 +105,13 @@ function run(exe, args, { stdin = '', timeoutMs = 60_000, env = process.env } = 
   });
 }
 
-/** 起一个真网关并等它就绪；返回 { port, child, stop }。 */
-async function startGateway(env) {
+/** 起一个真网关并等它就绪；返回 { port, child, stop }。
+ *  `waitForLog` 传正则时，「就绪」还包括子进程已经把这类输出写出来（端口通 ≠ 输出到）。 */
+async function startGateway(env, { waitForLog = null } = {}) {
   const port = await freePort();
   const child = spawn(process.execPath, [SERVER], {
     cwd: ROOT,
-    env: { ...process.env, HANA_GATEWAY_LOG: 'off', HANA_GW_HOST: '127.0.0.1', HANA_GW_PORT: String(port), ...env },
+    env: { ...process.env, HANA_GATEWAY_LOG: 'off', HANA_GW_AUTH_MODE: 'upstream', HANA_GW_HOST: '127.0.0.1', HANA_GW_PORT: String(port), ...env },
     stdio: ['ignore', 'pipe', 'pipe'],
   });
   let log = '';
@@ -105,6 +123,7 @@ async function startGateway(env) {
   });
   try {
     await waitTcp(port);
+    if (waitForLog) await waitFor(() => waitForLog.test(log), 10_000, `启动日志 ${waitForLog}`);
   } catch (err) {
     child.kill();
     throw new Error(`${err.message}\n${log}`);
@@ -124,7 +143,7 @@ function startGatewayExpectingExit(env) {
   return new Promise((resolve) => {
     const child = spawn(process.execPath, [SERVER], {
       cwd: ROOT,
-      env: { ...process.env, HANA_GATEWAY_LOG: 'off', ...env },
+      env: { ...process.env, HANA_GATEWAY_LOG: 'off', HANA_GW_AUTH_MODE: 'upstream', ...env },
       stdio: ['ignore', 'pipe', 'pipe'],
     });
     let log = '';
@@ -250,7 +269,7 @@ t('网关启动：HANA_GW_ALLOWED_ORIGINS 有非法项直接失败，不回退�
   assert.match(bad.log, /HANA_GW_ALLOWED_ORIGINS/);
   assert.match(bad.log, /invalid allowed origin|非法/);
 
-  const gw = await startGateway({ HANA_GW_ALLOWED_ORIGINS: 'HTTPS://A.EXAMPLE/' });
+  const gw = await startGateway({ HANA_GW_ALLOWED_ORIGINS: 'HTTPS://A.EXAMPLE/' }, { waitForLog: /gateway listening/ });
   try {
     assert.match(gw.log(), /gateway listening/);
   } finally {

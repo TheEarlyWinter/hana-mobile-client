@@ -11,6 +11,10 @@
  * javascript:/file:/intent: 之类危险协议、空白与控制字符、userinfo 钓鱼写法、超长串、
  * 端口 0（归一化就得拒，否则存进配置后 isSafeHttpUrl 又拒它，两边不一致）。
  *
+ * 另一组用例钉「本机 / USB 的地址必须落在网关端口上」：端口合法不等于端口对，
+ * 23917 这种上游端口合法但连不上，所以 local_usb 会被纠正到 GATEWAY_PORT，
+ * 而 custom / tailscale / tunnel 的端口一分不动。
+ *
  * 另抽几条同一份源码里的纯 Java 小方法做真 JVM 测试：
  * - redactUrlForLog：日志里只允许出现 origin + 路径标志，token 不进 logcat；
  * - normalizeMode：无效 / 缺失的模式必须落到 MODE_LOCAL（本机 / USB）；
@@ -118,14 +122,14 @@ const cases = [
   ['空串', '', null],
   ['纯空白', '   ', null],
   ['null', null, null],
-  ['裸 IP:端口', '192.168.31.89:24000', 'http://192.168.31.89:24000/'],
-  ['IP:端口 + 斜杠', '192.168.31.89:24000/', 'http://192.168.31.89:24000/'],
-  ['http 补斜杠', 'http://192.168.31.89:24000', 'http://192.168.31.89:24000/'],
+  ['裸 IP:端口', '192.168.1.100:24000', 'http://192.168.1.100:24000/'],
+  ['IP:端口 + 斜杠', '192.168.1.100:24000/', 'http://192.168.1.100:24000/'],
+  ['http 补斜杠', 'http://192.168.1.100:24000', 'http://192.168.1.100:24000/'],
   ['https 保留路径', 'https://example.com/app/', 'https://example.com/app/'],
   ['协议名大小写归一', 'HTTPS://Example.COM', 'https://Example.COM/'],
   ['localhost:端口 别误判成协议', 'localhost:24000', 'http://localhost:24000/'],
   ['纯域名', 'example.com', 'http://example.com/'],
-  ['首尾空白 trim', '  http://192.168.31.89:24000  ', 'http://192.168.31.89:24000/'],
+  ['首尾空白 trim', '  http://192.168.1.100:24000  ', 'http://192.168.1.100:24000/'],
   ['IPv6 字面量', 'http://[::1]:24000/', 'http://[::1]:24000/'],
   ['查询串保留', 'http://host:1/?a=1', 'http://host:1/?a=1'],
   ['javascript: 拒绝', 'javascript:alert(1)', null],
@@ -133,7 +137,7 @@ const cases = [
   ['intent: 拒绝', 'intent://scan/#Intent;end', null],
   ['data: 拒绝', 'data:text/html,<script>1</script>', null],
   ['userinfo 钓鱼写法拒绝', 'http://user:pw@evil.com:1/', null],
-  ['内嵌空格拒绝', 'http://192.168.31.89 :24000/', null],
+  ['内嵌空格拒绝', 'http://192.168.1.100 :24000/', null],
   ['内嵌换行拒绝', 'http://a.com\n/evil', null],
   ['端口越界拒绝', 'http://host:99999/', null],
   ['端口 0 拒绝（带 scheme）', 'http://host:0/', null],
@@ -196,6 +200,148 @@ if (javacOk) {
 }
 
 /* ------------------------------------------------------------------ */
+/* 本机 / USB 的地址必须落在网关端口上（H5）                            */
+/* ------------------------------------------------------------------ */
+
+/*
+ * 端口合法性（1..65535）不等于端口对：实测存过 http://169.254.83.107:23917/
+ * （上游端口），23917 完全合法于是被接受、存进配置，App 一直连不上且界面上看不出错。
+ * 断言的是「按接入方式收地址」那一层的真实结果：本机 / USB 纠正到网关端口，
+ * 自定义 / Tailscale / 公网隧道一分不动（用户自己指定端口是合法的）。
+ */
+
+const gatewayPortMatch = java.match(/static final int GATEWAY_PORT\s*=\s*(\d+)\s*;/);
+const localUrlMatch = java.match(/static final String LOCAL_URL\s*=\s*"([^"]*)";/);
+const modeLocalMatch = java.match(/static final String MODE_LOCAL\s*=\s*"([^"]*)";/);
+const modeAware = extractMethod(java, 'static String normalizeStartUrl(String raw, String mode)');
+const withPortMethod = extractMethod(java, 'static String withPort(String normalized, int port)');
+
+const missingPieces = [
+  !gatewayPortMatch && 'static final int GATEWAY_PORT',
+  !localUrlMatch && 'static final String LOCAL_URL',
+  !modeLocalMatch && 'static final String MODE_LOCAL',
+  !modeAware && 'static String normalizeStartUrl(String raw, String mode)',
+  !withPortMethod && 'static String withPort(String normalized, int port)',
+].filter(Boolean);
+
+if (missingPieces.length > 0) {
+  t('本机 / USB 端口：找到按接入方式收地址的入口', () => {
+    throw new Error(`MainActivity.java 里缺少：${missingPieces.join('、')}`);
+  });
+} else {
+  const gatewayPort = Number(gatewayPortMatch[1]);
+  const modeLocal = modeLocalMatch[1];
+  const GW = gatewayPort;
+
+  t('本机 / USB 的默认地址用的就是网关端口（一个约定，不是两个数）', () => {
+    const portMatch = localUrlMatch[1].match(/:(\d+)\/?$/);
+    assert.ok(portMatch, `LOCAL_URL 应该带显式端口：${localUrlMatch[1]}`);
+    assert.equal(Number(portMatch[1]), gatewayPort, `LOCAL_URL 的端口应与 GATEWAY_PORT（${gatewayPort}）一致`);
+  });
+
+  const modeProbe = [
+    'import java.net.URI;',
+    'import java.util.Locale;',
+    '',
+    'public class ModeUrlProbe {',
+    `    static final int MAX_URL_LENGTH = ${maxLen};`,
+    `    static final int GATEWAY_PORT = ${gatewayPort};`,
+    `    static final String MODE_LOCAL = "${modeLocal}";`,
+    '',
+    method,
+    '',
+    withPortMethod,
+    '',
+    modeAware,
+    '',
+    '    public static void main(String[] args) {',
+    '        java.util.Base64.Decoder dec = java.util.Base64.getDecoder();',
+    '        for (int i = 0; i + 1 < args.length; i += 2) {',
+    '            String raw = new String(dec.decode(args[i]), java.nio.charset.StandardCharsets.UTF_8);',
+    '            String mode = new String(dec.decode(args[i + 1]), java.nio.charset.StandardCharsets.UTF_8);',
+    '            String out = normalizeStartUrl(raw, mode);',
+    '            String payload = out == null',
+    '                    ? "N"',
+    '                    : "R" + java.util.Base64.getEncoder().encodeToString(',
+    '                            out.getBytes(java.nio.charset.StandardCharsets.UTF_8));',
+    '            System.out.println((i / 2) + "\\t" + payload);',
+    '        }',
+    '    }',
+    '}',
+    '',
+  ].join('\n');
+
+  const modeFile = path.join(tmp, 'ModeUrlProbe.java');
+  fs.writeFileSync(modeFile, modeProbe, 'utf8');
+
+  // [名字, 输入, 接入方式, 期望]
+  const modeCases = [
+    ['本机 / USB + 上游端口 23917 → 纠正成网关端口', 'http://169.254.83.107:23917/', 'local_usb', `http://169.254.83.107:${GW}/`],
+    ['本机 / USB + 网关端口照旧', 'http://127.0.0.1:24000/', 'local_usb', `http://127.0.0.1:${GW}/`],
+    ['本机 / USB + 裸写法补 scheme 后仍是网关端口', '127.0.0.1:24000', 'local_usb', `http://127.0.0.1:${GW}/`],
+    ['本机 / USB + 不写端口 → 补上网关端口（不能拼出 host:）', 'http://127.0.0.1/', 'local_usb', `http://127.0.0.1:${GW}/`],
+    ['本机 / USB + IPv6 字面量纠正端口', 'http://[::1]:23917/', 'local_usb', `http://[::1]:${GW}/`],
+    ['本机 / USB 纠正端口但保留路径与查询串', 'http://127.0.0.1:23917/chat?x=1#f', 'local_usb', `http://127.0.0.1:${GW}/chat?x=1#f`],
+    ['本机 / USB 只换 authority 上的端口，路径里的数字不动', 'http://127.0.0.1:23917/p23917/?p=23917', 'local_usb', `http://127.0.0.1:${GW}/p23917/?p=23917`],
+    ['本机 / USB + 端口 0 仍然拒绝', 'http://127.0.0.1:0/', 'local_usb', null],
+    ['本机 / USB + 危险协议仍然拒绝', 'javascript:alert(1)', 'local_usb', null],
+    ['自定义 + 上游端口 23917 一分不动', 'http://169.254.83.107:23917/', 'custom', 'http://169.254.83.107:23917/'],
+    ['自定义 + 任意合法端口一分不动', 'http://192.168.1.100:8080/', 'custom', 'http://192.168.1.100:8080/'],
+    ['自定义 + 不写端口一分不动', 'https://example.com/', 'custom', 'https://example.com/'],
+    ['Tailscale 的端口不动', 'http://100.64.0.7:8080/', 'tailscale', 'http://100.64.0.7:8080/'],
+    ['公网隧道的端口不动', 'https://hana.example.com:8443/', 'tunnel', 'https://hana.example.com:8443/'],
+  ];
+
+  let modeJavacOk = true;
+  try {
+    execFileSync('javac', ['--release', '17', '-encoding', 'UTF-8', '-d', tmp, modeFile], {
+      stdio: ['ignore', 'pipe', 'pipe'],
+      timeout: 120000,
+    });
+  } catch (err) {
+    modeJavacOk = false;
+    const detail = String(err.stderr || err.stdout || err.message || err);
+    console.log('FAIL  接入方式地址探针编译不过（javac）');
+    console.log(detail.split('\n').slice(0, 12).map((l) => '      ' + l).join('\n'));
+    bad += 1;
+  }
+
+  if (modeJavacOk) {
+    try {
+      const b64 = (v) => Buffer.from(v, 'utf8').toString('base64');
+      const stdout = execFileSync(
+        'java',
+        ['-cp', tmp, 'ModeUrlProbe', ...modeCases.flatMap(([, input, mode]) => [b64(input), b64(mode)])],
+        { encoding: 'utf8', timeout: 120000 },
+      );
+      const got = new Map(stdout
+        .split(/\r?\n/)
+        .filter(Boolean)
+        .map((line) => {
+          const [index, payload] = line.split('\t');
+          return [Number(index), payload === 'N' || !payload
+            ? null
+            : Buffer.from(payload.slice(1), 'base64').toString('utf8')];
+        }));
+      modeCases.forEach(([name, input, mode, expect], i) => {
+        t(`接入方式地址：${name}`, () => {
+          assert.ok(got.has(i), `探针没有返回第 ${i} 个用例`);
+          assert.equal(
+            got.get(i),
+            expect,
+            `输入 ${JSON.stringify(input)}（${mode}）期望 ${JSON.stringify(expect)}，实际 ${JSON.stringify(got.get(i))}`,
+          );
+        });
+      });
+    } catch (err) {
+      bad += 1;
+      console.log('FAIL  接入方式地址探针执行失败（java）');
+      console.log(String(err.stderr || err.message || err).split('\n').slice(0, 12).map((l) => '      ' + l).join('\n'));
+    }
+  }
+}
+
+/* ------------------------------------------------------------------ */
 /* 日志脱敏 + 默认接入方式：同一份源码里的另两个纯 Java 方法            */
 /* ------------------------------------------------------------------ */
 
@@ -243,7 +389,7 @@ if (!redactMethod) {
     ['非根路径 + 查询串 + fragment：路径内容不出现', 'http://host:24000/chat?token=SECRET#frag', 'http://host:24000 path=set'],
     ['userinfo 不出现', 'https://user:pw@host:443/app', 'https://host:443 path=set'],
     ['IPv6 字面量加回方括号', 'http://[::1]:24000/', 'http://[::1]:24000 path=/'],
-    ['无 scheme 的串', '192.168.31.89:24000/', '(unparsable)'],
+    ['无 scheme 的串', '192.168.1.100:24000/', '(unparsable)'],
     ['协议名统一小写', 'HTTPS://Example.COM/', 'https://Example.COM path=/'],
   ];
 
@@ -489,6 +635,166 @@ if (!backTable) {
       console.log(String(err.stderr || err.message || err).split('\n').slice(0, 12).map((l) => '      ' + l).join('\n'));
     }
   }
+}
+
+/* ------------------------------------------------------------------ */
+/* 远程明文：要不要在「连接」前多问一句（I4-6，方案 B）                */
+/* ------------------------------------------------------------------ */
+
+/*
+ * 判断只用来决定「弹不弹一次确认」，所以两头的错法不对称：
+ *   - 把远程明文当成内网  → 静默连上，中间人能改内容，这才是真风险；
+ *   - 把内网当成远程明文  → 多一次点击，不伤事。
+ * 因此工程上宁可多问，但解析不出 host 时返回 false（不弹）：一个连地址都读不出来的串，
+ * 本来也走不到 loadUrl；为了它把人挡在外面反而是新坑。
+ *
+ * 下面钉的就是这条边界：哪些网段算「本地 / 内网 / 隧道内」（不弹），
+ * 哪些写法必须是远程（弹），以及大小写 / userinfo / 端口 / 路径不能改变结论。
+ */
+
+const cleartextMethod = extractMethod(java, 'static boolean isRemoteCleartext(String url)');
+
+if (!cleartextMethod) {
+  t('远程明文：找到 isRemoteCleartext()', () => {
+    throw new Error('MainActivity.java 里没有 static boolean isRemoteCleartext(String url)；它必须是纯 Java 静态方法，才能被这条测试编译执行');
+  });
+} else {
+  const cleartextProbe = [
+    'import java.net.URI;',
+    'import java.util.Locale;',
+    '',
+    'public class CleartextProbe {',
+    cleartextMethod,
+    '',
+    '    public static void main(String[] args) {',
+    '        java.util.Base64.Decoder dec = java.util.Base64.getDecoder();',
+    '        for (int i = 0; i < args.length; i += 1) {',
+    '            String raw;',
+    '            if ("!null".equals(args[i])) {',
+    '                raw = null;',
+    '            } else {',
+    '                raw = new String(dec.decode(args[i]), java.nio.charset.StandardCharsets.UTF_8);',
+    '            }',
+    '            System.out.println(i + "\\t" + (isRemoteCleartext(raw) ? "T" : "F"));',
+    '        }',
+    '    }',
+    '}',
+    '',
+  ].join('\n');
+
+  const cleartextFile = path.join(tmp, 'CleartextProbe.java');
+  fs.writeFileSync(cleartextFile, cleartextProbe, 'utf8');
+
+  // [名字, 输入, 期望（true = 远程明文，要弹一次确认）]
+  const cleartextCases = [
+    ['环回 127.0.0.1', 'http://127.0.0.1:24000/', false],
+    ['环回 localhost', 'http://localhost:24000/', false],
+    ['环回 localhost 带根域写法', 'http://localhost.:24000/', false],
+    ['环回 IPv6 ::1', 'http://[::1]:24000/', false],
+    ['局域网 192.168/16', 'http://192.168.1.10:24000/', false],
+    ['局域网 10/8', 'http://10.1.2.3/', false],
+    ['局域网 172.16/12 下界', 'http://172.16.5.5/', false],
+    ['局域网 172.16/12 上界', 'http://172.31.255.254/', false],
+    ['172.32/12 之外（相邻段）：远程', 'http://172.32.5.5/', true],
+    ['172.15/12 之外（相邻段）：远程', 'http://172.15.5.5/', true],
+    ['链路本地 169.254/16', 'http://169.254.1.1/', false],
+    ['CGNAT 100.64/10（Tailscale）', 'http://100.64.1.2:24000/', false],
+    ['CGNAT 上界 100.127.255.254', 'http://100.127.255.254/', false],
+    ['100.128 已出 100.64/10：远程', 'http://100.128.1.2/', true],
+    ['100.63 已出 100.64/10：远程', 'http://100.63.1.2/', true],
+    ['IPv6 内网段一律按远程（本 App 不碰 IPv6，多问一次无害）', 'http://[fd00::1]:24000/', true],
+    ['IPv6 ULA fc00::1 同上', 'http://[fc00::1]/', true],
+    ['IPv6 链路本地 fe80::1 同上', 'http://[fe80::1]/', true],
+    ['IPv6 公网 2001:db8::1：远程', 'http://[2001:db8::1]/', true],
+    ['域名', 'http://example.com:24000/', true],
+    ['https 一律不问', 'https://example.com/', false],
+    ['大写 scheme + 大写域名', 'HTTP://EXAMPLE.COM/', true],
+    ['带 userinfo：看的是 host', 'http://user:pass@example.com/', true],
+    ['带 userinfo 但 host 是内网：不问', 'http://user:pass@192.168.1.10:24000/', false],
+    ['路径 / 查询串 / fragment 不影响', 'http://example.com/path?x=1#y', true],
+    ['不写协议：解析不出 host，不弹', 'example.com:24000', false],
+    ['host 带下划线（解析不出 host）：不弹', 'http://exa_mple.com/', false],
+    ['null', null, false],
+    ['空串', '', false],
+    ['纯空白', '   ', false],
+    ['只有 scheme 没有 host', 'http:///path', false],
+  ];
+
+  let cleartextOk = true;
+  try {
+    execFileSync('javac', ['--release', '17', '-encoding', 'UTF-8', '-d', tmp, cleartextFile], {
+      stdio: ['ignore', 'pipe', 'pipe'],
+      timeout: 120000,
+    });
+  } catch (err) {
+    cleartextOk = false;
+    const detail = String(err.stderr || err.stdout || err.message || err);
+    console.log('FAIL  远程明文探针编译不过（javac）');
+    console.log(detail.split('\n').slice(0, 12).map((l) => '      ' + l).join('\n'));
+    bad += 1;
+  }
+
+  if (cleartextOk) {
+    try {
+      const arg = (v) => (v === null ? '!null' : Buffer.from(v, 'utf8').toString('base64'));
+      const stdout = execFileSync(
+        'java',
+        ['-cp', tmp, 'CleartextProbe', ...cleartextCases.map(([, input]) => arg(input))],
+        { encoding: 'utf8', timeout: 120000 },
+      );
+      const got = new Map(stdout
+        .split(/\r?\n/)
+        .filter(Boolean)
+        .map((line) => {
+          const [index, value] = line.split('\t');
+          return [Number(index), value];
+        }));
+      cleartextCases.forEach(([name, input, expect], i) => {
+        t(`远程明文：${name}`, () => {
+          assert.ok(got.has(i), `探针没有返回第 ${i} 个用例`);
+          assert.equal(
+            got.get(i) === 'T',
+            expect,
+            `输入 ${JSON.stringify(input)} 期望 ${expect ? '要确认（远程明文）' : '不要确认'}，实际 ${got.get(i) === 'T' ? '要确认' : '不要确认'}`,
+          );
+        });
+      });
+    } catch (err) {
+      bad += 1;
+      console.log('FAIL  远程明文探针执行失败（java）');
+      console.log(String(err.stderr || err.message || err).split('\n').slice(0, 12).map((l) => '      ' + l).join('\n'));
+    }
+  }
+}
+
+/* 接入点：这个判断必须在「用户点连接」那条路上、且在 startWithUrl 之前；
+ * 启动 / 重载 / 恢复上次地址不经过它，否则等于每次开 App 都弹一次。 */
+
+const connectAfterConfirm = extractMethod(java, 'private void connectAfterConfirm(String mode, String normalized)');
+const commitStartUrl = extractMethod(java, 'private void commitStartUrl(String mode, String normalized)');
+
+if (!connectAfterConfirm) {
+  t('接入点：找到 connectAfterConfirm()', () => {
+    throw new Error('缺少 private void connectAfterConfirm(String mode, String normalized)：远程明文确认必须挂在这里');
+  });
+} else {
+  t('接入点：远程明文先确认，确认后才 loadUrl', () => {
+    assert.match(connectAfterConfirm, /if\s*\(\s*!\s*isRemoteCleartext\s*\(\s*normalized\s*\)\s*\)/, '判断要基于归一化后的地址');
+    assert.match(connectAfterConfirm, /setTitle\s*\(/, '确认框要有标题');
+    assert.match(connectAfterConfirm, /setPositiveButton\s*\(\s*"仍然连接"/, '继续的按钮要叫「仍然连接」');
+    assert.match(connectAfterConfirm, /setNegativeButton\s*\(\s*"取消"\s*,\s*null\s*\)/, '「取消」什么都不做，停在设置页');
+    assert.doesNotMatch(connectAfterConfirm, /loadUrl/, '确认之前不许 loadUrl');
+    assert.ok(commitStartUrl, '缺少 commitStartUrl()');
+    assert.match(commitStartUrl, /startWithUrl\s*\(\s*normalized\s*\)/, '确认之后才走 startWithUrl');
+    assert.match(commitStartUrl, /rememberMode\s*\(/, '确认之后才把地址写进配置');
+    assert.match(java, /connectAfterConfirm\s*\(\s*mode\s*,\s*normalized\s*\)/, '「连接」按钮要调 connectAfterConfirm，而不是直接 dismiss + load');
+  });
+
+  t('接入点：启动与重载不经过确认框', () => {
+    const start = extractMethod(java, 'private void startWithUrl(String normalized)');
+    assert.ok(start, '缺少 startWithUrl()');
+    assert.doesNotMatch(start, /isRemoteCleartext|connectAfterConfirm/, 'startWithUrl 是启动 / 重载共用的，不许在这里再问一次');
+  });
 }
 
 try {

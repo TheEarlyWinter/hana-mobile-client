@@ -142,6 +142,9 @@ await t('抽屉里出现归档入口，且插在会话列表之前', async () =>
   const btn = listParent.children.find((n) => n.id === 'btnArchivedList');
   assert.ok(btn, '应插入 #btnArchivedList');
   assert.equal(btn.textContent, '归档会话');
+  assert.ok(btn.children.some((c) => c.className === 'archive-entry-icon' && c.children.some((g) => g.tagName === 'SVG')), '应带归档图标');
+  assert.ok(btn.children.some((c) => c.className === 'archive-entry-label' && c.textContent === '归档会话'), '应带归档文案节点');
+  assert.ok(btn.children.some((c) => c.className === 'archive-entry-chevron' && c.children.some((g) => g.tagName === 'SVG')), '应带右箭头图标');
   assert.equal(listParent.children.indexOf(btn) < listParent.children.indexOf(listHost), true, '应在列表之前');
 });
 

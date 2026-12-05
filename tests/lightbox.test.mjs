@@ -127,7 +127,7 @@ function createKeyTarget() {
   };
 }
 
-function setup() {
+function setup(options = {}) {
   const mount = doc.createElement('div');
   mount.className = 'lb-host';
   doc.body.appendChild(mount);
@@ -145,6 +145,7 @@ function setup() {
     keyTarget: keys,
     win: h.window,
     onClose: () => closes.push('close'),
+    saveImage: options.saveImage || null,
   });
 
   return { lightbox, mount, timers, clock, keys, closes };
@@ -563,6 +564,105 @@ runCheck('resolveDrag 判定表（纯函数）', () => {
   assertEqual(resolveDrag({ dx: -40, dy: 0, scale: 1, width: 0 }), 'none', '缺省视口下 40px 不够');
   assertEqual(resolveDrag({ dx: -40, dy: 0, scale: 1, width, threshold: 30 }), 'next', '显式阈值');
   assertEqual(resolveDrag({}), 'none', '空输入');
+});
+
+/* ---------------------------- 存进相册（5 条） ---------------------------- */
+
+const tick = (ms = 0) => new Promise((resolve) => setTimeout(resolve, ms));
+
+/** 手动控制的 promise：用来观察「保存中…」那一刻的状态。 */
+function deferred() {
+  let settle;
+  const promise = new Promise((resolve) => {
+    settle = resolve;
+  });
+  return { promise, settle };
+}
+
+async function runAsync(name, fn) {
+  cleanupDom();
+  try {
+    await fn();
+    console.log(`PASS  ${name}`);
+  } catch (err) {
+    bad += 1;
+    console.log(`FAIL  ${name}`);
+    console.log(`      ${err && err.message ? err.message : err}`);
+  }
+}
+
+await runAsync('没注入 saveImage 就没有保存按钮（桌面浏览器里不留一个点了没反应的钮）', async () => {
+  const { lightbox, mount } = setup();
+  lightbox.open(makeItems(1), 0);
+  assertEqual(mount.querySelector('.lightbox-save'), null, '不该有保存按钮');
+  assert(mount.querySelector('.lightbox-close'), '关闭按钮仍应在');
+  lightbox.close();
+});
+
+await runAsync('注入 saveImage：按钮在顶栏、点一下把当前这张交给回调', async () => {
+  const calls = [];
+  const { lightbox, mount, closes } = setup({ saveImage: (item) => { calls.push(item); } });
+  lightbox.open(makeItems(2), 1);
+
+  const btn = mount.querySelector('.lightbox-save');
+  assert(btn, '应当有保存按钮');
+  assertEqual(String(btn.textContent), '保存到相册', '按钮文案');
+  assertEqual(btn.classList.contains('lightbox-btn'), true, '要靠 lightbox-btn 类把点按从手势里排除');
+
+  btn.click();
+  assertEqual(calls.length, 1, '点一次只调一次');
+  assertEqual(calls[0].src, 'https://ex.test/img-1.jpg', '交出去的是当前这张');
+  assertEqual(calls[0].alt, '图片1');
+  assertEqual(closes.length, 0, '点保存不该把看图页关掉');
+  lightbox.close();
+});
+
+await runAsync('保存中按钮禁用、文案变「保存中…」；完成后复位', async () => {
+  const gate = deferred();
+  const { lightbox, mount } = setup({ saveImage: () => gate.promise });
+  lightbox.open(makeItems(1), 0);
+
+  mount.querySelector('.lightbox-save').click();
+  const btn = mount.querySelector('.lightbox-save');
+  assertEqual(btn.disabled, true, '保存中应禁用（防连点存成好几张）');
+  assertEqual(String(btn.textContent), '保存中…');
+  assertEqual(lightbox.getState().saving, true, '状态里也看得到');
+
+  gate.settle({ ok: true });
+  await tick(0);
+  assertEqual(btn.disabled, false, '完成后应恢复可点');
+  assertEqual(String(btn.textContent), '保存到相册');
+  assertEqual(lightbox.getState().saving, false);
+  lightbox.close();
+});
+
+await runAsync('保存中连点只触发一次（不会往相册里存两张）', async () => {
+  const gate = deferred();
+  let count = 0;
+  const { lightbox, mount } = setup({ saveImage: () => { count += 1; return gate.promise; } });
+  lightbox.open(makeItems(1), 0);
+
+  const btn = mount.querySelector('.lightbox-save');
+  btn.click();
+  btn.click();
+  btn.click();
+  assertEqual(count, 1, '连点三次只能存一次');
+
+  gate.settle({ ok: true });
+  await tick(0);
+  lightbox.close();
+});
+
+await runAsync('保存回调抛错：按钮复位、看图页照旧开着（异常不外溢）', async () => {
+  const { lightbox, mount } = setup({ saveImage: () => Promise.reject(new Error('炸了')) });
+  lightbox.open(makeItems(1), 0);
+  mount.querySelector('.lightbox-save').click();
+  await tick(0);
+  const btn = mount.querySelector('.lightbox-save');
+  assertEqual(btn.disabled, false, '应当复位');
+  assertEqual(String(btn.textContent), '保存到相册');
+  assertEqual(lightbox.isOpen(), true, '看图页仍在');
+  lightbox.close();
 });
 
 if (bad === 0) console.log('\nALL PASS');

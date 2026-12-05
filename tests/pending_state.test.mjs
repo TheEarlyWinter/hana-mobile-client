@@ -207,6 +207,17 @@ test('自己发的消息（回显被 sentInputs 吞掉）同样要出占位块',
   onlyPending(transcript);
 });
 
+test('无消息 ID 的同文事件不得按正文吞掉，避免丢掉另一端的真实消息', () => {
+  const { state, transcript, send } = bootChat();
+  state.lastLocalUser = { text: '刚发的一句', at: Date.now() };
+
+  send({ type: 'session_user_message', message: { text: '刚发的一句' } });
+
+  const bubbles = transcript.querySelectorAll('.turn.user');
+  assert.equal(bubbles.length, 1, '无 ID 时必须保留这条事件；它可能来自另一台设备');
+  assert.equal(h.textOf(bubbles[0].querySelector('.bubble-user')), '刚发的一句');
+});
+
 /* ------------------------------------------------------------------ */
 /* 2. 有回应就收占位块                                                  */
 /* ------------------------------------------------------------------ */

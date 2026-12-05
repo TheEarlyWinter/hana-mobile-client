@@ -89,6 +89,8 @@ const java = stripComments(fs.readFileSync(JAVA_SRC, 'utf8'));
 const signatures = [
   ['onDestroy', 'protected void onDestroy()'],
   ['resetNativeBridge', 'private void resetNativeBridge()'],
+  ['denyPendingWebPermission', 'private void denyPendingWebPermission()'],
+  ['denyWebPermission', 'private void denyWebPermission(PermissionRequest request)'],
   ['closeBridgePort', 'private void closeBridgePort()'],
   ['finishFileChooser', 'private void finishFileChooser(Uri[] result)'],
   ['filterAcceptedFiles', 'private Uri[] filterAcceptedFiles(Uri[] result, ArrayList<String> acceptedTypes)'],
@@ -105,6 +107,47 @@ if (missing.length > 0) {
   console.log(`FAIL  A2 缺少可抽取的方法：${missing.join(', ')}`);
   process.exit(1);
 }
+
+// 保活服务的清理是 Android 侧的活，探针用空实现顶上（见上面 probe 里的 stub）。
+// 但「onDestroy 必须把它收掉」这条约束不能因此失守：Activity 没了而服务还在，
+// 就会永久挂着一条「正在等待」的假通知。所以单独静态断言调用点还在。
+test('A2 销毁时收掉保活服务', () => {
+  assert.match(
+    methods.onDestroy,
+    /stopTurnWatchService\(\)/,
+    'onDestroy 必须调 stopTurnWatchService()，否则 Activity 被回收后保活服务会一直挂着假通知',
+  );
+});
+
+// 诊断心跳线程同理：它只读时钟，但线程本体是 Activity 起的，销毁时必须跟着停。
+// 同样的空实现 stub，同样的静态断言兜底。
+test('A2 销毁时停掉诊断心跳', () => {
+  assert.match(
+    methods.onDestroy,
+    /stopDiagHeartbeat\(\)/,
+    'onDestroy 必须调 stopDiagHeartbeat()，否则诊断线程会活过 Activity',
+  );
+});
+
+// 通话保活服务（0.9.19）同理：没人来停它，那条「正在通话」的通知就会永远挂着，
+// 麦克风指示灯也一直亮着。探针里给空实现（要真的 Service 才跑得起来），调用点单独钉住。
+test('A2 销毁时收掉通话保活服务', () => {
+  assert.match(
+    methods.onDestroy,
+    /stopVoiceCallService\(\)/,
+    'onDestroy 必须调 stopVoiceCallService()，否则 Activity 被回收后通话通知与麦克风指示灯都留在那里',
+  );
+});
+
+// 还挂在系统录音权限框上的 WebView 请求：Activity 一销毁就不会再有回调，
+// 不在这里 deny 掉，页面会一直等一个不可能来的结论。这一条探针里跑的是真实逻辑。
+test('A2 销毁时拒掉等待中的 WebView 权限请求', () => {
+  assert.match(
+    methods.onDestroy,
+    /denyPendingWebPermission\(\)/,
+    'onDestroy 必须调 denyPendingWebPermission()，否则页面那边的 getUserMedia 永远悬着',
+  );
+});
 
 const outDir = path.join(ARTIFACTS, `audit-android-a2-${Date.now()}-${crypto.randomUUID().slice(0, 8)}`);
 fs.mkdirSync(outDir, { recursive: true });
@@ -123,6 +166,7 @@ public class ContentResolver {
   'android/app/Activity.java': `package android.app;
 public class Activity extends android.content.Context {
     protected void onDestroy() {}
+    public void runOnUiThread(Runnable action) { if (action != null) action.run(); }
 }
 `,
   'android/app/AlertDialog.java': `package android.app;
@@ -175,6 +219,12 @@ public interface WebMessagePort {
     void close();
 }
 `,
+  'android/webkit/PermissionRequest.java': `package android.webkit;
+public interface PermissionRequest {
+    void deny();
+    void grant(String[] resources);
+}
+`,
   'android/webkit/ValueCallback.java': `package android.webkit;
 public interface ValueCallback<T> {
     void onReceiveValue(T value);
@@ -202,7 +252,6 @@ const fields = [
   '    private WebView web;',
   '    private AlertDialog urlDialog;',
   '    private AlertDialog foreignPageDialog;',
-  '    private AlertDialog fileChoiceDialog;',
   '    private ValueCallback<Uri[]> fileCallback;',
   '    private final FileChooserState fileChooserState = new FileChooserState();',
   '    private ArrayList<String> pendingAcceptTypes;',
@@ -210,6 +259,9 @@ const fields = [
   '    private WebMessagePort bridgePort;',
   '    private WebMessagePort permissionPort;',
   '    private String permissionRequestId;',
+  '    private PermissionRequest pendingWebPermissionRequest;',
+  '    private WebMessagePort micPermissionPort;',
+  '    private String micPermissionRequestId;',
   '    private boolean bridgeAcked;',
   '    private int bridgeRound;',
   '    private Handler bridgeHandler;',
@@ -220,6 +272,7 @@ const probe = [
   'import android.app.AlertDialog;',
   'import android.net.Uri;',
   'import android.os.Handler;',
+  'import android.webkit.PermissionRequest;',
   'import android.webkit.ValueCallback;',
   'import android.webkit.WebMessagePort;',
   'import android.webkit.WebView;',
@@ -228,12 +281,31 @@ const probe = [
   'import android.widget.Toast;',
   'import java.net.URI;',
   'import java.util.ArrayList;',
+  'import java.util.ArrayDeque;',
+  'import java.util.concurrent.ExecutorService;',
+  'import java.util.concurrent.Executors;',
   'import java.util.Locale;',
   '',
   'public final class AndroidDestroyProbe extends Activity {',
   fields,
   '',
   ...signatures.map(([name]) => methods[name]),
+  '',
+  // onDestroy 会调它收掉保活服务，但那个服务要真的 Android Service 才跑得起来。
+  // 本探针只审计 WebView / 对话框 / 文件回调的释放，服务清理给个空实现即可编过；
+  // 「onDestroy 确实调了它」由下面的静态断言守着，不会被这个空壳掩掉。
+  '    private void stopTurnWatchService() {}',
+  // 诊断心跳线程也一样：线程生命周期不是这条用例的靶子（见 android_diag_heartbeat.test.mjs），
+  // 这里只需要 onDestroy 能编过，调用点由静态断言守着。
+  '    private void stopDiagHeartbeat() {}',
+  // 通话保活服务同样：它要真的 Service 才跑得起来，这里给空实现，
+  // 「onDestroy 确实调了它」由上面的静态断言守着。
+  '    private void stopVoiceCallService() {}',
+  '    private final ExecutorService shareWorker = Executors.newSingleThreadExecutor();',
+  '    private final ExecutorService turnWatchExecutor = Executors.newSingleThreadExecutor();',
+  '    private final ArrayDeque<Object> pendingShares = new ArrayDeque<>();',
+  '    private int discardedShares;',
+  '    private void discardShareFiles(Object share) { discardedShares++; }',
   '',
   '    static final class ProbePort implements WebMessagePort {',
   '        int closeCalls;',
@@ -246,24 +318,32 @@ const probe = [
   '        public void onReceiveValue(Uri[] result) { calls += 1; value = result; }',
   '    }',
   '',
+  '    static final class ProbePermission implements PermissionRequest {',
+  '        int denials;',
+  '        int grants;',
+  '        public void deny() { denials += 1; }',
+  '        public void grant(String[] resources) { grants += 1; }',
+  '    }',
+  '',
   '    void destroy() { onDestroy(); }',
   '',
   '    private static String lifecycle() {',
   '        AndroidDestroyProbe p = new AndroidDestroyProbe();',
   '        AlertDialog url = new AlertDialog();',
   '        AlertDialog foreign = new AlertDialog();',
-  '        AlertDialog choice = new AlertDialog();',
   '        url.showing = true;',
   '        foreign.showing = true;',
-  '        choice.showing = true;',
   '        p.urlDialog = url;',
   '        p.foreignPageDialog = foreign;',
-  '        p.fileChoiceDialog = choice;',
   '        ProbePort bridge = new ProbePort();',
   '        ProbePort permission = new ProbePort();',
   '        p.bridgePort = bridge;',
   '        p.permissionPort = permission;',
   '        p.permissionRequestId = "req-1";',
+  '        p.micPermissionPort = new ProbePort();',
+  '        p.micPermissionRequestId = "mic-1";',
+  '        ProbePermission webPermission = new ProbePermission();',
+  '        p.pendingWebPermissionRequest = webPermission;',
   '        p.bridgeAcked = true;',
   '        p.bridgeRound = 7;',
   '        Handler handler = new Handler();',
@@ -280,14 +360,18 @@ const probe = [
   '        boolean busyBefore = p.fileChooserState.begin("http://app.test:24000/")',
   '                && p.fileChooserState.markPickerInFlight(',
   '                        "http://app.test:24000/chat", "http://app.test:24000/");',
+  '        p.pendingShares.add(new Object());',
+  '        p.pendingShares.add(new Object());',
   '        p.destroy();',
   '        return "busyBefore=" + busyBefore',
+  '                + ";workerStopped=" + p.shareWorker.isShutdown()',
+  '                + ";turnWatchStopped=" + p.turnWatchExecutor.isShutdown()',
+  '                + ";discardedShares=" + p.discardedShares',
+  '                + ";queueEmpty=" + p.pendingShares.isEmpty()',
   '                + ";urlDismiss=" + url.dismissCalls',
   '                + ";foreignDismiss=" + foreign.dismissCalls',
-  '                + ";choiceDismiss=" + choice.dismissCalls',
   '                + ";urlNull=" + (p.urlDialog == null)',
   '                + ";foreignNull=" + (p.foreignPageDialog == null)',
-  '                + ";choiceNull=" + (p.fileChoiceDialog == null)',
   '                + ";webStopped=" + view.stopped',
   '                + ";webRemoveCalls=" + container.removeCalls',
   '                + ";webDestroyed=" + view.destroyed',
@@ -295,6 +379,10 @@ const probe = [
   '                + ";bridgeCloseCalls=" + bridge.closeCalls',
   '                + ";bridgeNull=" + (p.bridgePort == null)',
   '                + ";permissionNull=" + (p.permissionPort == null)',
+  '                + ";micPermissionNull=" + (p.micPermissionPort == null)',
+  '                + ";micRequestIdNull=" + (p.micPermissionRequestId == null)',
+  '                + ";webPermissionNull=" + (p.pendingWebPermissionRequest == null)',
+  '                + ";webPermissionDenied=" + webPermission.denials',
   '                + ";requestIdNull=" + (p.permissionRequestId == null)',
   '                + ";acked=" + p.bridgeAcked',
   '                + ";round=" + p.bridgeRound',
@@ -365,14 +453,20 @@ try {
 const life = lines.get('LIFE');
 const nulls = lines.get('NULL');
 
-test('A2 销毁后三类对话框已 dismiss 并解除引用', () => {
+test('销毁时停止分享与轮询线程并清理所有未投递批次', () => {
+  assert.ok(life, '缺少 LIFE 结果');
+  assert.equal(life.workerStopped, 'true');
+  assert.equal(life.turnWatchStopped, 'true');
+  assert.equal(life.discardedShares, '2');
+  assert.equal(life.queueEmpty, 'true');
+});
+
+test('A2 销毁后两类对话框已 dismiss 并解除引用', () => {
   assert.ok(life, '缺少 LIFE 结果');
   assert.equal(life.urlDismiss, '1');
   assert.equal(life.foreignDismiss, '1');
-  assert.equal(life.choiceDismiss, '1');
   assert.equal(life.urlNull, 'true');
   assert.equal(life.foreignNull, 'true');
-  assert.equal(life.choiceNull, 'true');
 });
 
 test('A2 销毁后 WebView 已停止、从父容器移除、销毁并置空', () => {
@@ -399,6 +493,10 @@ test('A2 销毁后 native bridge 与 handler 已清理', () => {
   assert.equal(life.bridgeCloseCalls, '1');
   assert.equal(life.bridgeNull, 'true');
   assert.equal(life.permissionNull, 'true');
+  assert.equal(life.micPermissionNull, 'true');
+  assert.equal(life.micRequestIdNull, 'true');
+  assert.equal(life.webPermissionNull, 'true');
+  assert.equal(life.webPermissionDenied, '1');
   assert.equal(life.requestIdNull, 'true');
   assert.equal(life.acked, 'false');
   assert.equal(life.round, '8');

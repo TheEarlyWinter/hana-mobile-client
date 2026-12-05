@@ -82,9 +82,12 @@ function errorCodeOf(err) {
  * @returns {{kind: string, message: string, hint: string}}
  */
 export function describeCodeError(err) {
-  const status = Number(err?.status) || 0;
+  const errObj = err && typeof err === 'object'
+    ? /** @type {{ status?: unknown, message?: unknown, code?: unknown, body?: unknown }} */ (err)
+    : null;
+  const status = Number(errObj?.status) || 0;
   const code = errorCodeOf(err);
-  const raw = String((err && err.message) || err || '').trim() || '未知错误';
+  const raw = String(errObj?.message || err || '').trim() || '未知错误';
 
   if (
     status === 403
@@ -124,9 +127,20 @@ export function describeCodeError(err) {
 }
 
 /**
+ * @typedef {{
+ *   branch?: string|null,
+ *   detached?: boolean,
+ *   upstream?: string|null,
+ *   ahead?: number|null,
+ *   behind?: number|null,
+ *   changedFileCount?: number|null,
+ * }} CodeStatusData
+ */
+
+/**
  * /api/code/status 的展示拆解。纯函数，不碰 DOM。
  *
- * @param {object|null} data { branch, detached, upstream, ahead, behind, changedFileCount }
+ * @param {CodeStatusData|null|undefined} data { branch, detached, upstream, ahead, behind, changedFileCount }
  * @returns {{branch: string, sync: string, upstream: string, detached: boolean}}
  */
 export function describeStatus(data) {

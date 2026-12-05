@@ -63,7 +63,7 @@ await t('掉线后排的重连定时器，不能关掉随后手动建好的新�
   ws1.open();
   assert.equal(S.wsReady, true, '夹具：第一条连接应已就绪');
 
-  S.reconnectDelay = 25;   // 先连上再调小退避（open 回调会把退避重置回 800ms）
+  S.reconnectDelay = 25;   // 先连上再调小退避（新逻辑：open 后存活不足 5s 不重置退避，这里直接改状态是为了单测计时）
   ws1.serverClose();       // 服务端掉线 → 排一个 25ms 的重连
   assert.equal(S.wsReady, false, '掉线后应标记未就绪');
 
@@ -183,7 +183,7 @@ await t('createWebsocketClient: getSession 为空但 shouldReconnect 为 true �
   dummyState.ws.fire('open');
   assert.equal(client.isReady(), true);
 
-  // 连上后 open 回调会把 reconnectDelay 重设回 800ms，这里在掉线前设成 20ms 便于单测
+  // 新逻辑：open 不再无条件重置退避（存活 ≥5s 才归零），这里在掉线前设成 20ms 便于单测
   dummyState.reconnectDelay = 20;
   dummyState.ws.fire('close');
   assert.equal(client.isReady(), false);

@@ -1,0 +1,677 @@
+/* web/governance-panel.css
+ *
+ * 设置面板内的治理（权限策略与审批 + 媒体生成任务）模块样式表。
+ * 复用 warm-paper / dark.css 与 settings.css 的设计刻度及 CSS 变量，
+ * 全量使用 governance-* 命名空间隔离，适配 320px~430px 手机窄屏。
+ */
+
+/* ---------------- 手风琴容器与摘要开关 ---------------- */
+
+.governance-section {
+  min-width: 0;
+  max-width: 100%;
+  box-sizing: border-box;
+}
+
+.governance-summary {
+  width: 100%;
+  min-width: 0;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: var(--space-10, 10px);
+  padding: var(--space-10, 10px) var(--space-12, 12px);
+  border: 1px solid rgba(255, 255, 255, 0.85);
+  border-radius: 14px;
+  background: rgba(255, 255, 255, 0.78);
+  cursor: pointer;
+  text-align: left;
+  font-family: inherit;
+  color: var(--text, #3B3D3F);
+  box-sizing: border-box;
+  box-shadow: 0 2px 6px rgba(0, 0, 0, 0.03);
+  transition: border-color var(--duration-fast, 0.15s) ease, background-color var(--duration-fast, 0.15s) ease;
+}
+
+.governance-summary:active {
+  background: var(--accent-light, rgba(83, 125, 150, 0.08));
+}
+
+.governance-summary.is-expanded,
+.governance-summary[aria-expanded="true"] {
+  border-color: rgba(var(--accent-rgb, 83, 125, 150), 0.45);
+  background: rgba(255, 255, 255, 0.94);
+}
+
+.governance-summary-info {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  min-width: 0;
+  flex: 1 1 auto;
+}
+
+.governance-summary-title {
+  font-size: var(--fs-body, 0.9rem);
+  font-weight: 600;
+  color: var(--hana-text, #2B3A4E);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.governance-summary-sub {
+  font-size: var(--fs-hint, 0.7rem);
+  color: var(--text-muted, #6B6F73);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.governance-summary-meta {
+  display: inline-flex;
+  align-items: center;
+  gap: var(--space-4, 4px);
+  flex-shrink: 0;
+  color: var(--text-muted, #6B6F73);
+  font-size: var(--fs-hint, 0.7rem);
+}
+
+.governance-summary-pill {
+  padding: 2px 7px;
+  border-radius: 999px;
+  background: var(--overlay-subtle, rgba(0, 0, 0, 0.04));
+  color: var(--text-muted, #6B6F73);
+  font-weight: 500;
+  white-space: nowrap;
+}
+
+.governance-summary-chevron {
+  flex-shrink: 0;
+  display: inline-flex;
+  transition: transform var(--duration-fast, 0.15s) var(--ease-out, cubic-bezier(0.16, 1, 0.3, 1));
+}
+
+.governance-summary.is-expanded .governance-summary-chevron,
+.governance-summary[aria-expanded="true"] .governance-summary-chevron {
+  transform: rotate(180deg);
+}
+
+.governance-body {
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-10, 10px);
+  min-width: 0;
+  max-width: 100%;
+  box-sizing: border-box;
+}
+
+.governance-body[hidden],
+.governance-body.is-collapsed {
+  display: none !important;
+}
+
+/* ---------------- 子卡片与默认新会话权限 ---------------- */
+
+.governance-subcard {
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-8, 8px);
+  padding: var(--space-10, 10px) var(--space-12, 12px);
+  border: 1px solid rgba(255, 255, 255, 0.85);
+  border-radius: 14px;
+  background: rgba(255, 255, 255, 0.72);
+  box-sizing: border-box;
+  min-width: 0;
+  box-shadow: 0 1px 4px rgba(0, 0, 0, 0.02);
+}
+
+.governance-subcard-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: var(--space-8, 8px);
+  min-width: 0;
+}
+
+.governance-subcard-title {
+  font-size: var(--fs-ui, 0.82rem);
+  font-weight: 600;
+  color: var(--hana-text, #2B3A4E);
+}
+
+.governance-inline-hint {
+  font-size: var(--fs-hint, 0.7rem);
+  color: var(--accent, #537D96);
+  white-space: nowrap;
+}
+
+.governance-perm-group,
+.governance-tabs,
+.governance-effect-group,
+.governance-edit-effect-group {
+  min-width: 0;
+  max-width: 100%;
+}
+
+.governance-perm-btn:disabled,
+.governance-effect-btn:disabled,
+.governance-edit-effect-btn:disabled {
+  opacity: 0.6;
+  cursor: default;
+}
+
+.governance-tab-panel {
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-8, 8px);
+  min-width: 0;
+  max-width: 100%;
+}
+
+/* ---------------- 表单与输入框 ---------------- */
+
+.governance-rule-form {
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-8, 8px);
+  padding: var(--space-10, 10px);
+  border: 1px solid var(--border-soft, rgba(122, 96, 88, 0.14));
+  border-radius: var(--radius-md, 10px);
+  background: var(--bg-card, #FCFAF5);
+  box-sizing: border-box;
+  min-width: 0;
+}
+
+.governance-input {
+  width: 100%;
+  min-width: 0;
+  max-width: 100%;
+  padding: 8px 10px;
+  border: 1px solid var(--border-soft, rgba(122, 96, 88, 0.2));
+  border-radius: var(--radius-sm, 6px);
+  background: var(--surface-raised, #FFFDF9);
+  color: var(--text, #3B3D3F);
+  font-family: inherit;
+  font-size: var(--fs-ui, 0.82rem);
+  line-height: 1.4;
+  box-sizing: border-box;
+  outline: none;
+  transition: border-color var(--duration-fast, 0.15s) ease;
+}
+
+.governance-input:focus {
+  border-color: var(--accent, #537D96);
+}
+
+.governance-input::placeholder {
+  color: var(--text-muted, #6B6F73);
+}
+
+.governance-rule-form-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  flex-wrap: wrap;
+  gap: var(--space-8, 8px);
+  min-width: 0;
+}
+
+.governance-effect-group,
+.governance-edit-effect-group {
+  flex: 1 1 130px;
+}
+
+/* ---------------- 按钮与徽章 ---------------- */
+
+.governance-btn {
+  border: 1px solid var(--border-soft, rgba(122, 96, 88, 0.2));
+  background: var(--bg-card, #FCFAF5);
+  color: var(--text, #3B3D3F);
+  padding: 6px 12px;
+  border-radius: var(--radius-sm, 6px);
+  font-family: inherit;
+  font-size: var(--fs-caption, 0.78rem);
+  font-weight: 600;
+  line-height: 1.3;
+  white-space: nowrap;
+  cursor: pointer;
+  transition: background-color var(--duration-fast, 0.15s) ease, border-color var(--duration-fast, 0.15s) ease;
+}
+
+.governance-btn:disabled {
+  opacity: 0.55;
+  cursor: default;
+}
+
+.governance-btn-primary {
+  background: var(--accent, #537D96);
+  border-color: var(--accent, #537D96);
+  color: var(--on-accent, #FCFAF5);
+}
+
+.governance-btn-primary:active:not(:disabled) {
+  opacity: 0.88;
+}
+
+.governance-action-btn {
+  border: 1px solid var(--border-soft, rgba(122, 96, 88, 0.18));
+  background: var(--bg-card, #FCFAF5);
+  color: var(--text-light, #6B6F73);
+  padding: 4px 10px;
+  border-radius: var(--radius-sm, 6px);
+  font-family: inherit;
+  font-size: var(--fs-hint, 0.7rem);
+  font-weight: 500;
+  line-height: 1.3;
+  white-space: nowrap;
+  cursor: pointer;
+  transition: background-color var(--duration-fast, 0.15s) ease, border-color var(--duration-fast, 0.15s) ease;
+}
+
+.governance-action-btn:active:not(:disabled) {
+  background: var(--overlay-light, rgba(0, 0, 0, 0.05));
+}
+
+.governance-action-btn.is-danger {
+  color: var(--danger, #8B3A3A);
+  border-color: rgba(var(--danger-rgb, 139, 58, 58), 0.28);
+}
+
+.governance-action-btn.is-danger:active:not(:disabled) {
+  background: rgba(var(--danger-rgb, 139, 58, 58), 0.10);
+}
+
+.governance-action-btn:disabled {
+  opacity: 0.55;
+  cursor: default;
+}
+
+.governance-badge {
+  display: inline-flex;
+  align-items: center;
+  padding: 2px 7px;
+  border-radius: var(--radius-xs, 4px);
+  font-size: var(--fs-micro, 0.62rem);
+  font-weight: 600;
+  line-height: 1.3;
+  max-width: 100%;
+  white-space: nowrap;
+  background: var(--overlay-subtle, rgba(0, 0, 0, 0.04));
+  color: var(--text-muted, #6B6F73);
+}
+
+.governance-badge.is-allow,
+.governance-badge.is-ok,
+.governance-badge.is-low {
+  color: var(--green, #4B7A53);
+  background: rgba(var(--green-rgb, 123, 174, 127), 0.14);
+}
+
+.governance-badge.is-ask,
+.governance-badge.is-running,
+.governance-badge.is-medium {
+  color: var(--warning, #B7791F);
+  background: rgba(212, 136, 6, 0.12);
+}
+
+.governance-badge.is-failed,
+.governance-badge.is-high {
+  color: var(--danger, #8B3A3A);
+  background: rgba(var(--danger-rgb, 139, 58, 58), 0.12);
+}
+
+.governance-badge.is-capability,
+.governance-badge.is-media-type,
+.governance-badge.is-favorited {
+  color: var(--accent, #537D96);
+  background: var(--accent-light, rgba(var(--accent-rgb, 83, 125, 150), 0.10));
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+/* ---------------- 列表与卡片 ---------------- */
+
+.governance-list {
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-8, 8px);
+  min-width: 0;
+}
+
+.governance-media-list {
+  max-height: min(380px, 52vh);
+  overflow-y: auto;
+  overscroll-behavior: contain;
+  padding-right: 2px;
+}
+
+@supports not selector(::-webkit-scrollbar) {
+  .governance-media-list {
+    scrollbar-width: thin;
+    scrollbar-color: var(--border, rgba(122, 96, 88, 0.22)) transparent;
+  }
+}
+.governance-media-list::-webkit-scrollbar {
+  width: 4px;
+  height: 4px;
+}
+.governance-media-list::-webkit-scrollbar-track {
+  background: transparent;
+}
+.governance-media-list::-webkit-scrollbar-thumb {
+  background: var(--border, rgba(122, 96, 88, 0.22));
+  border-radius: 999px;
+}
+
+.governance-media-thumb-wrap {
+  width: 100%;
+  max-height: 180px;
+  border-radius: var(--radius-sm, 8px);
+  overflow: hidden;
+  background: var(--overlay-subtle, rgba(0, 0, 0, 0.04));
+}
+
+.governance-media-thumb {
+  display: block;
+  width: 100%;
+  max-height: 180px;
+  object-fit: cover;
+}
+
+.governance-card {
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-6, 6px);
+  padding: var(--space-10, 10px) var(--space-12, 12px);
+  border: 1px solid rgba(255, 255, 255, 0.85);
+  border-radius: 14px;
+  background: rgba(255, 255, 255, 0.72);
+  box-sizing: border-box;
+  min-width: 0;
+  max-width: 100%;
+  box-shadow: 0 1px 4px rgba(0, 0, 0, 0.02);
+}
+
+.governance-card-head {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: var(--space-6, 6px);
+  min-width: 0;
+}
+
+.governance-meta-time {
+  margin-left: auto;
+  font-size: var(--fs-micro, 0.62rem);
+  color: var(--text-muted, #6B6F73);
+  white-space: nowrap;
+}
+
+.governance-rule-text,
+.governance-audit-summary,
+.governance-media-prompt {
+  font-size: var(--fs-ui, 0.82rem);
+  color: var(--text, #3B3D3F);
+  line-height: 1.45;
+  overflow-wrap: anywhere;
+  word-break: break-word;
+  min-width: 0;
+}
+
+.governance-media-prompt {
+  display: -webkit-box;
+  -webkit-line-clamp: 3;
+  -webkit-box-orient: vertical;
+  overflow: hidden;
+}
+
+.governance-subject {
+  font-size: var(--fs-ui, 0.82rem);
+  font-weight: 600;
+  color: var(--hana-text, #2B3A4E);
+  overflow-wrap: anywhere;
+  word-break: break-word;
+  min-width: 0;
+}
+
+.governance-audit-action {
+  font-size: var(--fs-caption, 0.78rem);
+  font-weight: 600;
+  color: var(--hana-text, #2B3A4E);
+  overflow-wrap: anywhere;
+}
+
+.governance-audit-reason {
+  font-size: var(--fs-hint, 0.7rem);
+  color: var(--text-light, #6B6F73);
+  line-height: 1.4;
+  overflow-wrap: anywhere;
+  word-break: break-word;
+}
+
+.governance-card-meta {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 4px 6px;
+  min-width: 0;
+}
+
+.governance-meta-tag {
+  font-size: var(--fs-micro, 0.62rem);
+  color: var(--text-muted, #6B6F73);
+  background: var(--overlay-subtle, rgba(0, 0, 0, 0.04));
+  padding: 2px 7px;
+  border-radius: var(--radius-xs, 4px);
+  max-width: 100%;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.governance-card-actions {
+  display: flex;
+  align-items: center;
+  justify-content: flex-end;
+  flex-wrap: wrap;
+  gap: var(--space-6, 6px);
+  min-width: 0;
+}
+
+/* ---------------- 错误提示与媒体筛选条 ---------------- */
+
+.governance-error-box {
+  display: flex;
+  flex-direction: column;
+  align-items: flex-start;
+  gap: var(--space-8, 8px);
+  padding: var(--space-10, 10px) var(--space-12, 12px);
+  border-radius: var(--radius-md, 10px);
+  background: rgba(var(--danger-rgb, 139, 58, 58), 0.08);
+  border: 1px solid rgba(var(--danger-rgb, 139, 58, 58), 0.22);
+  box-sizing: border-box;
+  min-width: 0;
+}
+
+.governance-error-text,
+.governance-media-error {
+  font-size: var(--fs-hint, 0.72rem);
+  color: var(--danger, #8B3A3A);
+  line-height: 1.45;
+  overflow-wrap: anywhere;
+  word-break: break-word;
+  min-width: 0;
+}
+
+.governance-media-error {
+  padding: 6px 8px;
+  border-radius: var(--radius-sm, 6px);
+  background: rgba(var(--danger-rgb, 139, 58, 58), 0.08);
+}
+
+.governance-media-toolbar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  flex-wrap: wrap;
+  gap: var(--space-6, 6px);
+  min-width: 0;
+}
+
+.governance-media-filters {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 4px;
+  min-width: 0;
+  flex: 1 1 auto;
+}
+
+.governance-filter-btn {
+  border: 1px solid var(--border-soft, rgba(122, 96, 88, 0.16));
+  background: var(--bg-card, #FCFAF5);
+  color: var(--text-light, #6B6F73);
+  padding: 4px 9px;
+  border-radius: 999px;
+  font-family: inherit;
+  font-size: var(--fs-hint, 0.7rem);
+  font-weight: 500;
+  line-height: 1.2;
+  white-space: nowrap;
+  cursor: pointer;
+  transition: background-color var(--duration-fast, 0.15s) ease, border-color var(--duration-fast, 0.15s) ease, color var(--duration-fast, 0.15s) ease;
+}
+
+.governance-filter-btn.active {
+  background: var(--accent-light, rgba(var(--accent-rgb, 83, 125, 150), 0.12));
+  border-color: rgba(var(--accent-rgb, 83, 125, 150), 0.45);
+  color: var(--accent, #537D96);
+  font-weight: 600;
+}
+
+/* ---------------- 窄屏自适应（320px~430px） ---------------- */
+
+@media (max-width: 380px) {
+  .governance-perm-group .settings-segment-btn,
+  .governance-tabs .settings-segment-btn {
+    padding: 7px 3px;
+    font-size: var(--fs-hint, 0.7rem);
+  }
+
+  .governance-card,
+  .governance-subcard {
+    padding: var(--space-8, 8px) var(--space-10, 10px);
+  }
+}
+
+/* ---------------- 深色主题适配（data-theme='dark' 与 body.theme-dark） ---------------- */
+
+:root[data-theme="dark"] .governance-summary,
+:root[data-theme="dark"] .governance-subcard,
+:root[data-theme="dark"] .governance-card,
+body.theme-dark .governance-summary,
+body.theme-dark .governance-subcard,
+body.theme-dark .governance-card {
+  background: rgba(255, 255, 255, 0.04);
+  border-color: rgba(255, 255, 255, 0.08);
+  box-shadow: none;
+}
+
+:root[data-theme="dark"] .governance-summary.is-expanded,
+:root[data-theme="dark"] .governance-summary[aria-expanded="true"],
+body.theme-dark .governance-summary.is-expanded,
+body.theme-dark .governance-summary[aria-expanded="true"] {
+  background: rgba(var(--accent-rgb, 143, 180, 203), 0.12);
+  border-color: rgba(var(--accent-rgb, 143, 180, 203), 0.45);
+}
+
+:root[data-theme="dark"] .governance-summary:active,
+body.theme-dark .governance-summary:active {
+  background: rgba(255, 255, 255, 0.08);
+}
+
+:root[data-theme="dark"] .governance-rule-form,
+body.theme-dark .governance-rule-form {
+  background: rgba(255, 255, 255, 0.03);
+  border-color: rgba(255, 255, 255, 0.08);
+}
+
+:root[data-theme="dark"] .governance-input,
+body.theme-dark .governance-input {
+  background: rgba(255, 255, 255, 0.06);
+  border-color: rgba(255, 255, 255, 0.14);
+  color: var(--text, #E5DFD4);
+}
+
+:root[data-theme="dark"] .governance-input:focus,
+body.theme-dark .governance-input:focus {
+  border-color: var(--accent, #8FB4CB);
+}
+
+:root[data-theme="dark"] .governance-btn,
+:root[data-theme="dark"] .governance-action-btn,
+:root[data-theme="dark"] .governance-filter-btn,
+body.theme-dark .governance-btn,
+body.theme-dark .governance-action-btn,
+body.theme-dark .governance-filter-btn {
+  background: rgba(255, 255, 255, 0.06);
+  border-color: rgba(255, 255, 255, 0.12);
+  color: var(--text-light, #B5ADA1);
+}
+
+:root[data-theme="dark"] .governance-btn-primary,
+body.theme-dark .governance-btn-primary {
+  background: var(--accent, #8FB4CB);
+  border-color: var(--accent, #8FB4CB);
+  color: var(--on-accent, #14181B);
+}
+
+:root[data-theme="dark"] .governance-filter-btn.active,
+body.theme-dark .governance-filter-btn.active {
+  background: rgba(var(--accent-rgb, 143, 180, 203), 0.16);
+  border-color: rgba(var(--accent-rgb, 143, 180, 203), 0.5);
+  color: var(--accent, #8FB4CB);
+}
+
+:root[data-theme="dark"] .governance-action-btn.is-danger,
+body.theme-dark .governance-action-btn.is-danger {
+  color: var(--danger, #E59A9A);
+  border-color: rgba(var(--danger-rgb, 229, 154, 154), 0.34);
+}
+
+:root[data-theme="dark"] .governance-badge.is-allow,
+:root[data-theme="dark"] .governance-badge.is-ok,
+:root[data-theme="dark"] .governance-badge.is-low,
+body.theme-dark .governance-badge.is-allow,
+body.theme-dark .governance-badge.is-ok,
+body.theme-dark .governance-badge.is-low {
+  color: var(--green, #8CBE90);
+  background: rgba(var(--green-rgb, 140, 190, 144), 0.14);
+}
+
+:root[data-theme="dark"] .governance-badge.is-ask,
+:root[data-theme="dark"] .governance-badge.is-running,
+:root[data-theme="dark"] .governance-badge.is-medium,
+body.theme-dark .governance-badge.is-ask,
+body.theme-dark .governance-badge.is-running,
+body.theme-dark .governance-badge.is-medium {
+  color: var(--warning, #D9A961);
+  background: rgba(217, 169, 97, 0.14);
+}
+
+:root[data-theme="dark"] .governance-badge.is-failed,
+:root[data-theme="dark"] .governance-badge.is-high,
+body.theme-dark .governance-badge.is-failed,
+body.theme-dark .governance-badge.is-high {
+  color: var(--danger, #E59A9A);
+  background: rgba(var(--danger-rgb, 229, 154, 154), 0.14);
+}
+
+:root[data-theme="dark"] .governance-error-box,
+:root[data-theme="dark"] .governance-media-error,
+body.theme-dark .governance-error-box,
+body.theme-dark .governance-media-error {
+  background: rgba(var(--danger-rgb, 229, 154, 154), 0.12);
+  border-color: rgba(var(--danger-rgb, 229, 154, 154), 0.32);
+}

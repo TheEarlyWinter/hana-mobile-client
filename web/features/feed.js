@@ -2,10 +2,39 @@
 
 import { createFeedClient } from '../feed/client.js';
 import { createFeedController } from '../feed/controller.js';
-import { createFeedView } from '../feed/view.js';
+import { createFeedView, resolveFeedBadge } from '../feed/view.js';
 import { createFeedCards } from '../feed/cards.js';
 import { createFeedReadTracker } from '../feed/read-tracker.js';
 import { createFeedConversation } from '../feed/conversation.js';
+
+const SUMMARY_PREVIEW_LIMIT = 2;
+
+function buildSummary(snapshot, limit = SUMMARY_PREVIEW_LIMIT) {
+  const count = Number.isSafeInteger(snapshot?.unreadTaskCount) && snapshot.unreadTaskCount > 0
+    ? snapshot.unreadTaskCount
+    : 0;
+  const rawItems = Array.isArray(snapshot?.items) ? snapshot.items : [];
+  const items = [];
+  for (const entry of rawItems) {
+    if (!entry || typeof entry !== 'object') continue;
+    const title = typeof entry.title === 'string' ? entry.title.trim() : '';
+    if (!title) continue;
+    items.push({
+      itemId: String(entry.itemId || ''),
+      title,
+      lane: typeof entry.lane === 'string' ? entry.lane : 'content',
+      sourceName: typeof entry.source?.displayName === 'string' ? entry.source.displayName : '',
+      unread: Boolean(entry.unread),
+    });
+    if (items.length >= limit) break;
+  }
+  return {
+    unreadTaskCount: count,
+    loading: Boolean(snapshot?.loading),
+    hasError: Boolean(snapshot?.error),
+    items,
+  };
+}
 
 function eventId() {
   try {
@@ -47,6 +76,7 @@ export function createFeedFeature({
 
   let disposed = false;
   let mounted = false;
+  let mountedInSlot = false;
   let opened = false;
   let button = null;
   let badge = null;
@@ -64,6 +94,7 @@ export function createFeedFeature({
 
   const client = createFeedClient({ api });
   let controller = null;
+  const summaryListeners = new Set();
   const readTracker = createFeedReadTracker({
     document: doc,
     IntersectionObserver,
@@ -92,15 +123,41 @@ export function createFeedFeature({
     isActive: () => !disposed && Boolean(getIdentity()),
   });
 
-  function paintBadge(count) {
+  function paintBadge(snapshot) {
     if (!badge) return;
-    const value = Number.isSafeInteger(count) && count > 0 ? count : 0;
-    badge.hidden = value === 0;
-    badge.textContent = value > 99 ? '99+' : String(value);
+    const next = resolveFeedBadge(snapshot, { withLabel: mountedInSlot });
+    badge.hidden = next.hidden;
+    badge.textContent = next.text;
+  }
+
+  function notifySummary(snapshot = controller?.getState?.()) {
+    if (!summaryListeners.size || disposed) return;
+    const summary = buildSummary(snapshot);
+    for (const listener of [...summaryListeners]) {
+      try {
+        listener(summary);
+      } catch {
+        // 摘要监听异常不能打断日报状态推送。
+      }
+    }
+  }
+
+  function getSummary() {
+    if (disposed || !controller) return buildSummary(null);
+    return buildSummary(controller.getState());
+  }
+
+  function subscribeSummary(listener) {
+    if (disposed || typeof listener !== 'function') return () => {};
+    summaryListeners.add(listener);
+    return () => {
+      summaryListeners.delete(listener);
+    };
   }
 
   function onSnapshot(snapshot) {
-    paintBadge(snapshot?.unreadTaskCount);
+    paintBadge(snapshot);
+    notifySummary(snapshot);
     // 隐藏面板只更新入口角标；绝不重建隐藏卡片/iframe DOM。
     if (snapshot?.open && view && !disposed) view.render(snapshot);
   }
@@ -212,29 +269,68 @@ export function createFeedFeature({
 
   function mount() {
     if (mounted || disposed) return;
-    const holder = doc.getElementById?.('homeComposerDock');
-    const anchor = doc.getElementById?.('homeComposer');
-    if (!holder || typeof doc.createElement !== 'function') return;
+    if (typeof doc.createElement !== 'function') return;
+    const slot = doc.getElementById?.('homeFeedSlot');
+    const holder = slot || doc.getElementById?.('homeComposerDock');
+    const anchor = slot ? null : doc.getElementById?.('homeComposer');
+    if (!holder) return;
 
+    mountedInSlot = Boolean(slot);
     button = doc.createElement('button');
     button.id = 'btnFeed';
     button.type = 'button';
     button.className = 'icon-btn liquid-btn feed-entry';
     button.title = '打开手机日报';
     button.setAttribute('aria-label', '打开手机日报');
-    const label = doc.createElement('span');
-    label.className = 'feed-entry-label';
-    label.textContent = '日报';
-    badge = doc.createElement('span');
-    badge.className = 'feed-badge feed-entry-badge';
-    badge.textContent = '0';
-    badge.hidden = true;
-    const newsWindow = doc.createElement('span');
-    newsWindow.className = 'feed-entry-window';
-    newsWindow.setAttribute('aria-hidden', 'true');
-    button.appendChild(label);
-    button.appendChild(badge);
-    button.appendChild(newsWindow);
+
+    if (mountedInSlot) {
+      const head = doc.createElement('span');
+      head.className = 'home-feed-head';
+
+      const titleGroup = doc.createElement('span');
+      titleGroup.className = 'home-feed-title-group';
+
+      const label = doc.createElement('span');
+      label.className = 'feed-entry-label';
+      label.textContent = '今日日报';
+
+      badge = doc.createElement('span');
+      badge.className = 'feed-badge feed-entry-badge';
+      badge.textContent = resolveFeedBadge(null, { withLabel: true }).text;
+      badge.hidden = true;
+
+      titleGroup.appendChild(label);
+      titleGroup.appendChild(badge);
+
+      const more = doc.createElement('span');
+      more.className = 'home-feed-more';
+      more.textContent = '展开阅读 ›';
+
+      head.appendChild(titleGroup);
+      head.appendChild(more);
+
+      const lines = doc.createElement('span');
+      lines.className = 'home-feed-lines';
+      lines.id = 'homeFeedLines';
+
+      button.appendChild(head);
+      button.appendChild(lines);
+    } else {
+      const label = doc.createElement('span');
+      label.className = 'feed-entry-label';
+      label.textContent = '日报';
+      badge = doc.createElement('span');
+      badge.className = 'feed-badge feed-entry-badge';
+      badge.textContent = '0';
+      badge.hidden = true;
+      const newsWindow = doc.createElement('span');
+      newsWindow.className = 'feed-entry-window';
+      newsWindow.setAttribute('aria-hidden', 'true');
+      button.appendChild(label);
+      button.appendChild(badge);
+      button.appendChild(newsWindow);
+    }
+
     button.addEventListener('click', () => { void open(); });
     if (anchor && anchor.parentNode === holder) holder.insertBefore(button, anchor);
     else holder.appendChild(button);
@@ -332,19 +428,22 @@ export function createFeedFeature({
       view.destroy();
       view = null;
     }
-    paintBadge(0);
+    paintBadge(null);
+    notifySummary();
   }
 
   function dispose() {
     if (disposed) return;
     reset();
     disposed = true;
+    summaryListeners.clear();
     cards.destroy();
     readTracker.destroy();
     if (button) button.remove();
     button = null;
     badge = null;
     mounted = false;
+    mountedInSlot = false;
   }
 
   return {
@@ -353,6 +452,8 @@ export function createFeedFeature({
     close,
     back,
     isOpen: () => opened,
+    getSummary,
+    subscribeSummary,
     refresh,
     onChanged,
     reset,

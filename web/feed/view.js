@@ -9,6 +9,8 @@
  * - imperative 的 open/close/render 不反向派发动作；只有用户手势发 onAction。
  */
 
+import { createSvgIcon, createTopbarOrb } from '../ui-icons.js';
+
 /**
  * @typedef {object} FeedViewAction
  * @property {'refresh'|'more'|'lane'|'favorite'|'hide'|'task'|'less-like'|'explain'|'ask'|'ask-cancel'|'close'} type
@@ -46,6 +48,58 @@ function taskStateLabel(state) {
 }
 
 /**
+ * 推导日报未读角标文案与计数：
+ * - 仅当存在真实待办条目且不在纯「内容」分栏时使用「未读待办 N」；
+ * - 纯摘要/内容条目（或尚无明细时的通用计数）使用「未读 N」，避免把日报强行标为待办。
+ *
+ * @param {{ items?: Array<Record<string, any>>, lane?: string, unreadTaskCount?: number }|null|undefined} [snapshot]
+ * @param {{ withLabel?: boolean }} [options]
+ * @returns {{ count: number, kind: 'task'|'unread', text: string, hidden: boolean }}
+ */
+export function resolveFeedBadge(snapshot, { withLabel = true } = {}) {
+  const value = snapshot && typeof snapshot === 'object' ? snapshot : null;
+  const items = Array.isArray(value?.items) ? value.items : [];
+  const lane = value?.lane === 'task' || value?.lane === 'content' ? value.lane : 'all';
+  const taskCount = Number.isSafeInteger(value?.unreadTaskCount) && value.unreadTaskCount > 0
+    ? value.unreadTaskCount
+    : 0;
+  const isTaskItem = (item) => Boolean(
+    item && (item.lane === 'task' || item.laneKind === 'task' || item.task),
+  );
+  const unreadItemCount = items.filter((item) => item && item.unread).length;
+  const unreadTaskItemCount = items.filter((item) => item && item.unread && isTaskItem(item)).length;
+  const hasTasks = lane !== 'content' && items.some(isTaskItem);
+
+  let count = 0;
+  /** @type {'task'|'unread'} */
+  let kind = 'unread';
+  if (lane === 'task') {
+    // 「待办」页签按当前页签待办项实际未读数计数，不能把宿主的跨页签全量 unreadTaskCount 误标成待办未读数。
+    count = unreadTaskItemCount;
+    kind = 'task';
+  } else if (lane === 'content') {
+    count = unreadItemCount;
+    kind = 'unread';
+  } else if (hasTasks && taskCount > 0) {
+    count = taskCount;
+    kind = 'task';
+  } else {
+    count = Math.max(taskCount, unreadItemCount);
+    kind = 'unread';
+  }
+
+  const numText = count > 99 ? '99+' : String(count);
+  const label = kind === 'task' ? '未读待办' : '未读';
+  const text = withLabel ? `${label} ${numText}` : numText;
+  return {
+    count,
+    kind,
+    text,
+    hidden: count <= 0,
+  };
+}
+
+/**
  * @param {object} [options]
  * @param {Document} [options.document]
  * @param {(action: FeedViewAction) => void} [options.onAction]
@@ -64,6 +118,7 @@ export function createFeedView({
   let badgeEl = null;
   let laneEls = [];
   let listEl = null;
+  let bodyEl = null;
   let loadingEl = null;
   let errorEl = null;
   let errorTextEl = null;
@@ -82,6 +137,129 @@ export function createFeedView({
   let activeQuestion = null;
   /** @type {{itemId:string, revision:number, node:Node|null}|null} */
   let reader = null;
+  let openMenuRow = null;
+  let menuAnchorWatched = false;
+  let globalListenersAttached = false;
+  const win = doc.defaultView || globalThis;
+
+  function closeOverflowMenu() {
+    if (!openMenuRow) return;
+    const row = openMenuRow;
+    openMenuRow = null;
+    unwatchMenuAnchor();
+    row.overflowMenuEl.hidden = true;
+    // 收起就清掉限高：下次展开重新量自然高度，不留上一次的尺寸。
+    row.overflowMenuEl.style.maxHeight = '';
+    row.overflowMenuEl.classList?.toggle('open-up', false);
+    row.moreActionsBtn.setAttribute('aria-expanded', 'false');
+    row.el.classList?.toggle('has-menu-open', false);
+  }
+
+  function onMenuAnchorLost() {
+    closeOverflowMenu();
+  }
+
+  /** 菜单跟锚点走：列表自己滚动或窗口变尺寸后旧位置失效，不重新猜位置，直接收起。 */
+  function watchMenuAnchor() {
+    if (menuAnchorWatched) return;
+    menuAnchorWatched = true;
+    if (bodyEl && typeof bodyEl.addEventListener === 'function') {
+      bodyEl.addEventListener('scroll', onMenuAnchorLost, { passive: true });
+    }
+    if (win && typeof win.addEventListener === 'function') {
+      win.addEventListener('resize', onMenuAnchorLost);
+    }
+  }
+
+  function unwatchMenuAnchor() {
+    if (!menuAnchorWatched) return;
+    menuAnchorWatched = false;
+    if (bodyEl && typeof bodyEl.removeEventListener === 'function') {
+      bodyEl.removeEventListener('scroll', onMenuAnchorLost);
+    }
+    if (win && typeof win.removeEventListener === 'function') {
+      win.removeEventListener('resize', onMenuAnchorLost);
+    }
+  }
+
+  function rectOf(node) {
+    if (!node || typeof node.getBoundingClientRect !== 'function') return null;
+    const rect = node.getBoundingClientRect();
+    return rect && typeof rect.height === 'number' ? rect : null;
+  }
+
+  /**
+   * 菜单留在 row 里，位置只按实际列表容器量：先以向下展开量菜单自然高度和真实间距，
+   * 再比容器上下可用空间。放得下就不翻转，向下放不下再试向上；两侧都放不下就选较大
+   * 一侧限高，由菜单自己内部滚动。不按整屏高度猜，也不把菜单搬出容器。
+   */
+  function positionOverflowMenu(row) {
+    const menu = row.overflowMenuEl;
+    const trigger = rectOf(row.moreActionsBtn);
+    const bounds = rectOf(bodyEl);
+    menu.classList?.toggle('open-up', false);
+    menu.style.maxHeight = '';
+    const natural = rectOf(menu);
+    if (!trigger || !bounds || !natural) return;
+    const gap = Math.max(0, natural.top - trigger.bottom);
+    const spaceDown = bounds.bottom - trigger.bottom - gap;
+    const spaceUp = trigger.top - gap - bounds.top;
+    const fitsDown = natural.height <= spaceDown;
+    const fitsUp = natural.height <= spaceUp;
+    const openUp = fitsDown ? false : fitsUp ? true : spaceUp > spaceDown;
+    const space = openUp ? spaceUp : spaceDown;
+    menu.classList?.toggle('open-up', openUp);
+    if (natural.height > space) menu.style.maxHeight = `${Math.max(0, Math.floor(space))}px`;
+  }
+
+  function onDocClick(event) {
+    if (!openMenuRow) return;
+    const target = event?.target || null;
+    const wrap = openMenuRow.moreWrap;
+    if (target && wrap && typeof wrap.contains === 'function' && wrap.contains(target)) {
+      return;
+    }
+    closeOverflowMenu();
+  }
+
+  function onDocKeydown(event) {
+    if (!openMenuRow || event?.key !== 'Escape') return;
+    const trigger = openMenuRow.moreActionsBtn;
+    closeOverflowMenu();
+    if (trigger && typeof trigger.focus === 'function') {
+      try { trigger.focus({ preventScroll: true }); } catch { trigger.focus(); }
+    }
+  }
+
+  function attachGlobalListeners() {
+    if (globalListenersAttached || typeof doc.addEventListener !== 'function') return;
+    doc.addEventListener('click', onDocClick);
+    doc.addEventListener('keydown', onDocKeydown);
+    globalListenersAttached = true;
+  }
+
+  function detachGlobalListeners() {
+    if (!globalListenersAttached || typeof doc.removeEventListener !== 'function') return;
+    doc.removeEventListener('click', onDocClick);
+    doc.removeEventListener('keydown', onDocKeydown);
+    globalListenersAttached = false;
+  }
+
+  function toggleOverflowMenu(row, event) {
+    if (event && typeof event.stopPropagation === 'function') event.stopPropagation();
+    if (row.pending) return;
+    if (openMenuRow === row) {
+      closeOverflowMenu();
+      return;
+    }
+    closeOverflowMenu();
+    openMenuRow = row;
+    row.overflowMenuEl.hidden = false;
+    positionOverflowMenu(row);
+    row.moreActionsBtn.setAttribute('aria-expanded', 'true');
+    row.el.classList?.toggle('has-menu-open', true);
+    watchMenuAnchor();
+  }
 
   function send(action) {
     if (destroyed) return;
@@ -113,14 +291,19 @@ export function createFeedView({
     panel = make('section', 'feed-view');
     panel.hidden = true;
     const head = make('header', 'feed-head');
-    const backButton = makeButton('feed-back', '返回', () => back());
+    const backButton = makeButton('feed-back topbar-hit-btn', undefined, () => back());
+    backButton.title = '返回';
     backButton.setAttribute('aria-label', '返回日报列表');
+    backButton.appendChild(createTopbarOrb(doc, 'arrow-left', { width: 19, height: 19 }));
     const title = make('div', 'feed-title', '日报');
-    badgeEl = make('span', 'feed-badge', '0');
+    badgeEl = make('span', 'feed-badge', '');
     badgeEl.hidden = true;
-    const refresh = makeButton('feed-refresh', '刷新', () => send({ type: 'refresh' }));
+    const refresh = makeButton('feed-refresh topbar-hit-btn', undefined, () => send({ type: 'refresh' }));
+    refresh.title = '刷新';
     refresh.setAttribute('aria-label', '刷新日报');
+    refresh.appendChild(createTopbarOrb(doc, 'refresh', { width: 17, height: 17 }));
     attach(head, backButton, title, badgeEl, refresh);
+    attachGlobalListeners();
 
     const lanes = make('nav', 'feed-lanes');
     const definitions = [
@@ -136,6 +319,7 @@ export function createFeedView({
     });
 
     const body = make('div', 'feed-body');
+    bodyEl = body;
     loadingEl = make('div', 'feed-state feed-loading', '正在取今天的日报…');
     errorEl = make('div', 'feed-state feed-error');
     errorEl.hidden = true;
@@ -148,7 +332,6 @@ export function createFeedView({
     noticeEl.hidden = true;
     noticeEl.setAttribute?.('role', 'status');
     listEl = make('div', 'feed-list');
-    attach(body, loadingEl, errorEl, emptyEl, noticeEl, listEl);
 
     const foot = make('footer', 'feed-foot');
     moreEl = makeButton('feed-more', '加载更多', () => {
@@ -158,12 +341,14 @@ export function createFeedView({
     moreEl.hidden = true;
     foot.appendChild(moreEl);
 
-    attach(panel, head, lanes, body, foot);
+    attach(body, loadingEl, errorEl, emptyEl, noticeEl, listEl, foot);
+    attach(panel, head, lanes, body);
     doc.body.appendChild(panel);
     return panel;
   }
 
   function openQuestion(itemId) {
+    closeOverflowMenu();
     const row = rows.get(itemId);
     if (!row || destroyed) return;
     if (activeQuestion && activeQuestion.itemId === itemId) {
@@ -210,14 +395,17 @@ export function createFeedView({
     readerEl = make('section', 'feed-reader');
     readerEl.hidden = true;
     const head = make('header', 'feed-reader-head');
-    const backButton = makeButton('feed-reader-back', '返回列表', () => backFromReader());
+    const backButton = makeButton('feed-reader-back topbar-hit-btn', undefined, () => backFromReader());
+    backButton.title = '返回列表';
     backButton.setAttribute('aria-label', '返回日报列表');
+    backButton.appendChild(createTopbarOrb(doc, 'arrow-left', { width: 19, height: 19 }));
     readerTitleEl = make('div', 'feed-reader-title', '');
     attach(head, backButton, readerTitleEl);
     readerBodyEl = make('div', 'feed-reader-body');
     const foot = make('footer', 'feed-reader-foot');
+    const hint = make('span', 'feed-reader-hint', '围绕这篇继续追问');
     const askButton = makeButton('feed-reader-ask', '继续聊', () => continueChat());
-    foot.appendChild(askButton);
+    attach(foot, hint, askButton);
     attach(readerEl, head, readerBodyEl, foot);
     (panel || doc.body).appendChild(readerEl);
     return readerEl;
@@ -264,6 +452,7 @@ export function createFeedView({
 
   function openReader(itemId) {
     if (destroyed) return;
+    closeOverflowMenu();
     const row = rows.get(itemId);
     if (!row) return;
     if (reader && reader.itemId === itemId && reader.revision === row.item.revision) return;
@@ -410,6 +599,8 @@ export function createFeedView({
     row.lessBtn.disabled = pending;
     row.readBtn.disabled = pending;
     row.askOpenBtn.disabled = pending;
+    row.moreActionsBtn.disabled = pending;
+    if (pending && openMenuRow === row) closeOverflowMenu();
 
     const taskSig = JSON.stringify({ task: item.task || null, pending });
     if (taskSig !== row.taskSig) {
@@ -443,25 +634,6 @@ export function createFeedView({
     tasksEl.hidden = true;
 
     const actionsEl = make('div', 'feed-item-actions');
-    const favoriteBtn = makeButton('feed-favorite', '收藏', () => {
-      if (row.pending) return;
-      send({ type: 'favorite', itemId: row.item.itemId, value: !row.item.favorite });
-    });
-    const hideBtn = makeButton('feed-hide', '隐藏', () => {
-      if (row.pending) return;
-      send({ type: 'hide', itemId: row.item.itemId });
-    });
-    const lessBtn = makeButton('feed-less-like', '少推这类', () => {
-      if (row.pending) return;
-      send({ type: 'less-like', itemId: row.item.itemId });
-    });
-    const explainBtn = makeButton('feed-explain', '为什么看到', () => {
-      if (row.pending) return;
-      row.explainOpen = !row.explainOpen;
-      explainEl.hidden = !explainEl.textContent || !row.explainOpen;
-      send({ type: 'explain', itemId: row.item.itemId });
-    });
-    explainBtn.hidden = true;
     const readBtn = makeButton('feed-read', '阅读全文', () => {
       if (row.pending) return;
       openReader(row.item.itemId);
@@ -470,7 +642,52 @@ export function createFeedView({
       if (row.pending) return;
       openQuestion(row.item.itemId);
     });
-    attach(actionsEl, favoriteBtn, hideBtn, lessBtn, explainBtn, readBtn, askOpenBtn);
+    const favoriteBtn = makeButton('feed-favorite', '收藏', () => {
+      if (row.pending) return;
+      send({ type: 'favorite', itemId: row.item.itemId, value: !row.item.favorite });
+    });
+
+    const moreWrap = make('div', 'feed-more-wrap');
+    const moreActionsBtn = makeButton('feed-more-actions-btn', undefined, (event) => {
+      toggleOverflowMenu(row, event);
+    });
+    moreActionsBtn.title = '更多操作';
+    moreActionsBtn.setAttribute('aria-label', '更多操作');
+    moreActionsBtn.setAttribute('aria-haspopup', 'menu');
+    moreActionsBtn.setAttribute('aria-expanded', 'false');
+    moreActionsBtn.appendChild(createSvgIcon(doc, 'more-dots', { width: 16, height: 16 }));
+
+    const overflowMenuEl = make('div', 'feed-overflow-menu');
+    overflowMenuEl.setAttribute('role', 'menu');
+    overflowMenuEl.hidden = true;
+
+    const explainBtn = makeButton('feed-overflow-item feed-explain', '为什么看到', () => {
+      if (row.pending) return;
+      closeOverflowMenu();
+      row.explainOpen = !row.explainOpen;
+      explainEl.hidden = !explainEl.textContent || !row.explainOpen;
+      send({ type: 'explain', itemId: row.item.itemId });
+    });
+    explainBtn.setAttribute('role', 'menuitem');
+    explainBtn.hidden = true;
+
+    const lessBtn = makeButton('feed-overflow-item feed-less-like', '少推这类', () => {
+      if (row.pending) return;
+      closeOverflowMenu();
+      send({ type: 'less-like', itemId: row.item.itemId });
+    });
+    lessBtn.setAttribute('role', 'menuitem');
+
+    const hideBtn = makeButton('feed-overflow-item feed-hide', '隐藏', () => {
+      if (row.pending) return;
+      closeOverflowMenu();
+      send({ type: 'hide', itemId: row.item.itemId });
+    });
+    hideBtn.setAttribute('role', 'menuitem');
+
+    attach(overflowMenuEl, explainBtn, lessBtn, hideBtn);
+    attach(moreWrap, moreActionsBtn, overflowMenuEl);
+    attach(actionsEl, readBtn, askOpenBtn, favoriteBtn, moreWrap);
 
     const questionEl = make('div', 'feed-question');
     questionEl.hidden = true;
@@ -504,6 +721,9 @@ export function createFeedView({
       lessBtn,
       readBtn,
       askOpenBtn,
+      moreWrap,
+      moreActionsBtn,
+      overflowMenuEl,
       questionEl,
       questionInput,
       questionError,
@@ -544,9 +764,9 @@ export function createFeedView({
     const items = Array.isArray(value.items) ? value.items : [];
     const pending = new Set(Array.isArray(value.pendingIds) ? value.pendingIds : []);
 
-    const count = Number.isSafeInteger(value.unreadTaskCount) ? value.unreadTaskCount : 0;
-    badgeEl.hidden = count <= 0;
-    badgeEl.textContent = count > 99 ? '99+' : String(count);
+    const badge = resolveFeedBadge(value, { withLabel: true });
+    badgeEl.hidden = badge.hidden;
+    badgeEl.textContent = badge.hidden ? '' : badge.text;
 
     const lane = value.lane === 'task' || value.lane === 'content' ? value.lane : 'all';
     for (const button of laneEls) {
@@ -567,6 +787,7 @@ export function createFeedView({
       seen.add(item.itemId);
       let row = rows.get(item.itemId);
       if (row && row.item.revision !== item.revision) {
+        if (openMenuRow === row) closeOverflowMenu();
         if (activeQuestion && activeQuestion.itemId === item.itemId) {
           cancelActiveQuestion({ discard: true });
         }
@@ -586,6 +807,7 @@ export function createFeedView({
 
     for (const [itemId, row] of [...rows]) {
       if (seen.has(itemId)) continue;
+      if (openMenuRow === row) closeOverflowMenu();
       if (activeQuestion && activeQuestion.itemId === itemId) {
         cancelActiveQuestion({ discard: true });
       }
@@ -616,6 +838,7 @@ export function createFeedView({
     }
     panel.hidden = true;
     isOpenFlag = false;
+    closeOverflowMenu();
     closeReader();
     hideNotice();
     closeQuestion({ discard: true });
@@ -625,6 +848,10 @@ export function createFeedView({
 
   function back() {
     if (destroyed) return;
+    if (openMenuRow) {
+      closeOverflowMenu();
+      return;
+    }
     if (activeQuestion) {
       const itemId = activeQuestion.itemId;
       closeQuestion({ discard: false });
@@ -640,6 +867,9 @@ export function createFeedView({
     send({ type: 'close' });
   }
 
+  /**
+   * @param {{ itemId?: string, text?: string, pending?: boolean, error?: unknown }} [state]
+   */
   function setQuestionState({ itemId, text, pending, error } = {}) {
     if (!activeQuestion || activeQuestion.itemId !== itemId) return;
     const row = rows.get(itemId);
@@ -670,12 +900,15 @@ export function createFeedView({
   function destroy() {
     if (destroyed) return;
     destroyed = true;
+    closeOverflowMenu();
+    detachGlobalListeners();
     closeReader();
     closeQuestion({ discard: true });
     rows.clear();
     if (panel) panel.remove();
     panel = null;
     listEl = null;
+    bodyEl = null;
     badgeEl = null;
     laneEls = [];
     noticeEl = null;

@@ -243,7 +243,7 @@ await t('条目必需字段缺失 / 非法值都抛中文错误', async () => {
   const cases = [
     [makeEntry({ sourceEntryId: undefined }), /sourceEntryId/],
     [makeEntry({ id: undefined }), /id/],
-    [makeEntry({ actor: 'system' }), /actor/],
+    [makeEntry({ actor: 'bot' }), /actor/],
     [makeEntry({ occurredAt: '昨天' }), /occurredAt/],
     [makeEntry({ item: { kind: 'text' } }), /文本/],
     [makeEntry({ item: { kind: 'gift', giftId: 'g1' } }), /item\.kind/],
@@ -485,6 +485,229 @@ await t('构造参数校验与未设置 agentId 的中文报错', async () => {
 
   assert.throws(() => client.setAgentId(''), /agentId/);
   assert.throws(() => client.setAgentId(null), /agentId/);
+});
+
+/* ---- 7. 通话回执（1.6.20-beta）与系统通知 ---- */
+
+await t('actor: system 与 call / notice 条目正常归一化，未知 kind 仍报错', async () => {
+  const callEntry = makeEntry({
+    id: 'e-call',
+    sourceEntryId: 'src-call',
+    actor: 'system',
+    item: {
+      kind: 'call',
+      callId: 'call_1',
+      durationMs: 83400,
+      summaryStatus: 'ready',
+      shortSummary: '聊了聊论文',
+      detailSummary: '详细摘要',
+      turns: [
+        { role: 'user', text: '你好', at: '2026-12-05T02:00:00.000Z' },
+        { role: 'assistant', text: '嗯，插一句', interrupted: true },
+        { role: 'system', text: '应被丢弃' },
+        { role: 'user' },
+        'not-an-object',
+      ],
+      cards: [
+        { cardId: 'c1', title: '卡片一', block: { kind: 'html' }, savedToChat: true },
+        { cardId: 'c2', title: '卡片二', savedToChat: false },
+        { title: '缺 cardId' },
+      ],
+    },
+  });
+  const noticeEntry = makeEntry({
+    id: 'e-notice',
+    sourceEntryId: 'src-notice',
+    actor: 'system',
+    item: { kind: 'notice', text: '日报已生成', jobId: 'job_1' },
+  });
+  const { request } = createRecorder({ entries: [callEntry, noticeEntry], hasMore: false, typing: false });
+  const client = createCasualClient({ request, agentId: 'a' });
+  const page = await client.loadPage();
+  const byId = new Map(page.entries.map((entry) => [entry.id, entry]));
+
+  assert.equal(byId.get('e-call').actor, 'system');
+  assert.deepEqual(byId.get('e-call').item, {
+    kind: 'call',
+    callId: 'call_1',
+    durationMs: 83400,
+    turns: [
+      { role: 'user', text: '你好', at: '2026-12-05T02:00:00.000Z' },
+      { role: 'assistant', text: '嗯，插一句', interrupted: true },
+    ],
+    cards: [
+      { cardId: 'c1', title: '卡片一', block: { kind: 'html' }, savedToChat: true },
+      { cardId: 'c2', title: '卡片二' },
+    ],
+    summaryStatus: 'ready',
+    shortSummary: '聊了聊论文',
+    detailSummary: '详细摘要',
+  });
+  assert.deepEqual(byId.get('e-notice').item, { kind: 'notice', text: '日报已生成', jobId: 'job_1' });
+
+  // 默认值与容错：缺 durationMs → 0；summaryStatus 认不出 → pending；非数组 turns/cards → 空
+  const minimal = makeEntry({
+    id: 'e-call-2',
+    sourceEntryId: 'src-call-2',
+    actor: 'system',
+    item: { kind: 'call', callId: 'call_2', summaryStatus: 'weird', durationMs: -5, turns: 'no', cards: null },
+  });
+  const { request: request2 } = createRecorder({ entries: [minimal], hasMore: false, typing: false });
+  const page2 = await createCasualClient({ request: request2, agentId: 'a' }).loadPage();
+  assert.deepEqual(page2.entries[0].item, {
+    kind: 'call',
+    callId: 'call_2',
+    durationMs: 0,
+    turns: [],
+    cards: [],
+    summaryStatus: 'pending',
+  });
+
+  const { request: request3 } = createRecorder({
+    entries: [makeEntry({ item: { kind: 'poll', question: '?' } })],
+    hasMore: false,
+    typing: false,
+  });
+  const err = await caught(() => createCasualClient({ request: request3, agentId: 'a' }).loadPage());
+  assert.match(err.message, /item\.kind/);
+});
+
+await t('loadStyle 只在 showCallButton === false 时附加键', async () => {
+  const off = createRecorder({ stylePackId: 'paper', appearance: null, showCallButton: false });
+  assert.deepEqual(await createCasualClient({ request: off.request, agentId: 'a' }).loadStyle(), {
+    stylePackId: 'paper',
+    appearance: null,
+    showCallButton: false,
+  });
+
+  for (const payload of [
+    { stylePackId: 'paper', appearance: null },
+    { stylePackId: 'paper', appearance: null, showCallButton: true },
+  ]) {
+    const res = await createCasualClient({ request: async () => payload, agentId: 'a' }).loadStyle();
+    assert.equal('showCallButton' in res, false, '缺省 / true 时不得附加该键');
+  }
+});
+
+await t('loadCallCapability：路径 / query 与 missing 过滤', async () => {
+  const { request, calls } = createRecorder({
+    canStreamRecord: true,
+    canSpeak: false,
+    missing: ['tts', 'streaming_asr', 'unknown_cap'],
+  });
+  const client = createCasualClient({ request, agentId: 'hanako' });
+  const result = await client.loadCallCapability();
+  assert.equal(calls[0].path, '/api/casual/call-capability?agentId=hanako');
+  assert.equal(calls[0].method, 'GET');
+  assert.deepEqual(result, { canStreamRecord: true, canSpeak: false, missing: ['tts', 'streaming_asr'] });
+
+  await client.loadCallCapability('agent/b 1');
+  const query = new URLSearchParams(calls[1].path.split('?')[1]);
+  assert.equal(query.get('agentId'), 'agent/b 1', 'override 的 agentId 要做 URL 编码');
+
+  const badCases = [
+    [{ canStreamRecord: 'yes', canSpeak: true, missing: [] }, /canStreamRecord/],
+    [{ canStreamRecord: true, canSpeak: 1 }, /canSpeak/],
+    [[], /通话能力/],
+  ];
+  for (const [payload, pattern] of badCases) {
+    const client2 = createCasualClient({ request: async () => payload, agentId: 'a' });
+    const err = await caught(() => client2.loadCallCapability());
+    assert.match(err.message, pattern);
+  }
+
+  const noAgent = createCasualClient({ request: async () => ({}) });
+  assert.match((await caught(() => noAgent.loadCallCapability())).message, /agentId/);
+  assert.match((await caught(() => noAgent.loadCallCapability(''))).message, /agentId/);
+});
+
+await t('saveCallCard：路径编码、body 形状与回执归一化', async () => {
+  const payloadEntry = makeEntry({
+    id: 'e-call-new',
+    sourceEntryId: 'src-call-new',
+    actor: 'system',
+    item: {
+      kind: 'call',
+      callId: 'call_9',
+      durationMs: 1000,
+      turns: [],
+      cards: [{ cardId: 'card_1', title: '新卡' }],
+      summaryStatus: 'ready',
+    },
+  });
+  const { request, calls } = createRecorder({
+    ok: true,
+    entryId: 'e-call-new',
+    cardId: 'card_1',
+    entries: [payloadEntry],
+  });
+  const client = createCasualClient({ request, agentId: 'hanako' });
+
+  const result = await client.saveCallCard({ callId: 'call_9', cardId: 'card/1:2' });
+  assert.equal(calls[0].path, '/api/casual/hanako/call-cards/card%2F1%3A2/save', 'cardId 必须逐段编码');
+  assert.equal(calls[0].method, 'POST');
+  assert.deepEqual(JSON.parse(calls[0].body), { callId: 'call_9' });
+  assert.equal(result.ok, true);
+  assert.equal(result.entryId, 'e-call-new');
+  assert.equal(result.cardId, 'card_1');
+  assert.equal(result.entries.length, 1);
+  assert.equal(result.entries[0].item.kind, 'call');
+
+  await client.saveCallCard({ callId: 'call_9', cardId: 'card_1', callEntryId: 'entry-1' });
+  assert.deepEqual(JSON.parse(calls[1].body), { callId: 'call_9', callEntryId: 'entry-1' });
+
+  // 回执缺 entryId / cardId 不判失败；ok:false 透传
+  const lenient = createCasualClient({ request: async () => ({ entries: [] }), agentId: 'a' });
+  const slim = await lenient.saveCallCard({ callId: 'c', cardId: 'k' });
+  assert.equal(slim.ok, true);
+  assert.equal(slim.entryId, '');
+  assert.equal(slim.cardId, '');
+
+  const denied = createCasualClient({ request: async () => ({ ok: false, entries: [] }), agentId: 'a' });
+  assert.equal((await denied.saveCallCard({ callId: 'c', cardId: 'k' })).ok, false);
+
+  const client3 = createCasualClient({ request: async () => ({ entries: [] }), agentId: 'a' });
+  assert.match((await caught(() => client3.saveCallCard({ callId: '', cardId: 'k' }))).message, /callId/);
+  assert.match((await caught(() => client3.saveCallCard({ callId: 'c', cardId: ' ' }))).message, /cardId/);
+  assert.match(
+    (await caught(() => client3.saveCallCard({ callId: 'c', cardId: 'k', callEntryId: '' }))).message,
+    /callEntryId/,
+  );
+
+  const broken = createCasualClient({ request: async () => ({ ok: true }), agentId: 'a' });
+  assert.match((await caught(() => broken.saveCallCard({ callId: 'c', cardId: 'k' }))).message, /entries/);
+});
+
+await t('approval 条目保留 1.6.22-beta 待决选项并支持 expired 状态', async () => {
+  const entry = makeEntry({
+    id: 'e-ap-rich',
+    sourceEntryId: 's-ap-rich',
+    item: {
+      kind: 'approval',
+      approvalId: 'ap_9',
+      pendingDecisionId: 'ap_9',
+      pendingDecisionKind: 'auto_review_escalation',
+      originNodeId: 'node_2',
+      title: '授权我用一下 发消息？',
+      status: 'pending',
+      detail: 'Automatic approval review could not produce a valid decision.',
+      pendingOptions: [
+        { id: 'approve', label: '允许', role: 'approve' },
+        { id: 'deny', label: '拒绝', role: 'deny' },
+      ],
+    },
+  });
+  const expiredEntry = makeEntry({
+    id: 'e-ap-exp',
+    sourceEntryId: 's-ap-exp',
+    item: { kind: 'approval', approvalId: 'ap_old', title: '旧授权', status: 'expired' },
+  });
+  const { request } = createRecorder({ entries: [entry, expiredEntry], hasMore: false, typing: false });
+  const page = await createCasualClient({ request, agentId: 'hanako' }).loadPage();
+  assert.equal(page.entries[0].item.pendingDecisionKind, 'auto_review_escalation');
+  assert.equal(page.entries[0].item.originNodeId, 'node_2');
+  assert.equal(page.entries[0].item.pendingOptions.length, 2);
+  assert.equal(page.entries[1].item.status, 'expired');
 });
 
 console.log(bad === 0 ? '\nALL PASS' : `\n${bad} FAILED`);

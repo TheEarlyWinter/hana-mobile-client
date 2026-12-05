@@ -1,0 +1,247 @@
+/* web/skill-picker.css — 技能选择面板（底部弹出 + 输入框上方的已选 chip）
+ *
+ * 命名空间全部落在 .skill-picker-* 与 .skill-chip 上；配色一律取主题变量，
+ * 不新引硬编码色值，换主题（含 dark）不需要改这里。
+ * 层级 250：压在设置抽屉（150/151）与附件菜单之上，仍在 toast 之下。
+ */
+
+/* 底边跟随 --kb：软键盘弹出时整块面板上移，不压在键盘下面。
+   注意不能用 inset: 0，那会把 bottom 重新钉回物理视口。 */
+.skill-picker {
+  position: fixed;
+  top: 0;
+  left: 0;
+  right: 0;
+  bottom: var(--kb, 0px);
+  z-index: 250;
+  display: flex;
+  align-items: flex-end;
+}
+
+.skill-picker[hidden] {
+  display: none !important;
+}
+
+.skill-picker-mask {
+  position: absolute;
+  inset: 0;
+  background: rgba(30, 25, 20, 0.28);
+  backdrop-filter: blur(8px);
+  -webkit-backdrop-filter: blur(8px);
+}
+
+.skill-picker-sheet {
+  position: relative;
+  display: flex;
+  flex-direction: column;
+  width: 100%;
+  max-height: min(72vh, 560px, calc(100vh - var(--kb, 0px) - var(--safe-top, 0px)));
+  box-sizing: border-box;
+  padding-bottom: var(--safe-bottom, 0px);
+  background: var(--bg-glass, rgba(250, 248, 242, 0.92));
+  backdrop-filter: blur(14px) saturate(130%);
+  -webkit-backdrop-filter: blur(14px) saturate(130%);
+  border-top: 1px solid var(--border-soft, rgba(122, 96, 88, 0.14));
+  border-radius: var(--radius-page, 18px) var(--radius-page, 18px) 0 0;
+  box-shadow: 0 -12px 40px rgba(50, 40, 30, 0.1);
+  font-family: var(--font-ui, system-ui, sans-serif);
+  color: var(--text, rgba(59, 61, 63, 1));
+}
+
+.skill-picker-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  flex-shrink: 0;
+  padding: var(--space-12, 12px) var(--space-16, 16px) var(--space-8, 8px);
+}
+
+.skill-picker-title {
+  font-size: var(--fs-title, 1rem);
+  font-weight: 700;
+  color: var(--hana-text, rgba(43, 58, 78, 1));
+}
+
+.skill-picker-close {
+  width: 32px;
+  height: 32px;
+  padding: 0;
+  border: none;
+  border-radius: var(--radius-lg, 16px);
+  background: transparent;
+  color: var(--text-light, rgba(107, 111, 115, 1));
+  font-size: var(--fs-body, 0.9rem);
+  line-height: 1;
+  cursor: pointer;
+}
+
+.skill-picker-search {
+  flex-shrink: 0;
+  margin: 0 var(--space-16, 16px) var(--space-8, 8px);
+  padding: var(--space-8, 8px) var(--space-12, 12px);
+  border: 1px solid var(--border-soft, rgba(122, 96, 88, 0.14));
+  border-radius: var(--radius-md, 10px);
+  background: var(--surface-raised, rgba(255, 253, 249, 1));
+  color: var(--text, rgba(59, 61, 63, 1));
+  font-family: inherit;
+  font-size: var(--fs-ui, 0.82rem);
+}
+
+.skill-picker-search:focus {
+  outline: 2px solid var(--accent, rgba(83, 125, 150, 1));
+  outline-offset: -1px;
+}
+
+.skill-picker-status {
+  flex-shrink: 0;
+  display: flex;
+  align-items: center;
+  gap: var(--space-8, 8px);
+  padding: 0 var(--space-16, 16px) var(--space-8, 8px);
+  color: var(--text-light, rgba(107, 111, 115, 1));
+  font-size: var(--fs-caption, 0.78rem);
+}
+
+.skill-picker-status[hidden] {
+  display: none !important;
+}
+
+.skill-picker-retry {
+  padding: 2px var(--space-8, 8px);
+  border: 1px solid var(--border-soft, rgba(122, 96, 88, 0.14));
+  border-radius: var(--radius-sm, 6px);
+  background: transparent;
+  color: var(--accent, rgba(83, 125, 150, 1));
+  font-family: inherit;
+  font-size: var(--fs-caption, 0.78rem);
+  cursor: pointer;
+}
+
+.skill-picker-retry[hidden] {
+  display: none !important;
+}
+
+/* 列表自己滚：面板限高之后必须在内部消化溢出，不能把整页顶出去。 */
+.skill-picker-list {
+  flex: 1 1 auto;
+  min-height: 0;
+  max-height: 58vh;
+  overflow-y: auto;
+  overscroll-behavior: contain;
+  -webkit-overflow-scrolling: touch;
+  display: flex;
+  flex-direction: column;
+  gap: 5px;
+  padding: 0 var(--space-12, 12px) var(--space-12, 12px);
+}
+
+.skill-picker-item {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  width: 100%;
+  box-sizing: border-box;
+  padding: var(--space-8, 8px) var(--space-12, 12px);
+  border: 1px solid var(--border-soft, rgba(122, 96, 88, 0.14));
+  border-radius: var(--radius-md, 10px);
+  background: var(--bg-card, rgba(252, 250, 245, 1));
+  color: var(--hana-text, rgba(43, 58, 78, 1));
+  font-family: inherit;
+  text-align: left;
+  cursor: pointer;
+  transition: border-color var(--duration-fast, 120ms) var(--ease-out, ease-out),
+    background-color var(--duration-fast, 120ms) var(--ease-out, ease-out);
+}
+
+.skill-picker-item.is-selected {
+  border-color: rgba(var(--accent-rgb, 83, 125, 150), 0.45);
+  background: var(--accent-light, rgba(83, 125, 150, 0.08));
+}
+
+.skill-picker-item-name {
+  min-width: 0;
+  overflow-wrap: anywhere;
+  word-break: break-word;
+  font-size: var(--fs-ui, 0.82rem);
+  font-weight: 600;
+  line-height: 1.3;
+}
+
+.skill-picker-item-desc {
+  display: -webkit-box;
+  -webkit-box-orient: vertical;
+  -webkit-line-clamp: 2;
+  line-clamp: 2;
+  overflow: hidden;
+  min-width: 0;
+  overflow-wrap: anywhere;
+  word-break: break-word;
+  font-size: var(--fs-caption, 0.78rem);
+  line-height: 1.38;
+  color: var(--text-light, rgba(107, 111, 115, 1));
+}
+
+/* 输入框上方的已选区：空着不占高（模块置 hidden），有内容横向滚。 */
+#homeSkillBar,
+#skillBar {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  overflow-x: auto;
+  overscroll-behavior-x: contain;
+  scrollbar-width: none;
+}
+
+#homeSkillBar[hidden],
+#skillBar[hidden] {
+  display: none !important;
+}
+
+#homeSkillBar::-webkit-scrollbar,
+#skillBar::-webkit-scrollbar {
+  display: none;
+}
+
+.skill-chip {
+  display: inline-flex;
+  align-items: center;
+  flex: 0 0 auto;
+  max-width: min(60vw, 220px);
+  padding: 2px var(--space-8, 8px);
+  border: 1px solid rgba(var(--accent-rgb, 83, 125, 150), 0.32);
+  border-radius: 999px;
+  background: var(--accent-light, rgba(83, 125, 150, 0.08));
+  color: var(--accent, rgba(83, 125, 150, 1));
+  font-family: inherit;
+  font-size: var(--fs-hint, 0.7rem);
+  cursor: pointer;
+}
+
+.skill-chip-text {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+/* 输入区独立的「✦ 使用技能」按钮在已选技能态下给轻量强调，与已选 chip 保持同色系。 */
+:root #btnHomeSkills.has-skills,
+:root #btnSkills.has-skills {
+  border: 1px solid rgba(var(--accent-rgb, 83, 125, 150), 0.35);
+  background: var(--accent-light, rgba(83, 125, 150, 0.1));
+  color: var(--accent, rgba(83, 125, 150, 1));
+}
+
+:root[data-theme="dark"] .skill-picker-item {
+  border-color: var(--border-soft, rgba(255, 255, 255, 0.08));
+  background: var(--overlay-subtle, rgba(255, 255, 255, 0.04));
+  color: var(--hana-text, rgba(232, 232, 237, 1));
+}
+
+:root[data-theme="dark"] .skill-picker-item.is-selected {
+  border-color: rgba(var(--accent-rgb, 115, 162, 189), 0.5);
+  background: rgba(var(--accent-rgb, 115, 162, 189), 0.16);
+}
+
+:root[data-theme="dark"] .skill-picker-item-desc {
+  color: var(--text-light, rgba(160, 166, 174, 1));
+}

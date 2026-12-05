@@ -12,6 +12,9 @@
  *   2. 组件层：style.css 与几个组件 CSS 里那些「白玻璃 / 白纸」字面量，
  *      在深色下会变成刺眼的白片，这里按组件逐个压深（背景、边框、阴影、骨架屏、浮层）。
  *
+ * 底色不裸写：浮层底 / 卡片底 / 半透明描边一律由变量层的 --bg-rgb、--card-rgb、
+ * --border-rgb、--text-rgb 派生（见「辅助色」那块），换冷色皮肤时只改这四个 rgb 源。
+ *
  * 配色原则：暖色深底（不是纯黑），保住「暖纸」的调性；文字用暖白；
  * 强调色换成更亮的钢蓝，因为浅色那支 #537D96 在深底上对比不足。
  */
@@ -28,12 +31,12 @@
     --bg:           #171310;
     --bg-texture:   none;
     --bg-card:      #1E1A17;
-    --bg-glass:     rgba(24, 20, 17, 0.94);
+    --bg-glass:     rgba(var(--bg-rgb), 0.94);
 
     /* 主色调：深底上要更亮才够对比 */
     --accent:       #8FB4CB;
     --accent-hover: #A6C6DA;
-    --accent-light: rgba(143, 180, 203, 0.14);
+    --accent-light: rgba(var(--accent-rgb), 0.14);
 
     /* 文字：暖白三档，越次要越暗 */
     --text:         #E5DFD4;
@@ -41,7 +44,7 @@
     --text-muted:   #9C9387;
 
     /* 边框与阴影 */
-    --border:       rgba(229, 216, 200, 0.15);
+    --border:       rgba(var(--border-rgb), 0.15);
     --shadow:       rgba(0, 0, 0, 0.50);
 
     /* 状态色 */
@@ -54,7 +57,7 @@
 
     /* 便笺 */
     --jian-note-bg:     #26211B;
-    --jian-note-border: rgba(200, 175, 140, 0.16);
+    --jian-note-border: rgba(var(--jian-note-rgb), 0.16);
 
     /* 聊天专用 */
     --hana-text:    #F0EAE0;
@@ -62,20 +65,39 @@
     --content-chat-ink:      #E7E1D6;
     --content-document-ink:  #E2DCD1;
     --content-secondary-ink: #A79F93;
-    --mood-bg:      rgba(226, 150, 180, 0.10);
+    --mood-bg:      rgba(var(--mood-rgb), 0.10);
     --mood-text:    #E8AEC9;
-    --mood-border:  rgba(226, 150, 180, 0.22);
+    --mood-border:  rgba(var(--mood-rgb), 0.22);
     --tool-bg:      rgba(255, 255, 255, 0.05);
     --tool-text:    #9C9387;
-    --user-bg:      rgba(143, 180, 203, 0.14);
-    --drop-overlay-bg: rgba(23, 19, 16, 0.86);
+    --user-bg:      rgba(var(--accent-rgb), 0.14);
+    --drop-overlay-bg: rgba(var(--bg-rgb), 0.86);
     --attach-bg:    rgba(255, 255, 255, 0.05);
 
-    /* 辅助色（用于 rgba 拆分和语义色） */
+    /* 辅助色（用于 rgba 拆分和语义色）。
+       --accent-rgb 是 accent 家族的单一来源：--accent-light、--user-bg、--term-selection-bg
+       以及组件层里的半透明描边全部由这三个数派生（换皮肤只改这里 + --accent + --accent-hover，
+       派生色自动跟上）。所以这一块不能再写 rgba(143, 180, 203, …) 字面量。 */
     --accent-rgb:   143, 180, 203;
     --coral-rgb:    233, 156, 153;
     --danger:       #E59A9A;
     --danger-rgb:   229, 154, 154;
+
+    /* 中性底色的 rgb 源：浮层底 / 卡片底 / 半透明描边一律由这里派生，不再裸写暖棕字面量。
+       为什么：深色现在只有暖纸一支，看不出问题；但组件层里那些「深棕 + α」的浮层底如果继续
+       写死，将来接冷色深皮（蓝灰 / 石墨）时，浮层与卡片就会在冷底上露出暖棕方块。而且同类
+       浮层原来散着 5 个近似值（26,22,19 / 30,26,22 / 32,28,24 …，差 1~8/255，肉眼看不出来），
+       换配色时根本不知道哪个才是「浮层底」。收口成两支之后，浮层 = rgba(var(--bg-rgb), α)、
+       卡片 = rgba(var(--card-rgb), α)，描边与次要字 = rgba(var(--border-rgb|--text-rgb), α)。 */
+    --bg-rgb:       23, 19, 16;     /* = --bg #171310 */
+    --card-rgb:     30, 26, 22;     /* = --bg-card #1E1A17 */
+    --border-rgb:   229, 216, 200;  /* = 浅色那支暖白描边 #E5D8C8 */
+    --text-rgb:     229, 223, 212;  /* = --text #E5DFD4 */
+    /* 便笺描边与心情色同属「暖调语义色」，也拆出 rgb 源：它们跟配色走，但跟中性底色不是一支，
+       混在浮层里会让人误以为「便笺描边 = 浮层底」。 */
+    --jian-note-rgb: 200, 175, 140;
+    --mood-rgb:      226, 150, 180;
+
     /* 浅色里的「黑色叠加」在深色里必须翻成「白色叠加」，否则等于隐形 */
     --overlay-subtle: rgba(255, 255, 255, 0.045);
     --overlay-light:  rgba(255, 255, 255, 0.075);
@@ -84,15 +106,12 @@
     --input-card-active-border-color: rgba(255, 255, 255, 0.24);
     --overlay-strong: rgba(255, 255, 255, 0.17);
 
-    /* Select 下拉箭头：SVG 内联必须硬编码颜色，这里换成浅灰描边（跟随 --text-muted） */
-    --select-arrow: url("data:image/svg+xml,%3Csvg width='10' height='6' viewBox='0 0 10 6' xmlns='http://www.w3.org/2000/svg'%3E%3Cpath d='M1 1l4 4 4-4' stroke='%239C9387' fill='none' stroke-width='1.5' stroke-linecap='round'/%3E%3C/svg%3E");
-
     /* 终端调色：深色主题为深底 + 浅字（浅色主题反过来是 accent 底 + 卡白字） */
     --term-bg:                 #1B1815;
     --term-fg:                 #E5DFD4;
     --term-cursor:             #8FB4CB;
     --term-cursor-accent:      #1B1815;
-    --term-selection-bg:       rgba(143, 180, 203, 0.28);
+    --term-selection-bg:       rgba(var(--accent-rgb), 0.28);
     --term-ansi-black:         #2A2622;
     --term-ansi-red:           #E58B8B;
     --term-ansi-green:         #9BCD9B;
@@ -118,11 +137,16 @@
     --surface-raised:   #201C18;
     --surface:          #1E1A17;
     --surface-hover:    rgba(255, 255, 255, 0.06);
-    --border-soft:      rgba(229, 216, 200, 0.10);
+    --border-soft:      rgba(var(--border-rgb), 0.10);
+    /* 聊天输入卡与工作区预览的底色：都是「比内容面亮/暗一档的暖纸」，属于同一类卡片底，
+       但各自差 8~14/255，没有合并（合并会改动层次比，见 .composer-card 那段注释）。
+       取值留在变量层，组件层只吃 token，冷色皮肤改这里即可。 */
+    --composer-card-bg: #282420;
+    --workspace-preview-bg: #1D1916;
 
     --text-main:        #E7E1D6;
     --text-sub:         #B0A79B;
-    --text-hint:        rgba(229, 216, 200, 0.55);
+    --text-hint:        rgba(var(--text-rgb), 0.55);
     --text-secondary:   #ACA396;
     /* mark / 命中高亮的文字色：浅色是「更深的蓝」，深色要「更亮的蓝」 */
     --accent-dark:      #CFE1EC;
@@ -149,7 +173,8 @@
   box-shadow: 0 2px 8px rgba(0, 0, 0, 0.35);
   color: var(--hana-text);
 }
-:root[data-theme='dark'] .liquid-btn:active {
+:root[data-theme='dark'] .liquid-btn:active,
+:root[data-theme='dark'] .topbar-hit-btn:active .liquid-btn {
   background: rgba(255, 255, 255, 0.12);
 }
 
@@ -161,8 +186,8 @@
   box-shadow: none;
 }
 :root[data-theme='dark'] .field:focus {
-  border-color: rgba(143, 180, 203, 0.55);
-  box-shadow: 0 0 0 3px rgba(143, 180, 203, 0.14);
+  border-color: rgba(var(--accent-rgb), 0.55);
+  box-shadow: 0 0 0 3px rgba(var(--accent-rgb), 0.14);
 }
 
 /* 登录主按钮：浅色是「写死的中蓝渐变 + 白字」，深色下 --on-accent 翻成深墨，
@@ -193,9 +218,9 @@
   box-shadow: none;
 }
 :root[data-theme='dark'] .agent-pill.active {
-  background: rgba(143, 180, 203, 0.16);
-  border-color: rgba(143, 180, 203, 0.55);
-  box-shadow: 0 4px 14px rgba(0, 0, 0, 0.35), 0 0 0 2px rgba(143, 180, 203, 0.12);
+  background: rgba(var(--accent-rgb), 0.16);
+  border-color: rgba(var(--accent-rgb), 0.55);
+  box-shadow: 0 4px 14px rgba(0, 0, 0, 0.35), 0 0 0 2px rgba(var(--accent-rgb), 0.12);
   color: var(--accent);
 }
 :root[data-theme='dark'] .agent-pill-avatar {
@@ -204,14 +229,14 @@
 
 /* 首页悬浮输入岛 */
 :root[data-theme='dark'] .home-composer-card {
-  background: rgba(38, 33, 28, 0.86);
+  background: rgba(var(--card-rgb), 0.86);
   border-color: rgba(255, 255, 255, 0.10);
   border-top-color: rgba(255, 255, 255, 0.14);
   box-shadow: 0 16px 36px rgba(0, 0, 0, 0.45), 0 2px 6px rgba(0, 0, 0, 0.30);
 }
 :root[data-theme='dark'] .home-composer-card:focus-within {
-  border-color: rgba(143, 180, 203, 0.55);
-  box-shadow: 0 18px 40px rgba(0, 0, 0, 0.45), 0 0 0 2px rgba(143, 180, 203, 0.14);
+  border-color: rgba(var(--accent-rgb), 0.55);
+  box-shadow: 0 18px 40px rgba(0, 0, 0, 0.45), 0 0 0 2px rgba(var(--accent-rgb), 0.14);
 }
 :root[data-theme='dark'] .home-input::placeholder {
   color: var(--text-muted);
@@ -232,9 +257,13 @@
   background: rgba(255, 255, 255, 0.12);
 }
 /* 发送键：浅色是近黑药丸，深色下近黑会消失，改用亮 accent 配深墨字 */
+:root[data-theme='dark'] {
+  --cta-primary-bg: var(--accent);
+  --cta-primary-fg: var(--on-accent);
+}
 :root[data-theme='dark'] .btn-home-send {
-  background: var(--accent);
-  color: var(--on-accent);
+  background: var(--cta-primary-bg);
+  color: var(--cta-primary-fg);
   box-shadow: 0 2px 8px rgba(0, 0, 0, 0.40);
 }
 
@@ -248,7 +277,7 @@
   background: rgba(0, 0, 0, 0.55);
 }
 :root[data-theme='dark'] .history-drawer-panel {
-  background: rgba(26, 22, 19, 0.94);
+  background: rgba(var(--card-rgb), 0.94);
   border-right-color: rgba(255, 255, 255, 0.08);
   box-shadow: 12px 0 36px rgba(0, 0, 0, 0.50);
 }
@@ -258,12 +287,37 @@
 
 /* 聊天输入卡：浅色是「比纸更白的卡片浮在纸上」；深色若沿用 --bg-card（#1E1A17），
  * 就变成比内容面 --surface-raised（#201C18）更暗，视觉语义从「浮起」翻成「凹陷」。
- * 这里给一档比内容面亮的值 #282420（三个通道各 +8，暖调不变），把层次转回来：
+ * 这里给一档比内容面亮的值 --composer-card-bg #282420（三个通道各 +8，暖调不变），把层次转回来：
  * 卡片对内容面 1.10:1（浅色同一对 1.03:1）、正文 --text #E5DFD4 压上去 11.6:1。
  * 阴影不用改：0.45 黑在亮一档的卡片下反而更容易看出投影。 */
 :root[data-theme='dark'] .composer-card {
-  background: #282420;
-  box-shadow: 0 2px 14px rgba(0, 0, 0, 0.45);
+  background: var(--composer-card-bg);
+  border-color: rgba(255, 255, 255, 0.10);
+  border-top-color: rgba(255, 255, 255, 0.14);
+  box-shadow: 0 12px 32px rgba(0, 0, 0, 0.45), 0 2px 6px rgba(0, 0, 0, 0.28);
+}
+:root[data-theme='dark'] .composer-card:focus-within {
+  border-color: rgba(var(--accent-rgb), 0.55);
+  box-shadow: 0 14px 34px rgba(0, 0, 0, 0.48), 0 0 0 2px rgba(var(--accent-rgb), 0.14);
+}
+:root[data-theme='dark'] .composer-tools {
+  border-top-color: rgba(255, 255, 255, 0.08);
+}
+:root[data-theme='dark'] .tool-btn {
+  background: rgba(255, 255, 255, 0.06);
+  border-color: rgba(255, 255, 255, 0.06);
+  color: var(--text);
+}
+:root[data-theme='dark'] .tool-btn:active {
+  background: rgba(255, 255, 255, 0.12);
+}
+:root[data-theme='dark'] .model-chip {
+  background: rgba(255, 255, 255, 0.06);
+  border-color: rgba(255, 255, 255, 0.08);
+  color: var(--text-light);
+}
+:root[data-theme='dark'] .model-chip:active {
+  background: rgba(255, 255, 255, 0.12);
 }
 
 /* 会话骨架屏：浅色下是「比纸更深的灰」，深色下必须翻成「比底更亮的白」 */
@@ -289,7 +343,7 @@
 
 /* 附件缩略图上的「上传中」蒙层：浅色蒙层在深色下会发白 */
 :root[data-theme='dark'] .attach-chip .attach-pending {
-  background: rgba(23, 19, 16, 0.82);
+  background: rgba(var(--bg-rgb), 0.82);
 }
 
 /* 启动盘底：红色条 + 白字，深色下把红压深一点，保住白字对比 */
@@ -303,14 +357,82 @@
   background: var(--bg-card);
 }
 
-/* 归档会话面板：浅色走 --surface 回退的纯白，深色必须给深底 */
+/* 归档会话面板与抽屉入口：浅色走暖纸卡片，深色给轻微提亮描边行 */
 :root[data-theme='dark'] .archive-panel {
   background: var(--bg);
 }
+:root[data-theme='dark'] .archive-panel-head {
+  background: var(--bg-glass);
+  border-bottom-color: rgba(255, 255, 255, 0.08);
+}
+:root[data-theme='dark'] .archive-panel-title {
+  color: var(--hana-text);
+}
+:root[data-theme='dark'] .archive-panel-filter-input {
+  background: rgba(255, 255, 255, 0.06);
+  border-color: rgba(255, 255, 255, 0.14);
+  color: var(--text);
+}
+:root[data-theme='dark'] .archive-panel-filter-input:focus {
+  border-color: var(--accent);
+}
+:root[data-theme='dark'] .archive-panel-filter-clear {
+  background: rgba(255, 255, 255, 0.14);
+  color: var(--text-muted);
+}
+:root[data-theme='dark'] .archive-panel-row,
+:root[data-theme='dark'] .archive-panel-skeleton-card {
+  background: rgba(255, 255, 255, 0.045);
+  border-color: var(--border);
+}
+:root[data-theme='dark'] .archive-panel-restore {
+  background: rgba(var(--accent-rgb), 0.16);
+  color: var(--accent);
+}
+:root[data-theme='dark'] .archive-entry {
+  background: rgba(255, 255, 255, 0.045);
+  border-color: var(--border);
+  color: var(--text);
+}
+:root[data-theme='dark'] .archive-entry:hover,
+:root[data-theme='dark'] .archive-entry:focus-visible {
+  background: rgba(255, 255, 255, 0.09);
+  border-color: rgba(255, 255, 255, 0.18);
+  color: var(--text);
+}
 
-/* 工作区只读预览里的大段文本：浅底黑字贴在深色壳上像一张白纸，翻成深底浅字 */
-:root[data-theme='dark'] .workspace-preview-text {
-  background: #1D1916;
+/* 工作区只读预览里的大段文本与 Markdown：浅底黑字贴在深色壳上像一张白纸，翻成深底浅字 */
+:root[data-theme='dark'] .workspace-preview-text,
+:root[data-theme='dark'] .workspace-preview-md {
+  background: var(--workspace-preview-bg);
+  color: var(--text);
+}
+:root[data-theme='dark'] .workspace-preview-md .md-h,
+:root[data-theme='dark'] .file-preview-doc.md .md-h {
+  color: var(--text-main);
+}
+:root[data-theme='dark'] .workspace-preview-md a,
+:root[data-theme='dark'] .file-preview-doc.md a {
+  color: var(--accent);
+}
+:root[data-theme='dark'] .workspace-root-pill {
+  background: rgba(255, 255, 255, 0.06);
+  border-color: rgba(255, 255, 255, 0.14);
+  color: var(--text);
+}
+:root[data-theme='dark'] .workspace-root-pill:focus-within {
+  border-color: var(--accent);
+}
+:root[data-theme='dark'] .workspace-root-select option {
+  background: var(--bg-card);
+  color: var(--text);
+}
+:root[data-theme='dark'] .workspace-root-chevron {
+  color: var(--text-muted);
+}
+:root[data-theme='dark'] .workspace-upload-btn {
+  background: rgba(255, 255, 255, 0.06);
+  border-color: rgba(255, 255, 255, 0.14);
   color: var(--text);
 }
 
@@ -330,22 +452,52 @@
 
 /* 会话操作（重命名 / 归档 / 删除） */
 :root[data-theme='dark'] .sa-sheet {
-  background: rgba(30, 26, 22, 0.94);
+  background: rgba(var(--card-rgb), 0.94);
   border-color: rgba(255, 255, 255, 0.08);
   border-top-color: rgba(255, 255, 255, 0.12);
   box-shadow: 0 -4px 32px rgba(0, 0, 0, 0.50);
 }
 
 /* 消息操作菜单 */
-:root[data-theme='dark'] .msg-actions-item {
+:root[data-theme='dark'] .msg-actions-panel {
+  background: rgba(var(--card-rgb), 0.96);
+  border-color: rgba(255, 255, 255, 0.08);
+  border-top-color: rgba(255, 255, 255, 0.12);
+  box-shadow: 0 -8px 32px rgba(0, 0, 0, 0.52);
+}
+
+:root[data-theme='dark'] .msg-actions-handle {
+  background: rgba(255, 255, 255, 0.18);
+}
+
+:root[data-theme='dark'] .msg-actions-tile,
+:root[data-theme='dark'] .msg-actions-group {
   background: rgba(255, 255, 255, 0.05);
   border-color: rgba(255, 255, 255, 0.08);
   box-shadow: none;
 }
 
+:root[data-theme='dark'] .msg-actions-row + .msg-actions-row {
+  border-top-color: rgba(255, 255, 255, 0.08);
+}
+
+:root[data-theme='dark'] .msg-actions-row .msg-actions-icon {
+  background: rgba(255, 255, 255, 0.07);
+}
+
+:root[data-theme='dark'] .msg-actions-cancel {
+  background: rgba(255, 255, 255, 0.05);
+}
+
+:root[data-theme='dark'] .msg-branch-pop {
+  background: rgba(var(--card-rgb), 0.97);
+  border-color: rgba(255, 255, 255, 0.12);
+  box-shadow: 0 12px 34px rgba(0, 0, 0, 0.56);
+}
+
 /* 授权确认弹窗 */
 :root[data-theme='dark'] .h-confirm-modal {
-  background: rgba(32, 28, 24, 0.94);
+  background: rgba(var(--card-rgb), 0.94);
   border-color: rgba(255, 255, 255, 0.08);
   border-top-color: rgba(255, 255, 255, 0.12);
   box-shadow: 0 16px 40px rgba(0, 0, 0, 0.55);
@@ -366,7 +518,7 @@
   background: rgba(0, 0, 0, 0.50);
 }
 :root[data-theme='dark'] .settings-drawer {
-  background: rgba(26, 22, 19, 0.92);
+  background: rgba(var(--card-rgb), 0.92);
   border-left-color: rgba(255, 255, 255, 0.08);
   box-shadow: -12px 0 40px rgba(0, 0, 0, 0.50);
 }
@@ -383,12 +535,25 @@
   box-shadow: none;
 }
 :root[data-theme='dark'] .settings-model-item.active {
-  background: rgba(143, 180, 203, 0.14);
-  border-color: rgba(143, 180, 203, 0.50);
+  background: rgba(var(--accent-rgb), 0.14);
+  border-color: rgba(var(--accent-rgb), 0.50);
   box-shadow: 0 4px 14px rgba(0, 0, 0, 0.35);
 }
 :root[data-theme='dark'] .settings-model-item.disabled:active {
   background: rgba(255, 255, 255, 0.04);
+}
+:root[data-theme='dark'] .settings-model-summary {
+  background: rgba(255, 255, 255, 0.04);
+  border-color: rgba(255, 255, 255, 0.08);
+  box-shadow: none;
+}
+:root[data-theme='dark'] .settings-model-summary.is-expanded,
+:root[data-theme='dark'] .settings-model-summary[aria-expanded="true"] {
+  background: rgba(var(--accent-rgb), 0.12);
+  border-color: rgba(var(--accent-rgb), 0.45);
+}
+:root[data-theme='dark'] .settings-model-summary:active {
+  background: rgba(255, 255, 255, 0.08);
 }
 :root[data-theme='dark'] .settings-section-badge.warning {
   background: rgba(229, 154, 154, 0.14);
@@ -398,7 +563,7 @@
   background: rgba(255, 255, 255, 0.04);
 }
 :root[data-theme='dark'] .settings-segment-btn.active {
-  background: rgba(143, 180, 203, 0.16);
+  background: rgba(var(--accent-rgb), 0.16);
   color: var(--accent);
   box-shadow: 0 1px 4px rgba(0, 0, 0, 0.35);
 }
@@ -442,21 +607,62 @@
   box-shadow: 0 1px 10px rgba(0, 0, 0, 0.45);
 }
 
-/* 日报（feed.css，不含报纸卡）：未读角标与两个主行动写死了 #FFFDF9 白字，
- * 深色里 --accent 提亮成亮蓝后，白字压上去直接糊成一片白。
- * 首页那张「报纸」纸片 .feed-entry 是刻意的白纸，保持原样。 */
-:root[data-theme='dark'] .feed-badge,
-:root[data-theme='dark'] .feed-question-send,
-:root[data-theme='dark'] .feed-reader-ask {
+/* 日报（feed.css，不含报纸卡）：提问发送键在深色里走 accent 实底配 --on-accent；
+ * .feed-badge 已统一切为 --accent-light + --accent，.feed-reader-ask 走 --cta-primary-*，无需重写白字。
+ * 这里补上溢出菜单暗色浮层质感，与搜索/详情弹窗一致。 */
+:root[data-theme='dark'] .feed-question-send {
   color: var(--on-accent);
 }
+:root[data-theme='dark'] .feed-overflow-menu {
+  background: rgba(var(--card-rgb), 0.98);
+  border-color: rgba(255, 255, 255, 0.12);
+  box-shadow: 0 12px 28px rgba(0, 0, 0, 0.55);
+}
+:root[data-theme='dark'] .feed-overflow-item:not(:disabled):active,
+:root[data-theme='dark'] .feed-overflow-item:not(:disabled):hover {
+  background: rgba(255, 255, 255, 0.08);
+}
 
-/* 闲聊（casual.css）：自己那侧的气泡与发送键同样是「accent 实底 + #FFFFFF」，
- * 深色下 accent 变亮后白字读不出来；改成 accent 上的深墨（与发送键、
- * 确认弹窗主按钮同一套做法）。 */
+/* 闲聊（casual.css）与主聊天用户气泡：实底 accent + --on-accent 深墨文字；输入岛保持同一套深色分层 */
 :root[data-theme='dark'] .casual-row--user .casual-bubble,
-:root[data-theme='dark'] .casual-send-btn {
+:root[data-theme='dark'] .bubble-user {
   color: var(--on-accent);
+}
+:root[data-theme='dark'] .user-skill-chip {
+  background: rgba(var(--accent-rgb), 0.16);
+  border-color: rgba(var(--accent-rgb), 0.30);
+}
+:root[data-theme='dark'] .bubble-user .md-p code,
+:root[data-theme='dark'] .bubble-user code,
+:root[data-theme='dark'] .bubble-user .md-code {
+  background: rgba(0, 0, 0, 0.10);
+  border-color: rgba(0, 0, 0, 0.14);
+}
+:root[data-theme='dark'] .bubble-user .md-quote {
+  border-left-color: rgba(0, 0, 0, 0.35);
+}
+:root[data-theme='dark'] .bubble-user .md-hr {
+  background: rgba(0, 0, 0, 0.18);
+}
+:root[data-theme='dark'] .bubble-user .md-table th,
+:root[data-theme='dark'] .bubble-user .md-table td {
+  border-color: rgba(0, 0, 0, 0.16);
+}
+:root[data-theme='dark'] .bubble-user .md-table th {
+  background: rgba(0, 0, 0, 0.08);
+}
+:root[data-theme='dark'] .casual-composer {
+  background: var(--composer-card-bg);
+  border-color: rgba(255, 255, 255, 0.10);
+  border-top-color: rgba(255, 255, 255, 0.14);
+  box-shadow: 0 12px 32px rgba(0, 0, 0, 0.45), 0 2px 6px rgba(0, 0, 0, 0.28);
+}
+:root[data-theme='dark'] .casual-composer:focus-within {
+  border-color: rgba(var(--accent-rgb), 0.55);
+  box-shadow: 0 14px 34px rgba(0, 0, 0, 0.48), 0 0 0 2px rgba(var(--accent-rgb), 0.14);
+}
+:root[data-theme='dark'] .casual-input::placeholder {
+  color: var(--text-muted);
 }
 
 /* ------------------------------------------------------------------ */
@@ -474,9 +680,14 @@
 }
 
 :root[data-theme='dark'] .message-search-dialog {
-  background: rgba(30, 26, 22, 0.98);
+  background: rgba(var(--card-rgb), 0.98);
   border: 1px solid rgba(255, 255, 255, 0.10);
+  border-top: 0;
   box-shadow: 0 -4px 32px rgba(0, 0, 0, 0.50);
+}
+:root[data-theme='dark'] .message-search-header {
+  background: rgba(var(--card-rgb), 0.98);
+  border-bottom-color: rgba(255, 255, 255, 0.10);
 }
 
 /* 搜索框边界：浅色那支 --border（白 0.15）压在 #171310 上只有 1.44:1，
@@ -547,4 +758,241 @@
 }
 :root[data-theme='dark'] .subagent-chip.is-openable:active {
   background: var(--overlay-strong);
+}
+
+/* ------------------------------------------------------------------ */
+/* 7. 首页轻内容卡片（home.css）                                        */
+/* ------------------------------------------------------------------ */
+
+:root[data-theme='dark'] .home-feed-slot .feed-entry,
+:root[data-theme='dark'] .home-recent-card {
+  background: rgba(var(--card-rgb), 0.88);
+  border-color: rgba(255, 255, 255, 0.09);
+  box-shadow: 0 4px 16px rgba(0, 0, 0, 0.28);
+}
+
+:root[data-theme='dark'] .home-feed-slot .feed-entry:active,
+:root[data-theme='dark'] .home-recent-card:active {
+  background: rgba(255, 255, 255, 0.10);
+}
+
+:root[data-theme='dark'] .home-recent-ns {
+  background: rgba(255, 255, 255, 0.07);
+}
+
+:root[data-theme='dark'] .home-recent-ns.is-home {
+  background: rgba(var(--accent-rgb), 0.18);
+  color: var(--accent);
+}
+
+/* ---- 闲聊通话回执与记录抽屉：浅色底在深色主题下会发白，逐块覆写 ---- */
+:root[data-theme='dark'] .casual-call-receipt {
+  background: var(--surface-raised, #201C18);
+  border-color: var(--border-soft, rgba(var(--border-rgb), 0.14));
+  color: var(--text, #E5E0D8);
+}
+
+:root[data-theme='dark'] .casual-call-receipt:hover {
+  background: rgba(255, 255, 255, 0.08);
+}
+
+:root[data-theme='dark'] .casual-call-drawer {
+  background: var(--bg, #15120F);
+  border-top-color: var(--border-soft, rgba(var(--border-rgb), 0.12));
+  box-shadow: 0 -14px 38px rgba(0, 0, 0, 0.5);
+}
+
+:root[data-theme='dark'] .casual-call-drawer-mask {
+  background: rgba(0, 0, 0, 0.52);
+}
+
+:root[data-theme='dark'] .casual-call-turn {
+  background: var(--surface-raised, #201C18);
+}
+
+:root[data-theme='dark'] .casual-call-turn--user {
+  background: rgba(255, 255, 255, 0.06);
+}
+
+:root[data-theme='dark'] .casual-call-drawer-card {
+  background: var(--surface-raised, #201C18);
+  border-color: var(--border-soft, rgba(var(--border-rgb), 0.12));
+}
+
+:root[data-theme='dark'] .casual-call-drawer-save {
+  border-color: var(--border-soft, rgba(var(--border-rgb), 0.16));
+  color: var(--accent, #8FB4CB);
+}
+
+:root[data-theme='dark'] .casual-call-drawer-save[disabled] {
+  background: rgba(255, 255, 255, 0.07);
+  color: var(--text-muted, #9C9387);
+}
+
+/* ---------------- 闲聊实时语音通话（全屏层 / 胶囊 / 弹窗） ---------------- */
+
+/* 浮层底：用一组很弱的白色叠加把中央区从深底里托出来，不靠径向渐变撑对比 */
+:root[data-theme='dark'] .casual-call-overlay {
+  background:
+    radial-gradient(120% 55% at 50% 0%, rgba(var(--accent-rgb), 0.12) 0%, transparent 64%),
+    var(--bg);
+}
+
+:root[data-theme='dark'] .casual-call-iconbtn {
+  background: rgba(255, 255, 255, 0.05);
+  border-color: rgba(255, 255, 255, 0.09);
+}
+
+:root[data-theme='dark'] .casual-call-chip {
+  background: rgba(var(--accent-rgb), 0.16);
+  color: var(--accent, #8FB4CB);
+}
+
+:root[data-theme='dark'] .casual-call-chip[data-state='thinking'],
+:root[data-theme='dark'] .casual-call-chip[data-state='muted'] {
+  background: rgba(255, 255, 255, 0.07);
+  color: var(--text-muted, #9C9387);
+}
+
+:root[data-theme='dark'] .casual-call-chip[data-state='speaking'] {
+  background: var(--accent, #8FB4CB);
+  color: var(--on-accent, #171310);
+}
+
+:root[data-theme='dark'] .casual-call-avatar {
+  background: rgba(255, 255, 255, 0.05);
+  border-color: rgba(var(--accent-rgb), 0.28);
+}
+
+:root[data-theme='dark'] .casual-call-barge {
+  background: rgba(255, 255, 255, 0.04);
+  color: var(--accent, #8FB4CB);
+  border-color: var(--accent, #8FB4CB);
+}
+
+:root[data-theme='dark'] .casual-call-card-stage {
+  background: var(--bg-card, #1E1A17);
+  border-color: rgba(255, 255, 255, 0.09);
+}
+
+:root[data-theme='dark'] .casual-call-card-tab {
+  border-color: rgba(255, 255, 255, 0.1);
+  color: var(--text-muted, #9C9387);
+}
+
+:root[data-theme='dark'] .casual-call-card-tab.is-active {
+  background: var(--accent, #8FB4CB);
+  border-color: var(--accent, #8FB4CB);
+  color: var(--on-accent, #171310);
+}
+
+:root[data-theme='dark'] .casual-call-card-btn {
+  border-color: rgba(255, 255, 255, 0.12);
+}
+
+:root[data-theme='dark'] .casual-call-card-save {
+  border-color: var(--accent, #8FB4CB);
+  color: var(--accent, #8FB4CB);
+}
+
+:root[data-theme='dark'] .casual-call-captions {
+  background: rgba(255, 255, 255, 0.045);
+}
+
+:root[data-theme='dark'] .casual-call-caption-tag {
+  background: rgba(255, 255, 255, 0.08);
+  border-color: rgba(255, 255, 255, 0.1);
+  color: var(--text-muted, #9C9387);
+}
+
+:root[data-theme='dark'] .casual-call-auxbtn {
+  background: rgba(255, 255, 255, 0.05);
+  color: var(--text-muted, #9C9387);
+}
+
+:root[data-theme='dark'] .casual-call-auxbtn.is-on {
+  background: rgba(var(--accent-rgb), 0.18);
+  border-color: var(--accent, #8FB4CB);
+  color: var(--accent, #8FB4CB);
+}
+
+:root[data-theme='dark'] .casual-call-hangup {
+  background: var(--danger, #E59A9A);
+  color: #2A1A18;
+  box-shadow: 0 6px 18px rgba(var(--danger-rgb), 0.24);
+}
+
+:root[data-theme='dark'] .casual-call-pill {
+  background: rgba(var(--bg-rgb), 0.94);
+  border-color: rgba(255, 255, 255, 0.16);
+  box-shadow:
+    0 8px 24px rgba(0, 0, 0, 0.56),
+    0 0 0 0.5px rgba(255, 255, 255, 0.06),
+    inset 0 0.5px 0 rgba(255, 255, 255, 0.14);
+}
+
+:root[data-theme='dark'] .casual-call-pill-hangup {
+  background: #E5484D;
+  color: #fff;
+}
+
+:root[data-theme='dark'] .casual-call-dialog {
+  background: rgba(var(--bg-rgb), 0.62);
+}
+
+:root[data-theme='dark'] .casual-call-dialog-card {
+  background: var(--bg-card, #1E1A17);
+  box-shadow: 0 20px 52px rgba(0, 0, 0, 0.62);
+}
+
+:root[data-theme='dark'] .casual-call-dialog-ok {
+  background: var(--accent, #8FB4CB);
+  color: var(--on-accent, #171310);
+}
+
+:root[data-theme='dark'] .casual-header-call {
+  color: var(--text-muted, #9C9387);
+}
+
+:root[data-theme='dark'] .casual-header-call--active {
+  background: rgba(var(--accent-rgb), 0.18);
+  color: var(--accent, #8FB4CB);
+}
+
+/* 通话悬浮审批条：深色磨砂底必须从 rGB 变量派生，不能写死暖色字面量 */
+:root[data-theme='dark'] .casual-call-approval-toast {
+  background: rgba(var(--bg-rgb), 0.86);
+  border-color: rgba(var(--border-rgb), 0.16);
+  box-shadow: 0 16px 38px rgba(0, 0, 0, 0.45), 0 2px 8px rgba(0, 0, 0, 0.28);
+}
+
+:root[data-theme='dark'] .casual-call-approval-badge {
+  background: rgba(var(--accent-rgb), 0.18);
+  color: var(--accent, #8FB4CB);
+}
+
+:root[data-theme='dark'] .casual-call-approval-btn {
+  border-color: rgba(var(--border-rgb), 0.22);
+}
+
+/* 主按钮：深色下强调色偏浅，不能用白字 */
+:root[data-theme='dark'] .casual-call-approval-btn.is-primary,
+:root[data-theme='dark'] .casual-approval-btn.is-primary {
+  background: var(--accent, #8FB4CB);
+  color: var(--on-accent, #17202a);
+}
+
+:root[data-theme='dark'] .casual-call-approval-done {
+  background: rgba(var(--accent-rgb), 0.18);
+  color: var(--accent, #8FB4CB);
+}
+
+:root[data-theme='dark'] .casual-approval-btn {
+  border-color: rgba(var(--border-rgb), 0.22);
+}
+
+:root[data-theme='dark'] .casual-card-loading,
+:root[data-theme='dark'] .casual-card-fallback {
+  background: rgba(var(--bg-rgb), 0.55);
+  border-color: rgba(var(--border-rgb), 0.16);
 }

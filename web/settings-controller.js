@@ -18,6 +18,22 @@
 export const STORAGE_KEY_FONT_SIZE = 'hana-mobile:chat-font-size';
 export const DEFAULT_FONT_SIZE = '15px';
 
+/** 思考级别中文友好映射（设置抽屉与快捷选模型弹层共用同一份文案）。 */
+export const THINKING_LEVEL_LABELS = Object.freeze({
+  off: '关闭',
+  low: '低',
+  medium: '中',
+  high: '高',
+  xhigh: '极高',
+  max: '最大',
+});
+
+/** @param {string|null|undefined} level */
+export function formatThinkingLevel(level) {
+  if (!level) return '';
+  return THINKING_LEVEL_LABELS[level] || level;
+}
+
 export const FONT_SIZE_OPTIONS = Object.freeze([
   { id: 'small', label: '小', value: '14px' },
   { id: 'medium', label: '标准', value: '15px' },
@@ -26,6 +42,168 @@ export const FONT_SIZE_OPTIONS = Object.freeze([
 ]);
 
 const VALID_FONT_SIZES = new Set(FONT_SIZE_OPTIONS.map((o) => o.value));
+
+/**
+ * 生成模型收藏唯一键（provider + id）。
+ *
+ * @param {string|null|undefined} provider
+ * @param {string|null|undefined} id
+ * @returns {string}
+ */
+export function modelFavoriteKey(provider, id) {
+  return `${String(provider || '').trim()}::${String(id || '').trim()}`;
+}
+
+/**
+ * 规范化模型收藏列表，去重并过滤无效条目。
+ *
+ * @param {Array<{ provider?: string, id?: string }>|null|undefined} rawFavorites
+ * @returns {Array<{ provider: string, id: string }>}
+ */
+export function normalizeModelFavorites(rawFavorites) {
+  if (!Array.isArray(rawFavorites)) return [];
+  const seen = new Set();
+  /** @type {Array<{ provider: string, id: string }>} */
+  const list = [];
+  for (const item of rawFavorites) {
+    if (!item || typeof item !== 'object') continue;
+    const id = typeof item.id === 'string' ? item.id.trim() : '';
+    if (!id) continue;
+    const provider = typeof item.provider === 'string' ? item.provider.trim() : '';
+    const key = modelFavoriteKey(provider, id);
+    if (seen.has(key)) continue;
+    seen.add(key);
+    list.push({ provider, id });
+  }
+  return list;
+}
+
+/**
+ * 判断某个模型是否在收藏列表/集合中。
+ *
+ * @param {{ id?: string, provider?: string }|null|undefined} model
+ * @param {Array<{ provider?: string, id?: string }>|Set<string>|Record<string, boolean>|null|undefined} favorites
+ * @returns {boolean}
+ */
+export function isModelFavorite(model, favorites) {
+  if (!model || !model.id || !favorites) return false;
+  const id = String(model.id).trim();
+  const provider = String(model.provider || '').trim();
+  const key = modelFavoriteKey(provider, id);
+  if (favorites instanceof Set) {
+    return favorites.has(key) || favorites.has(`${provider}/${id}`);
+  }
+  if (Array.isArray(favorites)) {
+    return favorites.some((fav) => {
+      if (!fav || !fav.id) return false;
+      const favId = String(fav.id).trim();
+      const favProvider = String(fav.provider || '').trim();
+      if (favId !== id) return false;
+      return !favProvider || !provider || favProvider === provider;
+    });
+  }
+  if (typeof favorites === 'object') {
+    return Boolean(favorites[key] || favorites[`${provider}/${id}`]);
+  }
+  return false;
+}
+
+/**
+ * 将已收藏模型排在未收藏模型之前，各组内保留原相对顺序（不修改原数组）。
+ *
+ * @template {{ id?: string, provider?: string, name?: string } & Record<string, any>} T
+ * @param {T[]|null|undefined} models
+ * @param {Array<{ provider?: string, id?: string }>|Set<string>|Record<string, boolean>|null|undefined} favorites
+ * @returns {T[]}
+ */
+export function sortModelsWithFavorites(models, favorites) {
+  if (!Array.isArray(models)) return [];
+  if (!favorites || (Array.isArray(favorites) && favorites.length === 0)) {
+    return models.slice();
+  }
+  /** @type {T[]} */
+  const favored = [];
+  /** @type {T[]} */
+  const rest = [];
+  for (const m of models) {
+    if (isModelFavorite(m, favorites)) {
+      favored.push(m);
+    } else {
+      rest.push(m);
+    }
+  }
+  return [...favored, ...rest];
+}
+
+/**
+ * 从 URL 中提取不含凭证、路径与查询串的安全域名摘要。
+ *
+ * @param {string|null|undefined} baseUrl
+ * @returns {string}
+ */
+function extractSafeHost(baseUrl) {
+  if (typeof baseUrl !== 'string') return '';
+  const trimmed = baseUrl.trim();
+  if (!trimmed) return '';
+  try {
+    const parsed = new URL(trimmed);
+    return parsed.host || '';
+  } catch {
+    const noProto = trimmed.replace(/^[a-zA-Z][a-zA-Z0-9+.-]*:\/\//, '');
+    const withoutAuth = noProto.includes('@') ? noProto.split('@').pop() || '' : noProto;
+    return (withoutAuth.split('/')[0] || '').split('?')[0] || '';
+  }
+}
+
+/**
+ * 判断宿主 /api/providers/summary 条目是否属于「已在宿主配置上」的供应商。
+ * 排除未配置的内置预设（is_configured: false）与未登录的内置 OAuth / 账号型预设。
+ *
+ * @param {any} item
+ * @returns {boolean}
+ */
+function isConfiguredProviderSummary(item) {
+  if (!item || typeof item !== 'object') return false;
+  if (item.is_configured === false) return false;
+  if (typeof item.config_error === 'string' && item.config_error.trim()) return true;
+  if (typeof item.has_credentials === 'boolean' || typeof item.logged_in === 'boolean') {
+    return item.has_credentials === true || item.logged_in === true;
+  }
+  return Boolean(item.api_key) || (Array.isArray(item.models) && item.models.length > 0);
+}
+
+/**
+ * 脱敏转换宿主 /api/providers/summary 返回的供应商字典。
+ * 仅保留宿主已配置上的供应商；绝不保存或透传 api_key，只保留安全脱敏展示字段。
+ *
+ * @param {Record<string, { display_name?: string, base_url?: string, api_key?: string, api?: string, models?: any[], config_error?: string|null, is_configured?: boolean, has_credentials?: boolean, logged_in?: boolean, enabled?: boolean }>|null|undefined} rawProviders
+ * @returns {Array<{ name: string, displayName: string, api: string, host: string, modelsCount: number, configError: string|null, hasApiKey: boolean, enabled: boolean }>}
+ */
+function sanitizeProvidersSummary(rawProviders) {
+  if (!rawProviders || typeof rawProviders !== 'object' || Array.isArray(rawProviders)) {
+    return [];
+  }
+  /** @type {Array<{ name: string, displayName: string, api: string, host: string, modelsCount: number, configError: string|null, hasApiKey: boolean, enabled: boolean }>} */
+  const list = [];
+  for (const [name, info] of Object.entries(rawProviders)) {
+    if (!name) continue;
+    const item = info && typeof info === 'object' ? info : {};
+    if (!isConfiguredProviderSummary(item)) continue;
+    list.push({
+      name,
+      displayName: typeof item.display_name === 'string' ? item.display_name.trim() : '',
+      api: typeof item.api === 'string' ? item.api.trim() : '',
+      host: extractSafeHost(item.base_url),
+      modelsCount: Array.isArray(item.models) ? item.models.length : 0,
+      configError: typeof item.config_error === 'string' && item.config_error.trim()
+        ? item.config_error.trim()
+        : null,
+      hasApiKey: Boolean(item.api_key) || item.has_credentials === true || item.logged_in === true,
+      enabled: item.enabled !== false,
+    });
+  }
+  return list;
+}
 
 /** 安全的 storage 包装（防降级异常） */
 function resolveStorage(customStorage) {
@@ -52,7 +230,7 @@ function resolveStorage(customStorage) {
  * 只有能明确确认时才返回结果：同 id 多 provider 无法确认时返回 null，不擅自挑一个。
  *
  * @param {{ id?: string, provider?: string } | string | null} ref
- * @param {Array<object>} models
+ * @param {Array<{ id?: string, provider?: string, name?: string }>} models
  * @returns {{ id: string, provider: string|null } | null}
  */
 function resolveModelRef(ref, models) {
@@ -90,7 +268,7 @@ function resolveModelRef(ref, models) {
  * id 来自 activeModel 本身；provider 缺失时仅在列表内能唯一确认时才补齐。
  *
  * @param {{ id?: string, provider?: string } | null} activeModel
- * @param {Array<object>} models
+ * @param {Array<{ id?: string, provider?: string, name?: string }>} models
  * @returns {{ id: string, provider: string|null } | null}
  */
 function resolveActiveModelRef(activeModel, models) {
@@ -133,8 +311,11 @@ export function createSettingsController({
 
   // 写操作代次：新 load / dispose 都会推进代次，使在途写结果失效
   let writeGeneration = 0;
+  let providersSeq = 0;
   let pendingSwitch = null;
   let pendingThinking = null;
+  let pendingRefresh = null;
+  const pendingFavorites = new Set();
   let lastFallbackModel = null;
 
   // 初始读取 storage 中的字号
@@ -148,6 +329,34 @@ export function createSettingsController({
     // 忽略私密模式或存储异常
   }
 
+  /**
+   * @type {{
+   *   status: 'idle'|'loading'|'loaded'|'error',
+   *   error: string|null,
+   *   sessionPath: string|null,
+   *   agentId: string|null,
+   *   models: Array<{ id: string, name?: string, provider?: string, isCurrent?: boolean }>,
+   *   providerDisplayNames: Record<string, string>,
+   *   currentModelId: string|null,
+   *   currentProvider: string|null,
+   *   savingModel: boolean,
+   *   favorites: Array<{ provider: string, id: string }>,
+   *   refreshingModels: boolean,
+   *   providersStatus: 'idle'|'loading'|'ready'|'error',
+   *   providers: Array<{ name: string, displayName: string, api: string, host: string, modelsCount: number, configError: string|null, hasApiKey: boolean, enabled: boolean }>,
+   *   providersError: string|null,
+   *   testingProvider: string|null,
+   *   providerTestResults: Record<string, { ok: boolean, error: string|null, status: number|null, latencyMs: number|null, modelsCount: number|null }>,
+   *   thinkingLevel: string|null,
+   *   requestedThinkingLevel: string|null,
+   *   thinkingLevels: string[]|null,
+   *   thinkingStatus: 'idle'|'loading'|'ready'|'unsupported'|'inconsistent'|'error',
+   *   thinkingError: string|null,
+   *   savingThinkingLevel: boolean,
+   *   fontSize: string,
+   *   streaming: boolean,
+   * }}
+   */
   const state = {
     status: 'idle', // 'idle' | 'loading' | 'loaded' | 'error'
     error: null,
@@ -160,6 +369,17 @@ export function createSettingsController({
     currentModelId: null,
     currentProvider: null,
     savingModel: false,
+
+    // 模型收藏与目录刷新
+    favorites: [],
+    refreshingModels: false,
+
+    // 供应商汇总与测速
+    providersStatus: 'idle', // 'idle' | 'loading' | 'ready' | 'error'
+    providers: [],
+    providersError: null,
+    testingProvider: null,
+    providerTestResults: {},
 
     // 思考级别数据
     thinkingLevel: null,
@@ -268,7 +488,53 @@ export function createSettingsController({
   }
 
   /**
-   * 加载设置数据（模型列表 + 思考级别）
+   * 构建模型列表查询路径。
+   *
+   * @param {string|null} sessionPath
+   * @param {string|null} agentId
+   * @returns {string}
+   */
+  function buildModelsUrl(sessionPath, agentId) {
+    const modelsParams = new URLSearchParams();
+    if (sessionPath) modelsParams.set('sessionPath', sessionPath);
+    if (agentId) modelsParams.set('agentId', agentId);
+    return `/api/models${modelsParams.toString() ? `?${modelsParams.toString()}` : ''}`;
+  }
+
+  /**
+   * 解析并应用 /api/models 响应到 state（供 load 与 refreshModelCatalog 共用）。
+   *
+   * @param {any} modelsRes
+   * @param {string|{ id: string, provider?: string }|null} fallbackModel
+   */
+  function applyModelsPayload(modelsRes, fallbackModel) {
+    const rawModels = Array.isArray(modelsRes?.models) ? modelsRes.models : [];
+    state.models = rawModels;
+    state.providerDisplayNames = modelsRes?.providerDisplayNames || {};
+
+    // 决定当前选中的模型：
+    // - 有 sessionPath 时：只认 activeModel（该会话真实绑定的模型）；缺失时仅接受可明确解析的 fallbackModel
+    // - 无 sessionPath（新会话）时：只认宿主的 current（新会话会沿用的模型），缺失时才退到 fallbackModel；
+    //   不得取桌面端 activeModel、列表首项，也不得用 isCurrent：isCurrent 是宿主的「全局当前」
+    //   焦点标记，不代表「新会话会用的模型」，拿它会把别的 Agent 的模型显示成自己的
+    // - 任何来源无法明确确认时保持 null，不猜
+    let selected = null;
+    if (state.sessionPath) {
+      selected = resolveActiveModelRef(modelsRes?.activeModel, rawModels)
+        || resolveModelRef(fallbackModel, rawModels);
+    } else {
+      if (modelsRes?.current) {
+        selected = resolveModelRef({ id: modelsRes.current }, rawModels);
+      }
+      if (!selected) selected = resolveModelRef(fallbackModel, rawModels);
+    }
+
+    state.currentModelId = selected ? selected.id : null;
+    state.currentProvider = selected ? selected.provider || null : null;
+  }
+
+  /**
+   * 加载设置数据（模型列表 + 思考级别 + 模型收藏）
    *
    * @param {object} [options]
    * @param {string|null} [options.sessionPath]
@@ -289,6 +555,8 @@ export function createSettingsController({
     writeGeneration++;
     pendingSwitch = null;
     pendingThinking = null;
+    pendingRefresh = null;
+    pendingFavorites.clear();
     lastFallbackModel = fallbackModel;
 
     state.sessionPath = sessionPath || null;
@@ -296,59 +564,43 @@ export function createSettingsController({
     state.streaming = Boolean(streaming);
     state.savingModel = false;
     state.savingThinkingLevel = false;
+    state.refreshingModels = false;
     state.status = 'loading';
     state.error = null;
+    // 档位属于刚换的这个上下文：先标成「读取中」，别让模型先到时把上家的集合画出来。
+    state.thinkingStatus = 'loading';
+    state.thinkingError = null;
     const seq = ++activeSeq;
     notify();
 
     // 1. 构建 models 请求路径
-    const modelsParams = new URLSearchParams();
-    if (state.sessionPath) modelsParams.set('sessionPath', state.sessionPath);
-    if (state.agentId) modelsParams.set('agentId', state.agentId);
-    const modelsUrl = `/api/models${modelsParams.toString() ? `?${modelsParams.toString()}` : ''}`;
+    const modelsUrl = buildModelsUrl(state.sessionPath, state.agentId);
 
     // 2. 构建思考级别请求路径
-    const thinkingParams = new URLSearchParams();
-    if (state.sessionPath) {
-      thinkingParams.set('sessionPath', state.sessionPath);
-    } else {
-      thinkingParams.set('pendingNewSession', '1');
-      if (state.agentId) thinkingParams.set('agentId', state.agentId);
-    }
-    const thinkingUrl = `/api/session-thinking-level?${thinkingParams.toString()}`;
+    const thinkingUrl = thinkingQuery({ sessionPath: state.sessionPath, agentId: state.agentId });
 
-    try {
-      const [modelsRes, thinkingRes] = await Promise.all([
-        request(modelsUrl),
-        request(thinkingUrl),
-      ]);
-
+    // 两条核心请求与收藏偏好一起发出，各自结算：模型列表不等档位与收藏，
+    // 档位失败只折在思考区，收藏 403/失败静默降级为空列表不阻碍主加载。
+    const modelsJob = (async () => {
+      const modelsRes = await request(modelsUrl);
       if (disposed || seq !== activeSeq) return;
 
-      // 解析模型信息
-      const rawModels = Array.isArray(modelsRes?.models) ? modelsRes.models : [];
-      state.models = rawModels;
-      state.providerDisplayNames = modelsRes?.providerDisplayNames || {};
+      applyModelsPayload(modelsRes, fallbackModel);
 
-      // 决定当前选中的模型：
-      // - 有 sessionPath 时：只认 activeModel（该会话真实绑定的模型）；缺失时仅接受可明确解析的 fallbackModel
-      // - 无 sessionPath（新会话）时：只认宿主的 current（新会话会沿用的模型），缺失时才退到 fallbackModel；
-      //   不得取桌面端 activeModel、列表首项，也不得用 isCurrent：isCurrent 是宿主的「全局当前」
-      //   焦点标记，不代表「新会话会用的模型」，拿它会把别的 Agent 的模型显示成自己的
-      // - 任何来源无法明确确认时保持 null，不猜
-      let selected = null;
-      if (state.sessionPath) {
-        selected = resolveActiveModelRef(modelsRes?.activeModel, rawModels)
-          || resolveModelRef(fallbackModel, rawModels);
-      } else {
-        if (modelsRes?.current) {
-          selected = resolveModelRef({ id: modelsRes.current }, rawModels);
-        }
-        if (!selected) selected = resolveModelRef(fallbackModel, rawModels);
-      }
+      // 模型列表是这一屏的主干：只有它成功才算整块加载成功
+      state.status = 'loaded';
+      state.error = null;
+      notify();
+    })().catch((err) => {
+      if (disposed || seq !== activeSeq) return;
+      state.status = 'error';
+      state.error = (err && err.message) || String(err) || '加载设置失败';
+      notify();
+    });
 
-      state.currentModelId = selected ? selected.id : null;
-      state.currentProvider = selected ? selected.provider || null : null;
+    const thinkingJob = (async () => {
+      const thinkingRes = await request(thinkingUrl);
+      if (disposed || seq !== activeSeq) return;
 
       // 解析思考级别信息
       state.thinkingLevel = thinkingRes?.thinkingLevel || null;
@@ -358,16 +610,32 @@ export function createSettingsController({
         : null;
       state.thinkingStatus = thinkingStatusFor(state.thinkingLevels, state.thinkingLevel);
       state.thinkingError = null;
-
-      state.status = 'loaded';
-      state.error = null;
       notify();
-    } catch (err) {
+    })().catch((err) => {
+      // 档位读不到不影响模型：只让思考区进失败态（面板里还有「重试」）。
       if (disposed || seq !== activeSeq) return;
-      state.status = 'error';
-      state.error = (err && err.message) || String(err) || '加载设置失败';
+      state.thinkingLevels = null;
+      state.thinkingLevel = null;
+      state.requestedThinkingLevel = null;
+      state.thinkingStatus = 'error';
+      state.thinkingError = (err && err.message) || String(err) || '档位读取失败';
       notify();
-    }
+    });
+
+    const favoritesJob = (async () => {
+      const favRes = await request('/api/preferences/model-favorites');
+      if (disposed || seq !== activeSeq) return;
+      state.favorites = normalizeModelFavorites(favRes?.favorites);
+      notify();
+    })().catch(() => {
+      // 收藏偏好属于增强能力：403/未启用/失败时静默降级为空列表，不阻塞设置面板加载
+      if (disposed || seq !== activeSeq) return;
+      state.favorites = [];
+      notify();
+    });
+
+    // 三个 job 各自吃掉失败，这里只等它们都收尾：load() 的 await 语义不变。
+    await Promise.all([modelsJob, thinkingJob, favoritesJob]);
   }
 
   /**
@@ -591,6 +859,217 @@ export function createSettingsController({
   }
 
   /**
+   * 切换指定模型的收藏状态：乐观更新 state.favorites，调用 PUT /api/preferences/model-favorites，
+   * 失败时精确回滚该模型变更并抛出异常。
+   *
+   * @param {string} modelId
+   * @param {string} [provider]
+   * @returns {Promise<{ favorites: Array<{ provider: string, id: string }> } | null>}
+   */
+  async function toggleModelFavorite(modelId, provider = '') {
+    if (disposed) return null;
+    const id = typeof modelId === 'string' ? modelId.trim() : '';
+    const prov = typeof provider === 'string' ? provider.trim() : '';
+    if (!id) {
+      throw new TypeError('toggleModelFavorite 需要传入非空的 modelId');
+    }
+
+    const favKey = modelFavoriteKey(prov, id);
+    if (pendingFavorites.has(favKey)) return null;
+
+    const currentlyFav = isModelFavorite({ id, provider: prov }, state.favorites);
+    const nextFav = !currentlyFav;
+    const generation = writeGeneration;
+
+    const applyLocalToggle = (targetFav) => {
+      const filtered = state.favorites.filter((f) => {
+        if (!f || f.id !== id) return true;
+        return prov ? (f.provider || '') !== prov : false;
+      });
+      state.favorites = targetFav
+        ? normalizeModelFavorites([...filtered, { provider: prov, id }])
+        : filtered;
+    };
+
+    pendingFavorites.add(favKey);
+    applyLocalToggle(nextFav);
+    notify();
+
+    try {
+      const res = await request('/api/preferences/model-favorites', {
+        method: 'PUT',
+        body: JSON.stringify({
+          provider: prov,
+          id,
+          favorite: nextFav,
+        }),
+      });
+
+      if (disposed || generation !== writeGeneration) return null;
+
+      if (Array.isArray(res?.favorites)) {
+        state.favorites = normalizeModelFavorites(res.favorites);
+        notify();
+      }
+      return res || { favorites: state.favorites };
+    } catch (err) {
+      if (disposed || generation !== writeGeneration) return null;
+      // 失败精准回滚该模型变更，不覆盖期间其他模型的收藏操作
+      applyLocalToggle(currentlyFav);
+      notify();
+      throw err;
+    } finally {
+      pendingFavorites.delete(favKey);
+    }
+  }
+
+  /**
+   * 刷新宿主模型目录并重拉模型列表与思考档位。
+   * 尊重 writeGeneration 与单飞并发锁，新 load / reset / dispose 后过期响应不污染新上下文。
+   *
+   * @returns {Promise<{ ok: boolean, models: Array<any> } | null>}
+   */
+  async function refreshModelCatalog() {
+    if (disposed) return null;
+    if (pendingRefresh) return null;
+
+    const generation = writeGeneration;
+    const contextSessionPath = state.sessionPath;
+    const contextAgentId = state.agentId;
+    const fallbackSnapshot = lastFallbackModel;
+    pendingRefresh = { generation };
+    state.refreshingModels = true;
+    notify();
+
+    const isStale = () =>
+      disposed
+      || generation !== writeGeneration
+      || state.sessionPath !== contextSessionPath
+      || state.agentId !== contextAgentId;
+
+    try {
+      await request('/api/model-catalog/refresh', { method: 'POST' });
+      if (isStale()) return null;
+
+      const modelsRes = await request(buildModelsUrl(contextSessionPath, contextAgentId));
+      if (isStale()) return null;
+
+      applyModelsPayload(modelsRes, fallbackSnapshot);
+      state.status = 'loaded';
+      state.error = null;
+      notify();
+
+      await refreshThinking({ sessionPath: contextSessionPath, agentId: contextAgentId });
+      if (isStale()) return null;
+      return { ok: true, models: state.models };
+    } catch (err) {
+      if (isStale()) return null;
+      throw err;
+    } finally {
+      if (pendingRefresh && pendingRefresh.generation === generation) {
+        pendingRefresh = null;
+        state.refreshingModels = false;
+        notify();
+      }
+    }
+  }
+
+  /**
+   * 拉取供应商配置汇总（仅保存脱敏展示字段，绝不保留 api_key 明文）。
+   *
+   * @returns {Promise<Array<{ name: string, api: string, host: string, modelsCount: number, configError: string|null, hasApiKey: boolean }> | null>}
+   */
+  async function loadProvidersSummary() {
+    if (disposed) return null;
+    if (state.providersStatus === 'loading') return null;
+
+    const seq = ++providersSeq;
+    const generation = writeGeneration;
+    state.providersStatus = 'loading';
+    state.providersError = null;
+    notify();
+
+    try {
+      const res = await request('/api/providers/summary');
+      if (disposed || seq !== providersSeq || generation !== writeGeneration) return null;
+
+      state.providers = sanitizeProvidersSummary(res?.providers);
+      state.providersStatus = 'ready';
+      state.providersError = null;
+      notify();
+      return state.providers;
+    } catch (err) {
+      if (disposed || seq !== providersSeq || generation !== writeGeneration) return null;
+
+      state.providersStatus = 'error';
+      state.providersError = (err && err.message) || String(err) || '供应商信息读取失败';
+      notify();
+      return null;
+    }
+  }
+
+  /**
+   * 测试指定供应商的连通性与可用模型数量。
+   *
+   * @param {string} name
+   * @returns {Promise<{ ok: boolean, error: string|null, status: number|null, latencyMs: number|null, modelsCount: number|null } | null>}
+   */
+  async function testProvider(name) {
+    if (disposed) return null;
+    const providerName = typeof name === 'string' ? name.trim() : '';
+    if (!providerName) {
+      throw new TypeError('testProvider 需要传入非空的供应商名称');
+    }
+    if (state.testingProvider) return null;
+
+    const seq = providersSeq;
+    const generation = writeGeneration;
+    state.testingProvider = providerName;
+    notify();
+
+    try {
+      const res = await request('/api/providers/test', {
+        method: 'POST',
+        body: JSON.stringify({ name: providerName }),
+      });
+      if (disposed || seq !== providersSeq || generation !== writeGeneration) return null;
+
+      const result = {
+        ok: Boolean(res?.ok),
+        error: typeof res?.error === 'string' && res.error ? res.error : null,
+        status: typeof res?.status === 'number' ? res.status : null,
+        latencyMs: typeof res?.latencyMs === 'number' ? res.latencyMs : null,
+        modelsCount: typeof res?.modelsCount === 'number' ? res.modelsCount : null,
+      };
+      state.providerTestResults = {
+        ...state.providerTestResults,
+        [providerName]: result,
+      };
+      return result;
+    } catch (err) {
+      if (disposed || seq !== providersSeq || generation !== writeGeneration) return null;
+
+      const result = {
+        ok: false,
+        error: (err && err.message) || String(err) || '连通性测试失败',
+        status: null,
+        latencyMs: null,
+        modelsCount: null,
+      };
+      state.providerTestResults = {
+        ...state.providerTestResults,
+        [providerName]: result,
+      };
+      return result;
+    } finally {
+      if (!disposed && state.testingProvider === providerName && generation === writeGeneration) {
+        state.testingProvider = null;
+        notify();
+      }
+    }
+  }
+
+  /**
    * 设定外观正文字号
    *
    * @param {string} size
@@ -630,10 +1109,13 @@ export function createSettingsController({
     if (disposed) return;
     activeSeq++;
     writeGeneration++;
+    providersSeq++;
     sessionModelSeq++;
     currentFetchSessionPath = null;
     pendingSwitch = null;
     pendingThinking = null;
+    pendingRefresh = null;
+    pendingFavorites.clear();
     lastFallbackModel = null;
 
     state.status = 'idle';
@@ -645,6 +1127,13 @@ export function createSettingsController({
     state.currentModelId = null;
     state.currentProvider = null;
     state.savingModel = false;
+    state.favorites = [];
+    state.refreshingModels = false;
+    state.providersStatus = 'idle';
+    state.providers = [];
+    state.providersError = null;
+    state.testingProvider = null;
+    state.providerTestResults = {};
     state.savingThinkingLevel = false;
     state.thinkingLevel = null;
     state.requestedThinkingLevel = null;
@@ -660,10 +1149,15 @@ export function createSettingsController({
     disposed = true;
     activeSeq++;
     writeGeneration++;
+    providersSeq++;
     pendingSwitch = null;
     pendingThinking = null;
+    pendingRefresh = null;
+    pendingFavorites.clear();
     state.savingModel = false;
     state.savingThinkingLevel = false;
+    state.refreshingModels = false;
+    state.testingProvider = null;
   }
 
   return {
@@ -672,6 +1166,10 @@ export function createSettingsController({
     setStreaming,
     fetchSessionModel,
     switchModel,
+    toggleModelFavorite,
+    refreshModelCatalog,
+    loadProvidersSummary,
+    testProvider,
     setThinkingLevel,
     retryThinking,
     setFontSize,

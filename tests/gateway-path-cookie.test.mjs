@@ -157,6 +157,7 @@ function gatewayEnv(overrides = {}) {
     HANA_UPSTREAM_HOST: '127.0.0.1',
     HANA_UPSTREAM_PORT: String(upstreamPort),
     HANA_GW_HOST: '127.0.0.1',
+    HANA_GW_AUTH_MODE: 'upstream',
     HANA_GW_LOG_WS: '',
   };
   for (const key of [
@@ -202,6 +203,13 @@ function t(name, fn) {
   tests.push([name, fn]);
 }
 
+/** 把整条路径反复编码 N 层（保留开头的 `/`，每层把上一层的 `%` 再变成 `%25`）。 */
+function encodePathLayers(rawPath, layers) {
+  let out = rawPath;
+  for (let i = 0; i < layers; i += 1) out = `/${encodeURIComponent(out.slice(1))}`;
+  return out;
+}
+
 t('decodedPathname：单层/多层编码都解到同一路径，非法编码返回 null', () => {
   assert.equal(decodedPathname('/api/workspace/content'), '/api/workspace/content');
   assert.equal(decodedPathname('/api/workspace/con%74ent'), '/api/workspace/content');
@@ -234,7 +242,45 @@ t('isWorkspaceContentPath / isEncodedAliasOfProtectedPath：编码别名按受�
 
   assert.equal(isEncodedAliasOfProtectedPath('/api/workspace/content'), false, '无编码的精确路径不算别名');
   assert.equal(isEncodedAliasOfProtectedPath('/api/session%20list'), false, '非受保护路径的编码不拦');
-  assert.equal(isEncodedAliasOfProtectedPath('/api/x%ZZ'), false, '解不开的编码不在这里处理');
+  // 原来这里断言 false（“解不开的编码不在这里处理”）：那与失败关闭的立场相反——
+  // 网关解不干净，上游照样会解，于是“网关认不出 / 上游却认得”的路径被直接放行。
+  assert.equal(isEncodedAliasOfProtectedPath('/api/x%ZZ'), true, '非法编码解不干净，按失败关闭拒绝');
+});
+
+t('解不干净的编码按失败关闭：6 层编码仍算受保护路径，正常百分号路径不受影响', () => {
+  for (const deep of [
+    encodePathLayers('/api/workspace/content', 6),
+    encodePathLayers('/api/workspace/content', 12),
+    encodePathLayers('/api/sessions/new', 6),
+    encodePathLayers('/api/web-auth/logout', 6),
+    encodePathLayers('/api/card-host/tools/invoke', 6),
+  ]) {
+    assert.equal(decodedPathname(deep), null, `${deep} 超出 5 层解码`);
+    assert.equal(isEncodedAliasOfProtectedPath(deep), true, `${deep} 解不干净必须按编码别名拒绝`);
+  }
+  // 工作区下载路由：解不干净时无法证明它不是下载路由，宁可按受保护处理（多加强制下载）
+  assert.equal(isWorkspaceContentPath(encodePathLayers('/api/workspace/content', 6)), true);
+  assert.equal(isWorkspaceContentPath(encodePathLayers('/api/nope', 6)), true, '无法判定时按失败关闭');
+
+  // 刚好 5 层能解到底：属于「完整解码」，必须正常判定，不许把解干净也算失败
+  const five = encodePathLayers('/api/workspace/content', 5);
+  assert.equal(decodedPathname(five), '/api/workspace/content');
+  assert.equal(isWorkspaceContentPath(five), true);
+  assert.equal(isEncodedAliasOfProtectedPath(five), true, '5 层编码仍是受保护路径的别名');
+
+  // 不误伤：普通路由、带 %20 的普通文件名照旧不是受保护路径
+  for (const rawUrl of [
+    '/api/nope',
+    '/api/session%20list',
+    '/api/session%20list?x=1',
+    '/gw/card/AbC123/my%20report.html',
+    '/api/files/%E6%8A%A5%E5%91%8A%2050%25.txt',
+    '/api/workspace/content-extra',
+    '/api/workspace/content/extra',
+  ]) {
+    assert.equal(isWorkspaceContentPath(rawUrl), false, `${rawUrl} 不是工作区下载路由`);
+    assert.equal(isEncodedAliasOfProtectedPath(rawUrl), false, `${rawUrl} 不是受保护路径的别名`);
+  }
 });
 
 t('编码别名请求：网关 400，且不把请求送进上游', async () => {
@@ -244,6 +290,10 @@ t('编码别名请求：网关 400，且不把请求送进上游', async () => {
     '/api/workspace%2Fcontent?kind=html',
     '/api/workspace/%2563ontent?kind=html',
     '/api/mobile/workbench/con%74ent?kind=svg',
+    // 6 层编码：网关解不干净，上游只要解一层就落到受保护路由，必须在这里就拒绝
+    `${encodePathLayers('/api/workspace/content', 6)}?kind=html`,
+    // 非法编码同样解不干净：不让“网关认不出 / 上游认得”的请求溜过去
+    '/api/workspace/con%74ent%ZZ',
   ]) {
     const before = hits.length;
     const res = await request(gw.port, rawUrl);

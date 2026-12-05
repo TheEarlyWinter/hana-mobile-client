@@ -12,8 +12,10 @@ import {
   ALLOWED_IMAGE_MIMES,
   MAX_FILES,
   MAX_FILE_BYTES,
+  LEGACY_BLOB_MAX_FILE_BYTES,
   MAX_FILE_BASE64_CHARS,
   UPLOAD_BLOB_PATH,
+  UPLOAD_FILE_PATH,
   FILE_READY_FLAG,
   ALLOWED_FILE_MIMES,
   isAllowedFileMime,
@@ -32,11 +34,13 @@ import {
   dataUrlMime,
   toBareBase64,
   imageBlockData,
+  extractUseSkills,
   splitUserContent,
   imagesFromAttachments,
   validateForSend,
   formatBytes,
   buildPromptFrame,
+  ATTACH_ONLY_TEXT,
 } from '../web/attach.js';
 
 let bad = 0;
@@ -413,8 +417,10 @@ t('buildPromptFrame caps at MAX_IMAGES', () => {
 t('file limits match hana-server', () => {
   assert.equal(MAX_FILES, 9, '宿主 upload-blob 单次最多 9 个 blob');
   assert.equal(MAX_FILE_BASE64_CHARS, 12 * 1024 * 1024, '文档/压缩包的 base64 上限是 12MB 字符');
-  assert.equal(MAX_FILE_BYTES, 9 * 1024 * 1024, '12MB 字符的 base64 正好装 9MB 原始字节');
+  assert.equal(LEGACY_BLOB_MAX_FILE_BYTES, 9 * 1024 * 1024, '12MB 字符的 base64 正好装 9MB 原始字节');
+  assert.equal(MAX_FILE_BYTES, 50 * 1024 * 1024, '二进制中转通道允许单文件最大 50MB');
   assert.equal(UPLOAD_BLOB_PATH, '/api/upload-blob');
+  assert.equal(UPLOAD_FILE_PATH, '/gw/upload-file');
   assert.equal(FILE_READY_FLAG, 'file');
 });
 
@@ -518,7 +524,7 @@ t('fileSizeProblem uses the host byte limit', () => {
   assert.equal(fileSizeProblem(0), null);
   assert.equal(fileSizeProblem(MAX_FILE_BYTES), null);
   const msg = fileSizeProblem(MAX_FILE_BYTES + 1);
-  assert.ok(msg && /9\.0 MB/.test(msg), `超限提示要带上具体上限，实际：${msg}`);
+  assert.ok(msg && /50\.0 MB/.test(msg), `超限提示要带上具体上限，实际：${msg}`);
 });
 
 t('fileBadge shows a short extension label', () => {
@@ -567,17 +573,110 @@ t('buildPromptFrame carries files as sessionFileRefs, images stay inline', () =>
   assert.equal('attachments' in f.displayMessage, false, '文件引用走 sessionFileRefs，不塞 displayMessage');
 });
 
-t('buildPromptFrame sends a file-only message with empty text', () => {
+/* 只有文档、没有正文：宿主把 sessionFileRefs 展开成 `[SessionFile]` 行，正文空着模型只
+ * 看到一串引用。所以帧里补一句「请查看附件。」——补的是**帧正文**，不是输入框草稿：
+ * rawText 仍为空。有正文 / 纯图片 / 图文档混发 / 没有 fileId 的文档都不补。 */
+
+const ATTACH_ONLY = '请查看附件。';
+
+t('ATTACH_ONLY_TEXT is exactly the agreed sentence', () => {
+  assert.equal(ATTACH_ONLY_TEXT, ATTACH_ONLY);
+});
+
+t('buildPromptFrame fills a body when only uploaded documents are attached', () => {
   const f = buildPromptFrame({
     session: { sessionId: 's', path: 'p' },
     text: '',
     inputId: 'm-10',
     attachments: [{ kind: 'file', name: 'x.xlsx', fileId: 'sf_x', base64: FILE_READY_FLAG }],
   });
-  assert.equal(f.text, '');
+  assert.equal(f.text, ATTACH_ONLY, '只有已上传文档、又没有正文时必须补一句');
+  assert.equal(f.displayMessage.text, ATTACH_ONLY, '顶层与 displayMessage 必须同一句话，本地气泡与回显才对得上');
   assert.equal('images' in f, false);
   assert.equal(f.sessionFileRefs.length, 1);
   assert.equal(f.sessionFileRefs[0].fileId, 'sf_x');
+});
+
+t('buildPromptFrame treats a whitespace-only body as missing', () => {
+  const f = buildPromptFrame({
+    session: { sessionId: 's', path: 'p' },
+    text: '  \n\t ',
+    inputId: 'm-10b',
+    attachments: [{ kind: 'file', name: 'x.pdf', fileId: 'sf_y', base64: FILE_READY_FLAG }],
+  });
+  assert.equal(f.text, ATTACH_ONLY, '只有空白等于没写正文');
+  assert.equal(f.displayMessage.text, ATTACH_ONLY);
+});
+
+t('buildPromptFrame keeps a written body untouched next to documents', () => {
+  const f = buildPromptFrame({
+    session: { sessionId: 's', path: 'p' },
+    text: '看下这份',
+    inputId: 'm-10c',
+    attachments: [{ kind: 'file', name: 'x.pdf', fileId: 'sf_z', base64: FILE_READY_FLAG }],
+  });
+  assert.equal(f.text, '看下这份', '有正文时一个字都不加');
+  assert.equal(f.displayMessage.text, '看下这份');
+});
+
+t('buildPromptFrame does not fill a body for images alone', () => {
+  const f = buildPromptFrame({
+    session: { sessionId: 's', path: 'p' },
+    text: '',
+    inputId: 'm-10d',
+    attachments: [{ mimeType: 'image/png', base64: 'AAAA' }],
+  });
+  assert.equal(f.text, '', '纯图片不补正文');
+  assert.equal(f.displayMessage.text, '');
+});
+
+t('buildPromptFrame does not fill a body when documents come with images', () => {
+  const f = buildPromptFrame({
+    session: { sessionId: 's', path: 'p' },
+    text: '',
+    inputId: 'm-10e',
+    attachments: [
+      { mimeType: 'image/png', base64: 'AAAA' },
+      { kind: 'file', name: 'x.pdf', fileId: 'sf_q', base64: FILE_READY_FLAG },
+    ],
+  });
+  assert.equal(f.text, '', '图文档混发也不补：图本身已经是模型能看的内容');
+  assert.equal(f.displayMessage.text, '');
+  assert.equal(f.images.length, 1);
+  assert.equal(f.sessionFileRefs.length, 1);
+});
+
+t('buildPromptFrame does not fill a body for file items without a fileId', () => {
+  for (const fileId of [undefined, '', '   ']) {
+    const f = buildPromptFrame({
+      session: { sessionId: 's', path: 'p' },
+      text: '',
+      inputId: 'm-10f',
+      attachments: [{
+        kind: 'file',
+        name: '还没传.pdf',
+        base64: FILE_READY_FLAG,
+        ...(fileId === undefined ? {} : { fileId }),
+      }],
+    });
+    const label = `fileId=${JSON.stringify(fileId)}`;
+    assert.equal('sessionFileRefs' in f, false, `${label} 不是有效引用`);
+    assert.equal(f.text, '', `${label} 时不能补正文`);
+    assert.equal(f.displayMessage.text, '');
+  }
+});
+
+t('buildPromptFrame fills the same body in displayMessage when skills are set', () => {
+  const f = buildPromptFrame({
+    session: { sessionId: 's', path: 'p' },
+    text: '',
+    inputId: 'm-10g',
+    skills: ['写作'],
+    attachments: [{ kind: 'file', name: 'x.pdf', fileId: 'sf_k', base64: FILE_READY_FLAG }],
+  });
+  assert.equal(f.text, ATTACH_ONLY);
+  assert.equal(f.displayMessage.text, ATTACH_ONLY);
+  assert.deepEqual(f.displayMessage.skills, ['写作']);
 });
 
 t('buildPromptFrame omits sessionFileRefs when nothing was uploaded', () => {
@@ -589,6 +688,133 @@ t('buildPromptFrame omits sessionFileRefs when nothing was uploaded', () => {
   });
   assert.equal('sessionFileRefs' in f, false);
   assert.equal('images' in f, false);
+});
+
+t('buildPromptFrame fills ATTACH_ONLY_TEXT for steer frames with attachments when text is empty', () => {
+  const imgOnly = buildPromptFrame({
+    session: { sessionId: 's', path: 'p' },
+    type: 'steer',
+    text: '',
+    inputId: 'm-steer-img',
+    attachments: [{ mimeType: 'image/png', base64: 'AAAA' }],
+  });
+  assert.equal(imgOnly.type, 'steer');
+  assert.equal(imgOnly.text, ATTACH_ONLY);
+  assert.equal(imgOnly.displayMessage.text, ATTACH_ONLY);
+  assert.equal(imgOnly.images.length, 1);
+
+  const docOnly = buildPromptFrame({
+    session: { sessionId: 's', path: 'p' },
+    type: 'steer',
+    text: '  ',
+    inputId: 'm-steer-doc',
+    attachments: [{ kind: 'file', name: 'a.pdf', fileId: 'sf_1', base64: FILE_READY_FLAG }],
+  });
+  assert.equal(docOnly.type, 'steer');
+  assert.equal(docOnly.text, ATTACH_ONLY);
+  assert.equal(docOnly.sessionFileRefs.length, 1);
+
+  const mixed = buildPromptFrame({
+    session: { sessionId: 's', path: 'p' },
+    type: 'steer',
+    text: '',
+    inputId: 'm-steer-mix',
+    attachments: [
+      { mimeType: 'image/png', base64: 'AAAA' },
+      { kind: 'file', name: 'a.pdf', fileId: 'sf_2', base64: FILE_READY_FLAG },
+    ],
+  });
+  assert.equal(mixed.type, 'steer');
+  assert.equal(mixed.text, ATTACH_ONLY);
+  assert.equal(mixed.images.length, 1);
+  assert.equal(mixed.sessionFileRefs.length, 1);
+
+  const withText = buildPromptFrame({
+    session: { sessionId: 's', path: 'p' },
+    type: 'steer',
+    text: '补充说明',
+    inputId: 'm-steer-txt',
+    attachments: [{ mimeType: 'image/png', base64: 'AAAA' }],
+  });
+  assert.equal(withText.type, 'steer');
+  assert.equal(withText.text, '补充说明');
+  assert.equal(withText.displayMessage.text, '补充说明');
+});
+
+/* ---- 技能字段（Task 2）：正式字段在两处，正文不加客户端前缀 ---- */
+
+t('buildPromptFrame puts skill names at top level and in displayMessage, never in text', () => {
+  const f = buildPromptFrame({
+    session: { sessionId: 'sess_sk', path: 'C:/s/sk.jsonl' },
+    text: '帮我润色',
+    inputId: 'm-sk',
+    skills: ['写作', '调研'],
+  });
+  assert.deepEqual(f.skills, ['写作', '调研'], '顶层 skills 必须是名称数组');
+  assert.deepEqual(f.displayMessage.skills, ['写作', '调研'], 'displayMessage.skills 同步同一组名称');
+  assert.equal(f.displayMessage.text, '帮我润色');
+  assert.equal(f.text, '帮我润色', '正文原样发送');
+  assert.equal(/Use skill/i.test(f.text), false, '客户端不能拼 Use skill 前缀');
+  assert.equal(/Use skill/i.test(f.displayMessage.text), false, 'displayMessage.text 也不带前缀');
+});
+
+t('buildPromptFrame keeps both skill arrays independent copies', () => {
+  const names = ['写作'];
+  const f = buildPromptFrame({ session: { path: 'p' }, text: 'x', inputId: 'm', skills: names });
+  names.push('外部改动');
+  assert.deepEqual(f.skills, ['写作'], '帧要的是当时的副本');
+  assert.notEqual(f.skills, f.displayMessage.skills, '两处各自一份，不共享同一个数组');
+});
+
+t('buildPromptFrame without skills keeps the old frame shape', () => {
+  for (const skills of [undefined, []]) {
+    const f = buildPromptFrame({ session: { path: 'p' }, text: 'hi', inputId: 'm', skills });
+    assert.equal('skills' in f, false, `skills=${JSON.stringify(skills)} 时不能加空字段`);
+    assert.deepEqual(f.displayMessage, { text: 'hi' }, 'displayMessage 保持只有 text');
+  }
+});
+
+t('buildPromptFrame keeps images and files alongside skills', () => {
+  const f = buildPromptFrame({
+    session: { sessionId: 's', path: 'p' },
+    text: '看下',
+    inputId: 'm',
+    skills: ['写作'],
+    attachments: [
+      { base64: 'AAAA', mimeType: 'image/png', name: 'a.png' },
+      { kind: 'file', name: 'b.pdf', mimeType: 'application/pdf', fileId: 'sf_b', base64: FILE_READY_FLAG },
+    ],
+  });
+  assert.deepEqual(f.skills, ['写作']);
+  assert.deepEqual(f.images, [{ mimeType: 'image/png', data: 'AAAA' }]);
+  assert.equal(f.sessionFileRefs.length, 1);
+  assert.equal('attachments' in f.displayMessage, false);
+});
+
+t('extractUseSkills strips leading [Use skill: ...] lines and leaves mid-text mentions untouched', () => {
+  const one = extractUseSkills('[Use skill: summary]\n这周实验总结');
+  assert.deepEqual(one, { text: '这周实验总结', skills: ['summary'] });
+
+  const multi = extractUseSkills('[Use skill: summary]\r\n[Use skill: polish]\r\n[Use skill: summary]\r\n正文内容');
+  assert.deepEqual(multi, { text: '正文内容', skills: ['summary', 'polish'] });
+
+  const onlySkill = extractUseSkills('[Use skill: summary]');
+  assert.deepEqual(onlySkill, { text: '', skills: ['summary'] });
+
+  const mid = extractUseSkills('请解释 [Use skill: summary] 是干嘛的');
+  assert.deepEqual(mid, { text: '请解释 [Use skill: summary] 是干嘛的', skills: [] });
+
+  const inlinePrefix = extractUseSkills('[Use skill: summary] 不是单独成行的说明');
+  assert.deepEqual(inlinePrefix, { text: '[Use skill: summary] 不是单独成行的说明', skills: [] });
+});
+
+t('splitUserContent extracts skills alongside [SessionFile] and [hana_reference]', () => {
+  const raw = '[Use skill: summary]\n[SessionFile] {"fileId":"sf_1","label":"总结.pdf","kind":"attachment"}\n帮我整理这周实验';
+  const out = splitUserContent(raw);
+  assert.deepEqual(out.skills, ['summary']);
+  assert.equal(out.text, '帮我整理这周实验');
+  assert.equal(out.files.length, 1);
+  assert.equal(out.files[0].label, '总结.pdf');
 });
 
 t('validateForSend accepts file attachments and rejects junk ones', () => {
@@ -673,7 +899,7 @@ ta('uploadSessionFile surfaces the host rejection in Chinese', async () => {
   const second = fakeApi(() => ({ uploads: [{ error: 'blob too large (max 12582912 bytes)' }] }));
   await assert.rejects(
     () => uploadSessionFile(makeDoc('a.pdf', { type: 'application/pdf' }), { api: second.api, sessionPath: 'p' }),
-    /9\.0 MB/,
+    /50\.0 MB/,
   );
 });
 
@@ -681,7 +907,7 @@ ta('uploadSessionFile refuses oversized files without touching the network', asy
   const { api, calls } = fakeApi(() => ({}));
   await assert.rejects(
     () => uploadSessionFile(makeDoc('huge.pdf', { type: 'application/pdf', size: MAX_FILE_BYTES + 1 }), { api, sessionPath: 'p' }),
-    /9\.0 MB/,
+    /50\.0 MB/,
   );
   assert.equal(calls.length, 0);
 });
@@ -715,6 +941,18 @@ ta('uploadSessionFile reports a slow network as a timeout, not as a host rejecti
 ta('fileToBase64 reads a File through FileReader', async () => {
   const b64 = await fileToBase64({ type: 'application/pdf', _b64: 'QUJDRA==' });
   assert.equal(b64, 'QUJDRA==');
+});
+
+ta('uploadSessionFile reports upload progress percentages via onProgress', async () => {
+  const { api } = fakeApi(() => ({ uploads: [{ fileId: 'sf_prog', name: 'a.pdf', mime: 'application/pdf', size: 100 }] }));
+  const events = [];
+  const out = await uploadSessionFile(makeDoc('a.pdf', { type: 'application/pdf' }), {
+    api,
+    sessionPath: 'p',
+    onProgress: (pct) => events.push(pct),
+  });
+  assert.equal(out.fileId, 'sf_prog');
+  assert.ok(events.length >= 2 && events[0] >= 1 && events.at(-1) === 100, `progress=${JSON.stringify(events)}`);
 });
 
 for (const c of cases) {

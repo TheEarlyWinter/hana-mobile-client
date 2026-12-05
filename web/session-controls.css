@@ -1,0 +1,341 @@
+/* web/session-controls.css — 会话内控制浮层、Plan Mode 指示态与首页记忆草稿胶囊
+ *
+ * 遵循项目暖纸/深色主题令牌，暗色规则统一写在 :root[data-theme="dark"] 下，
+ * 所有 var() 均带回退值以保证主题加载前与独立测试下结构合法。
+ */
+
+.session-controls-popover {
+  position: fixed;
+  inset: 0;
+  z-index: 250;
+  pointer-events: auto;
+}
+
+.session-controls-popover[hidden] {
+  display: none !important;
+}
+
+.session-controls-backdrop {
+  position: absolute;
+  inset: 0;
+  background: transparent;
+}
+
+.session-controls-surface {
+  position: fixed;
+  left: var(--space-12, 12px);
+  bottom: calc(var(--kb, 0px) + var(--safe-bottom, 0px) + 124px);
+  width: min(312px, calc(100vw - 24px));
+  max-height: min(62vh, 380px, calc(100vh - var(--kb, 0px) - 96px));
+  box-sizing: border-box;
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-10, 10px);
+  padding: var(--space-12, 12px);
+  border-radius: var(--radius-lg, 16px);
+  border: 1px solid var(--border-soft, rgba(122, 96, 88, 0.16));
+  background: var(--bg-glass, rgba(252, 250, 245, 0.96));
+  backdrop-filter: blur(14px) saturate(130%);
+  -webkit-backdrop-filter: blur(14px) saturate(130%);
+  box-shadow: 0 10px 32px rgba(46, 40, 36, 0.16), 0 2px 8px rgba(46, 40, 36, 0.06);
+  font-family: var(--font-ui, system-ui, sans-serif);
+  color: var(--text, #3B3D3F);
+  overflow-y: auto;
+  animation: scPopIn var(--duration-fast, 0.15s) var(--ease-out, cubic-bezier(0.16, 1, 0.3, 1));
+}
+
+@keyframes scPopIn {
+  from {
+    opacity: 0;
+    transform: translateY(4px) scale(0.96);
+  }
+  to {
+    opacity: 1;
+    transform: translateY(0) scale(1);
+  }
+}
+
+.sc-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: var(--space-8, 8px);
+  padding-bottom: var(--space-6, 6px);
+  border-bottom: 1px solid var(--border-soft, rgba(122, 96, 88, 0.10));
+}
+
+.sc-title {
+  font-size: var(--fs-caption, 0.78rem);
+  font-weight: 600;
+  color: var(--text-light, #6B6F73);
+}
+
+.sc-memory-badge {
+  font-size: var(--fs-micro, 0.7rem);
+  font-weight: 500;
+  padding: 2px 8px;
+  border-radius: 999px;
+  background: var(--overlay-subtle, rgba(0, 0, 0, 0.04));
+  color: var(--text-muted, #6B6F73);
+}
+
+.sc-memory-badge.is-on {
+  background: rgba(var(--green-rgb, 123, 174, 127), 0.14);
+  color: var(--hana-text, #2B3A4E);
+}
+
+.sc-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: var(--space-10, 10px);
+}
+
+.sc-row-info {
+  min-width: 0;
+  flex: 1 1 auto;
+}
+
+.sc-row-label {
+  font-size: var(--fs-ui, 0.82rem);
+  font-weight: 600;
+  color: var(--hana-text, #2B3A4E);
+  line-height: 1.3;
+}
+
+.sc-row-desc {
+  margin-top: 2px;
+  font-size: var(--fs-micro, 0.72rem);
+  color: var(--text-muted, #6B6F73);
+  line-height: 1.3;
+}
+
+.sc-toggle-btn {
+  flex: 0 0 auto;
+  min-width: 66px;
+  padding: 5px 12px;
+  border-radius: 999px;
+  border: 1px solid var(--border, rgba(122, 96, 88, 0.18));
+  background: var(--overlay-subtle, rgba(0, 0, 0, 0.03));
+  color: var(--text, #3B3D3F);
+  font-family: inherit;
+  font-size: var(--fs-caption, 0.78rem);
+  font-weight: 500;
+  cursor: pointer;
+  transition: background var(--duration-fast, 0.15s), color var(--duration-fast, 0.15s), border-color var(--duration-fast, 0.15s);
+}
+
+.sc-toggle-btn.is-on {
+  background: var(--accent, #537D96);
+  border-color: var(--accent, #537D96);
+  color: #FFFFFF;
+  font-weight: 600;
+}
+
+.sc-toggle-btn:disabled {
+  opacity: 0.52;
+  cursor: not-allowed;
+}
+
+.sc-section {
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-6, 6px);
+}
+
+.sc-section-label {
+  font-size: var(--fs-micro, 0.72rem);
+  font-weight: 600;
+  color: var(--text-light, #6B6F73);
+}
+
+.sc-mode-grid {
+  display: grid;
+  grid-template-columns: repeat(4, minmax(0, 1fr));
+  gap: 4px;
+  padding: 3px;
+  border-radius: var(--radius-md, 10px);
+  background: var(--overlay-subtle, rgba(0, 0, 0, 0.04));
+}
+
+.sc-mode-btn {
+  min-width: 0;
+  padding: 6px 4px;
+  border: 0;
+  border-radius: 8px;
+  background: transparent;
+  color: var(--text, #3B3D3F);
+  font-family: inherit;
+  font-size: var(--fs-caption, 0.78rem);
+  font-weight: 500;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  cursor: pointer;
+  transition: background var(--duration-fast, 0.15s), color var(--duration-fast, 0.15s);
+}
+
+.sc-mode-btn.active {
+  background: var(--bg-card, #FCFAF5);
+  color: var(--accent, #537D96);
+  font-weight: 600;
+  box-shadow: 0 1px 3px rgba(0, 0, 0, 0.08);
+}
+
+.sc-mode-btn:disabled {
+  opacity: 0.52;
+  cursor: not-allowed;
+}
+
+.sc-action-btn {
+  width: 100%;
+  padding: 8px 12px;
+  border-radius: var(--radius-md, 10px);
+  border: 1px solid var(--border, rgba(122, 96, 88, 0.18));
+  background: var(--bg-card, #FCFAF5);
+  color: var(--hana-text, #2B3A4E);
+  font-family: inherit;
+  font-size: var(--fs-ui, 0.82rem);
+  font-weight: 500;
+  text-align: center;
+  cursor: pointer;
+  transition: background var(--duration-fast, 0.15s), border-color var(--duration-fast, 0.15s);
+}
+
+.sc-action-btn:active:not(:disabled) {
+  background: var(--overlay-light, rgba(0, 0, 0, 0.06));
+}
+
+.sc-action-btn.is-busy,
+.sc-action-btn:disabled {
+  opacity: 0.56;
+  cursor: not-allowed;
+}
+
+.sc-compact-meta {
+  font-size: var(--fs-micro, 0.7rem);
+  color: var(--text-muted, #6B6F73);
+  text-align: center;
+}
+
+.sc-foot-note {
+  padding-top: var(--space-6, 6px);
+  border-top: 1px solid var(--border-soft, rgba(122, 96, 88, 0.10));
+  font-size: var(--fs-micro, 0.7rem);
+  color: var(--text-muted, #6B6F73);
+  line-height: 1.35;
+}
+
+/* 聊天输入区锚点按钮 #btnSessionControls 激活态 */
+#btnSessionControls.is-active {
+  border-color: rgba(var(--accent-rgb, 83, 125, 150), 0.35);
+  background: rgba(var(--accent-rgb, 83, 125, 150), 0.10);
+  color: var(--accent, #537D96);
+}
+
+#btnSessionControls.is-plan-on {
+  border-color: var(--accent, #537D96);
+  background: var(--accent-light, rgba(83, 125, 150, 0.14));
+  color: var(--accent, #537D96);
+}
+
+#btnSessionControls.is-compacting {
+  opacity: 0.65;
+}
+
+/* 首页 #homeMemoryHint 轻文本状态提示 */
+.memory-hint-pill {
+  display: inline-flex;
+  align-items: center;
+  align-self: flex-start;
+  gap: 4px;
+  padding: 0;
+  border: none;
+  border-radius: 0;
+  background: transparent;
+  cursor: pointer;
+  user-select: none;
+  transition: color var(--duration-fast, 0.15s), opacity var(--duration-fast, 0.15s);
+}
+
+.memory-hint-pill.is-memory-on {
+  color: var(--text-muted, #736C65);
+  opacity: 0.85;
+}
+
+.memory-hint-pill.is-memory-off {
+  color: var(--text-muted, #6B6F73);
+  opacity: 0.68;
+}
+
+.memory-hint-pill.is-disabled {
+  cursor: default;
+  opacity: 0.55;
+}
+
+/* ---------------- 深色主题适配 ---------------- */
+
+:root[data-theme="dark"] .session-controls-surface {
+  border-color: rgba(var(--border-rgb, 229, 216, 200), 0.16);
+  background: rgba(var(--card-rgb, 30, 26, 22), 0.94);
+  color: var(--text, #E5DFD4);
+  box-shadow: 0 12px 34px rgba(0, 0, 0, 0.45);
+}
+
+:root[data-theme="dark"] .sc-head,
+:root[data-theme="dark"] .sc-foot-note {
+  border-color: rgba(var(--border-rgb, 229, 216, 200), 0.12);
+}
+
+:root[data-theme="dark"] .sc-row-label {
+  color: var(--hana-text, #F0EAE0);
+}
+
+:root[data-theme="dark"] .sc-row-desc,
+:root[data-theme="dark"] .sc-compact-meta,
+:root[data-theme="dark"] .sc-foot-note {
+  color: var(--text-muted, #9C9387);
+}
+
+:root[data-theme="dark"] .sc-toggle-btn {
+  border-color: rgba(var(--border-rgb, 229, 216, 200), 0.18);
+  background: rgba(255, 255, 255, 0.05);
+  color: var(--text, #E5DFD4);
+}
+
+:root[data-theme="dark"] .sc-toggle-btn.is-on {
+  background: var(--accent, #8FB4CB);
+  border-color: var(--accent, #8FB4CB);
+  color: #171310;
+}
+
+:root[data-theme="dark"] .sc-mode-grid {
+  background: rgba(255, 255, 255, 0.05);
+}
+
+:root[data-theme="dark"] .sc-mode-btn {
+  color: var(--text-light, #B5ADA1);
+}
+
+:root[data-theme="dark"] .sc-mode-btn.active {
+  background: rgba(var(--bg-rgb, 23, 19, 16), 0.85);
+  color: var(--accent, #8FB4CB);
+}
+
+:root[data-theme="dark"] .sc-action-btn {
+  border-color: rgba(var(--border-rgb, 229, 216, 200), 0.18);
+  background: rgba(255, 255, 255, 0.05);
+  color: var(--hana-text, #F0EAE0);
+}
+
+:root[data-theme="dark"] #btnSessionControls.is-plan-on,
+:root[data-theme="dark"] #btnSessionControls.is-active {
+  border-color: rgba(var(--accent-rgb, 143, 180, 203), 0.45);
+  background: rgba(var(--accent-rgb, 143, 180, 203), 0.16);
+  color: var(--accent, #8FB4CB);
+}
+
+:root[data-theme="dark"] .memory-hint-pill.is-memory-on,
+:root[data-theme="dark"] .memory-hint-pill.is-memory-off {
+  color: var(--text-muted, #9C9387);
+}

@@ -360,6 +360,68 @@ await t('WS 事件: content_block 与 card_host_confirmation 转发给 bridge', 
   });
   await new Promise(r => setTimeout(r, 10));
   assert.equal(forwardedConfirmation?.confirmationId, 'conf-2');
+
+  // 3. 1.6.2-beta pending_decision_* 与 node_operation_approval_* 事件穿透 event-router 并按 origin.sessionId 过滤
+  S.session = { sessionId: 'sess-approval', path: 'C:/sess-approval.jsonl' };
+  const handleEventAgain = globalThis.__hana.handleEvent;
+  handleEventAgain({
+    type: 'pending_decision_upserted',
+    decision: {
+      id: 'dec-other',
+      kind: 'tool_approval',
+      status: 'pending',
+      origin: { sessionId: 'sess-foreign' },
+      header: { title: '跨会话不应渲染' },
+    },
+  });
+  handleEventAgain({
+    type: 'pending_decision_upserted',
+    decision: {
+      id: 'dec-hit',
+      kind: 'tool_approval',
+      status: 'pending',
+      origin: { sessionId: 'sess-approval' },
+      header: { title: '当前会话工具审批' },
+      options: [{ id: 'approve', label: '允许', role: 'approve' }, { id: 'deny', label: '拒绝', role: 'deny' }],
+    },
+  });
+  assert.ok(true);
+  const stackEl = document.body.children.find(c => c.classList?.contains('tool-approval-stack'));
+  assert.ok(stackEl, '必须挂载 .tool-approval-stack');
+  assert.equal(stackEl.children.some(c => c.getAttribute('data-confirm-id') === 'dec-other'), false, '跨会话 pending_decision 不得渲染');
+  const hitCard = stackEl.children.find(c => c.getAttribute('data-confirm-id') === 'dec-hit');
+  assert.ok(hitCard, '当前会话 pending_decision 必须渲染出审批卡');
+  handleEventAgain({
+    type: 'pending_decision_settled',
+    id: 'dec-hit',
+    kind: 'tool_approval',
+    decision: {
+      id: 'dec-hit',
+      kind: 'tool_approval',
+      status: 'resolved',
+      origin: { sessionId: 'sess-approval' },
+      resolution: { decision: 'approve', optionId: 'approve' },
+    },
+  });
+  assert.equal(hitCard.classList.contains('is-confirmed'), true, 'settled 事件应标记卡片为 is-confirmed');
+  handleEventAgain({
+    type: 'node_operation_approval',
+    sessionId: 'sess-approval',
+    request: {
+      confirmId: 'node-op-1',
+      title: '云节点操作批准',
+      status: 'pending',
+    },
+  });
+  const nodeOpCard = stackEl.children.find(c => c.getAttribute('data-confirm-id') === 'node-op-1');
+  assert.ok(nodeOpCard, 'node_operation_approval 必须渲染出审批卡');
+  handleEventAgain({
+    type: 'node_operation_approval_resolved',
+    confirmId: 'node-op-1',
+    sessionId: 'sess-approval',
+    action: 'rejected',
+  });
+  assert.equal(nodeOpCard.classList.contains('is-rejected'), true, 'node_operation_approval_resolved 应标记卡片为 is-rejected');
 });
 
 /* ------------------------------------------------------------------ */

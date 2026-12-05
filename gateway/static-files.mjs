@@ -10,6 +10,7 @@
 
 import fsp from 'node:fs/promises';
 import path from 'node:path';
+import { brotliCompressSync, constants as zlibConstants, gzipSync } from 'node:zlib';
 import { WEB_ROOT } from './config.mjs';
 // 弱比较规则（`W/` 前缀、逗号列表、`*`）只能有一份实现：这里再写一遍，迟早与它分叉。
 // 放独立小模块而不是从头像模块借：静态资源不该把头像抓取链路拖进自己的依赖图。
@@ -75,6 +76,107 @@ async function distManifest() {
   const value = await readDistManifest(WEB_ROOT);
   manifestCache = { key, value };
   return value;
+}
+
+const INDEX_ENCODINGS = new Set(['br', 'gzip']);
+const EMPTY_ENCODINGS = new Set();
+
+/** 缓存首页 index.html 的预压缩变体，避免每次请求重复跑 brotli/gzip；正文按需从页缓存读盘以保留条件请求语义。 */
+let indexCompressCache = { key: '', br: null, gz: null };
+
+function getCompressedIndexBody(cacheKey, raw, encoding) {
+  if (indexCompressCache.key !== cacheKey) {
+    indexCompressCache = { key: cacheKey, br: null, gz: null };
+  }
+  if (encoding === 'br') {
+    if (!indexCompressCache.br) {
+      indexCompressCache.br = brotliCompressSync(raw, {
+        params: {
+          [zlibConstants.BROTLI_PARAM_QUALITY]: 4,
+          [zlibConstants.BROTLI_PARAM_MODE]: zlibConstants.BROTLI_MODE_TEXT,
+          [zlibConstants.BROTLI_PARAM_SIZE_HINT]: raw.length,
+        },
+      });
+    }
+    return indexCompressCache.br;
+  }
+  if (encoding === 'gzip') {
+    if (!indexCompressCache.gz) {
+      indexCompressCache.gz = gzipSync(raw, { level: 6 });
+    }
+    return indexCompressCache.gz;
+  }
+  return raw;
+}
+
+/**
+ * 按 RFC 9110 解析 Accept-Encoding，优先 br > gzip > identity。
+ * 显式 ;q=0 拒绝且不被通配 * 覆盖；未带请求头时一律返回 identity 保持兼容。
+ */
+function negotiateEncoding(rawHeader, available) {
+  if (typeof rawHeader !== 'string' || !rawHeader.trim()) return 'identity';
+  if (!available || available.size === 0) return 'identity';
+  const explicit = new Map();
+  let wildcardQ = null;
+  for (const part of rawHeader.split(',')) {
+    const segments = part.split(';');
+    const coding = segments[0]?.trim().toLowerCase();
+    if (!coding) continue;
+    let q = 1;
+    let validQ = true;
+    for (let i = 1; i < segments.length; i += 1) {
+      const kv = segments[i].trim();
+      const m = /^q\s*=\s*(.+)$/i.exec(kv);
+      if (!m) continue;
+      const parsed = Number(m[1]);
+      if (!Number.isFinite(parsed) || parsed < 0 || parsed > 1) {
+        validQ = false;
+        break;
+      }
+      q = parsed;
+    }
+    if (!validQ) continue;
+    if (coding === '*') wildcardQ = q;
+    else if (coding === 'br' || coding === 'gzip' || coding === 'identity') {
+      explicit.set(coding, q);
+    }
+  }
+  const scoreFor = (coding) => {
+    if (explicit.has(coding)) return explicit.get(coding);
+    if (wildcardQ !== null) return wildcardQ;
+    return coding === 'identity' ? 0.0001 : 0;
+  };
+  let bestCoding = 'identity';
+  let bestQ = scoreFor('identity');
+  for (const candidate of ['br', 'gzip']) {
+    if (!available.has(candidate)) continue;
+    const q = scoreFor(candidate);
+    if (q > bestQ || (q > 0 && q === bestQ && bestCoding === 'identity')) {
+      bestQ = q;
+      bestCoding = candidate;
+    }
+  }
+  return bestCoding;
+}
+
+function availableCompressedEncodings(base, manifest) {
+  const available = new Set();
+  const list = Array.isArray(manifest?.compressed) ? manifest.compressed : [];
+  if (list.includes(`${base}.br`)) available.add('br');
+  if (list.includes(`${base}.gz`)) available.add('gzip');
+  return available;
+}
+
+async function resolvePrecompressedFile(basePath, encoding) {
+  if (encoding !== 'br' && encoding !== 'gzip') return null;
+  const candidate = `${basePath}.${encoding === 'br' ? 'br' : 'gz'}`;
+  try {
+    const st = await fsp.stat(candidate);
+    if (st.isFile()) return { filePath: candidate, stat: st };
+  } catch {
+    // 伴生压缩文件缺失时安全降级回原文
+  }
+  return null;
 }
 
 function samePath(a, b) {
@@ -187,7 +289,8 @@ async function sendDistFallback(pathname, res, req) {
   const manifest = await distManifest();
   if (!manifest) return false;
 
-  const file = path.join(DIST_ROOT, manifest[name]);
+  const targetName = manifest[name];
+  const file = path.join(DIST_ROOT, targetName);
   let stat;
   try {
     stat = await fsp.stat(file);
@@ -196,17 +299,33 @@ async function sendDistFallback(pathname, res, req) {
   }
   if (!stat.isFile()) return false;
 
+  const available = availableCompressedEncodings(targetName, manifest);
+  let encoding = negotiateEncoding(req.headers['accept-encoding'], available);
+  let sendPath = file;
+  let sendSize = stat.size;
+  if (encoding !== 'identity') {
+    const compressed = await resolvePrecompressedFile(file, encoding);
+    if (compressed) {
+      sendPath = compressed.filePath;
+      sendSize = compressed.stat.size;
+    } else {
+      encoding = 'identity';
+    }
+  }
+
   const ext = path.extname(file).toLowerCase();
   const headers = {
     'content-type': MIME[ext] || 'application/octet-stream',
-    'content-length': stat.size,
+    'content-length': sendSize,
     'cache-control': DIST_NO_STORE,
   };
+  if (available.size > 0) headers.vary = 'accept-encoding';
+  if (encoding !== 'identity') headers['content-encoding'] = encoding;
   if (req.method === 'HEAD') {
     res.writeHead(200, headers).end();
     return true;
   }
-  await streamFileResponse(res, file, headers, stat.size);
+  await streamFileResponse(res, sendPath, headers, sendSize);
   return true;
 }
 
@@ -229,38 +348,74 @@ async function sendFile(filePath, res, req, knownStat) {
   const isHtml = ext === '.html' || ext === '.htm';
   const isDist = isInsideRoot(filePath, DIST_ROOT);
   const isIndex = samePath(filePath, INDEX_HTML);
+  const base = path.basename(filePath);
   // 首页要靠清单改引用；dist 下要靠清单判断谁是内容寻址的。其它路径不碰清单。
   const manifest = isIndex || isDist ? await distManifest() : null;
+  const contentAddressed = Boolean(
+    isDist && manifest && (
+      base === manifest.js
+      || base === manifest.css
+      || (Array.isArray(manifest.chunks) && manifest.chunks.includes(base))
+    ),
+  );
+
+  // 先在读正文前完成编码协商与 ETag 计算，让 304 零读盘即可命中且 br/gzip/identity 互不串 ETag。
+  let encoding = 'identity';
+  let compressedDist = null;
+  let varyAcceptEncoding = false;
+
+  if (isIndex) {
+    const available = stat.size >= 512 ? INDEX_ENCODINGS : EMPTY_ENCODINGS;
+    varyAcceptEncoding = available.size > 0;
+    encoding = negotiateEncoding(req.headers['accept-encoding'], available);
+  } else if (contentAddressed) {
+    const available = availableCompressedEncodings(base, manifest);
+    varyAcceptEncoding = available.size > 0;
+    const requested = negotiateEncoding(req.headers['accept-encoding'], available);
+    if (requested !== 'identity') {
+      compressedDist = await resolvePrecompressedFile(filePath, requested);
+      if (compressedDist) encoding = requested;
+    }
+  }
 
   // ETag 只用元数据：条件请求在读正文之前就能判 304，不用为了算长度先读整个文件，
   // 也不再额外做一次同步 stat。首页额外带上清单哈希——清单换了就等于页面换了，
   // 不能让「源文件字节没变」把一个指向已删除产物的 304 发回去。
-  const meta = `${stat.size.toString(16)}-${stat.mtimeMs.toString(36)}`;
-  const etag = `W/"${isIndex && manifest ? `${meta}-${manifest.hash}` : meta}"`;
+  const meta = `${stat.size.toString(16)}-${stat.mtimeMs.toString(36)}-${stat.ctimeMs.toString(36)}`;
+  const baseTag = isIndex && manifest ? `${meta}-${manifest.hash}` : meta;
+  const etag = encoding === 'identity' ? `W/"${baseTag}"` : `W/"${baseTag}-${encoding}"`;
   // 304 也是这个 URL 的一份响应：中间层会用它的头更新这条缓存。这里必须和 200
   // 算同一份策略，否则「条件请求命中」会把 immutable 降成可协商、把 no-store 抹掉。
-  const cacheControl = cacheControlFor({ isDist, ext, base: path.basename(filePath), manifest });
+  const cacheControl = cacheControlFor({ isDist, ext, base, manifest });
   // 我们只发弱 etag，客户端回的却可能是 `W/"x"`、`"x"`、逗号列表或 `*`：
   // 逐字比较等于把这些一律当成「不命中」，每次都重传整个文件。
   if (etagMatches(req.headers['if-none-match'], etag)) {
     const headers = { etag, 'cache-control': cacheControl };
+    if (varyAcceptEncoding) headers.vary = 'accept-encoding';
     if (isHtml) headers['content-security-policy'] = APP_HTML_CSP;
     res.writeHead(304, headers).end();
     return;
   }
 
-  const body = isIndex ? await indexBody(filePath, manifest) : null;
-  if (isIndex && !body) {
+  const rawIndex = isIndex ? await indexBody(filePath, manifest) : null;
+  if (isIndex && !rawIndex) {
     sendPlain(res, 404, '404');
     return;
   }
+  const body = isIndex
+    ? (encoding === 'identity' ? rawIndex : getCompressedIndexBody(baseTag, rawIndex, encoding))
+    : null;
 
+  const sendPath = compressedDist ? compressedDist.filePath : filePath;
+  const sendSize = body ? body.length : (compressedDist ? compressedDist.stat.size : stat.size);
   const headers = {
     'content-type': MIME[ext] || 'application/octet-stream',
-    'content-length': body ? body.length : stat.size,
+    'content-length': sendSize,
     'cache-control': cacheControl,
     etag,
   };
+  if (varyAcceptEncoding) headers.vary = 'accept-encoding';
+  if (encoding !== 'identity') headers['content-encoding'] = encoding;
   if (isHtml) headers['content-security-policy'] = APP_HTML_CSP;
   if (req.method === 'HEAD') {
     res.writeHead(200, headers).end();
@@ -270,5 +425,5 @@ async function sendFile(filePath, res, req, knownStat) {
     res.writeHead(200, headers).end(body);
     return;
   }
-  await streamFileResponse(res, filePath, headers, stat.size);
+  await streamFileResponse(res, sendPath, headers, sendSize);
 }

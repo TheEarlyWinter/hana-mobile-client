@@ -5,10 +5,14 @@
  *   png / jpeg / gif / webp；服务端会按文件头重新嗅探格式，声明的值只做粗筛。
  *   图片不走上传接口，直接内联在帧里发，省一次往返。
  *
- *   非图片附件只有一条路：先 POST /api/upload-blob 传成一个**会话文件**（拿 fileId），
- *   再把 fileId 放进帧的 `sessionFileRefs`。宿主会把它展开成 prompt 正文里的
- *   `[SessionFile] {"fileId":…}` 行，模型再用 fileId 去读。帧里**没有** documents 字段，
- *   也没有别的内联文档通道——所以这里必须是「先上传再引用」，不能把字节塞进 text。
+ *   非图片附件先上传成一个**会话文件**（拿 fileId），再把 fileId 放进帧的 `sessionFileRefs`。
+ *   宿主会把它展开成 prompt 正文里的 `[SessionFile] {"fileId":…}` 行，模型再用 fileId 去读。
+ *   帧里**没有** documents 字段，也没有别的内联文档通道——所以这里必须是「先上传再引用」，
+ *   不能把字节塞进 text。
+ *   上传两条路：
+ *     - 真实浏览器 Blob 优先走网关二进制中转 `POST /gw/upload-file`（上限 50 MiB，网关暂存后调
+ *       本机 `/api/upload` 登记并立刻删临时文件，省掉 base64 膨胀）；
+ *     - 不支持本地中转或注入 `api()` 测试夹具时退回 `POST /api/upload-blob`（base64 上限 12 MiB 字符 = 9 MiB）。
  *   视频只有内联通道（videos，≤3 个、每个 base64 ≤20MB），没有上传接口，这条不接。
  *
  * 所以本模块干三件事：
@@ -30,14 +34,18 @@ export const MAX_BASE64_CHARS = 20 * 1024 * 1024;
 /* 会话文件（文档 / 音频）                                              */
 /* ------------------------------------------------------------------ */
 
-/** 一条消息最多带几个文件。宿主 upload-blob 单次也是 9 个 blob，取同一个数。 */
+/** 一条消息最多带几个文件。宿主单次也是 9 个，取同一个数。 */
 export const MAX_FILES = 9;
-/** 宿主对文档/压缩包的 base64 上限：12MB **字符**（不是字节）。 */
+/** 宿主 /api/upload-blob 对文档/压缩包的 base64 上限：12MB **字符**（不是字节）。 */
 export const MAX_FILE_BASE64_CHARS = 12 * 1024 * 1024;
-/** 12MB 字符的 base64 正好装 9MB 原始字节（4*ceil(n/3) ≤ 12582912 ⇔ n ≤ 9437184）。 */
-export const MAX_FILE_BYTES = 9 * 1024 * 1024;
-/** 字节 → 会话文件的上传入口。 */
+/** /api/upload-blob 通道 12MB 字符的 base64 正好装 9MB 原始字节（4*ceil(n/3) ≤ 12582912 ⇔ n ≤ 9437184）。 */
+export const LEGACY_BLOB_MAX_FILE_BYTES = 9 * 1024 * 1024;
+/** 手机端单文件上限：50 MiB（走网关 /gw/upload-file 二进制中转 + 宿主 /api/upload）。 */
+export const MAX_FILE_BYTES = 50 * 1024 * 1024;
+/** 兼容回退：base64 字节 → 会话文件的上传入口。 */
 export const UPLOAD_BLOB_PATH = '/api/upload-blob';
+/** 二进制流式上传入口：本机网关暂存后调宿主 /api/upload。 */
+export const UPLOAD_FILE_PATH = '/gw/upload-file';
 
 /**
  * 文件项在托盘里的「已就绪」标记。
@@ -225,10 +233,17 @@ export function buildSessionFileRefs(attachments, { sessionId = null, sessionPat
   return refs;
 }
 
-/** File → 裸 base64（不带 data: 前缀）。 */
-export function fileToBase64(file) {
+/** File → 裸 base64（不带 data: 前缀）。可选进度回调接收 `0~1` 读盘比例。 */
+export function fileToBase64(file, onProgress = null) {
   return new Promise((resolve, reject) => {
     const reader = new FileReader();
+    if (typeof onProgress === 'function') {
+      reader.onprogress = (ev) => {
+        if (ev && ev.lengthComputable && ev.total > 0) {
+          onProgress(Math.min(1, Math.max(0, ev.loaded / ev.total)));
+        }
+      };
+    }
     reader.onload = () => {
       const b64 = dataUrlToBase64(String(reader.result || ''));
       if (b64) resolve(b64);
@@ -239,7 +254,124 @@ export function fileToBase64(file) {
   });
 }
 
-/** 宿主 upload-blob 的错误串（英文）→ 给用户看的中文。 */
+const GZIP_BINARY_MAX_BYTES = 20 * 1024 * 1024;
+const COMPRESSIBLE_BINARY_EXT = new Set([
+  'txt', 'md', 'csv', 'xml', 'json', 'rtf', 'log', 'sql', 'html', 'htm', 'css', 'scss', 'sass', 'less',
+  'js', 'mjs', 'cjs', 'ts', 'tsx', 'jsx', 'py', 'rb', 'go', 'rs', 'java', 'kt', 'kts', 'swift',
+  'c', 'h', 'cc', 'cpp', 'cxx', 'hpp', 'cs', 'php', 'lua', 'pl', 'r', 'm', 'mm', 'dart', 'scala',
+  'clj', 'ex', 'exs', 'erl', 'hs', 'vue', 'svelte', 'astro', 'sh', 'bash', 'zsh', 'fish', 'ps1',
+  'bat', 'cmd', 'yaml', 'yml', 'toml', 'ini', 'conf', 'cfg', 'env', 'properties', 'gradle', 'lock',
+  'diff', 'patch', 'proto', 'graphql', 'gql', 'tex', 'bib', 'srt', 'vtt', 'ass', 'webmanifest',
+  'plist', 'svg',
+]);
+
+function isCompressibleUploadFile(fileName, mimeType, bytes) {
+  if (!(bytes > 0 && bytes <= GZIP_BINARY_MAX_BYTES)) return false;
+  const mime = normalizeMime(mimeType);
+  if (
+    mime.startsWith('text/') ||
+    mime === 'application/json' ||
+    mime === 'application/xml' ||
+    mime === 'application/rtf'
+  ) {
+    return true;
+  }
+  return COMPRESSIBLE_BINARY_EXT.has(extOf(fileName));
+}
+
+async function gzipCompressStream(readableStream) {
+  if (
+    !readableStream ||
+    typeof CompressionStream !== 'function' ||
+    typeof Response !== 'function'
+  ) {
+    return null;
+  }
+  try {
+    const stream = readableStream.pipeThrough(new CompressionStream('gzip'));
+    const buf = await new Response(stream).arrayBuffer();
+    return new Uint8Array(buf);
+  } catch {
+    return null;
+  }
+}
+
+async function gzipCompressText(text) {
+  if (typeof text !== 'string' || !text || typeof Blob !== 'function') return null;
+  return gzipCompressStream(new Blob([text]).stream());
+}
+
+/** @param {Blob} blob */
+async function gzipCompressBlob(blob) {
+  if (!blob || typeof blob.stream !== 'function') return null;
+  return gzipCompressStream(blob.stream());
+}
+
+function binaryUploadTimeoutMs(bytes) {
+  return Math.max(
+    180_000,
+    Math.min(20 * 60 * 1000, Math.ceil((Math.max(0, Number(bytes) || 0) / (50 * 1024)) * 1000) + 60_000),
+  );
+}
+
+function postWithXhr(pathname, payload, {
+  contentType = 'application/json',
+  timeoutMs = 180000,
+  contentEncoding = '',
+  onUploadProgress = null,
+} = {}) {
+  return new Promise((resolve, reject) => {
+    const xhr = new XMLHttpRequest();
+    xhr.open('POST', pathname, true);
+    xhr.withCredentials = true;
+    xhr.timeout = timeoutMs;
+    xhr.setRequestHeader('Accept', 'application/json');
+    xhr.setRequestHeader('Content-Type', contentType);
+    if (contentEncoding) xhr.setRequestHeader('Content-Encoding', contentEncoding);
+    if (typeof onUploadProgress === 'function' && xhr.upload) {
+      xhr.upload.onprogress = (ev) => {
+        if (ev && ev.lengthComputable && ev.total > 0) {
+          onUploadProgress(Math.min(1, Math.max(0, ev.loaded / ev.total)));
+        }
+      };
+    }
+    xhr.onload = () => {
+      let data = null;
+      const text = typeof xhr.responseText === 'string' ? xhr.responseText : '';
+      if (text) {
+        try { data = JSON.parse(text); } catch { data = null; }
+      }
+      if (xhr.status >= 200 && xhr.status < 300) {
+        resolve(data);
+        return;
+      }
+      const message = (data && (data.error || data.message)) || `HTTP ${xhr.status}`;
+      /** @type {Error & {status?: number, body?: any}} */
+      const err = new Error(message);
+      err.status = xhr.status;
+      err.body = data;
+      reject(err);
+    };
+    xhr.onerror = () => reject(new Error('网络错误，文件上传失败'));
+    xhr.ontimeout = () => {
+      /** @type {Error & {code?: string}} */
+      const timeout = new Error(`请求超时：${pathname}`);
+      timeout.code = 'timeout';
+      reject(timeout);
+    };
+    xhr.send(payload);
+  });
+}
+
+function postJsonWithXhr(pathname, payload, opts = {}) {
+  return postWithXhr(pathname, payload, { ...opts, contentType: 'application/json' });
+}
+
+function postBinaryWithXhr(pathname, payload, opts = {}) {
+  return postWithXhr(pathname, payload, { ...opts, contentType: 'application/octet-stream' });
+}
+
+/** 宿主 upload-blob / upload-file 的错误串（英文）→ 给用户看的中文。 */
 function uploadErrorMessage(raw) {
   const msg = typeof raw === 'string' ? raw : '';
   if (!msg) return '上传失败，宿主没有说明原因';
@@ -254,43 +386,150 @@ function uploadErrorMessage(raw) {
  * 把一个文件传成会话文件，返回它的 fileId。
  * 上传是**必须**的：prompt 帧里没有内联文档通道，模型只能靠 fileId 去读。
  * @param {File|Blob} file
- * @param {Partial<{ api: Function, sessionPath: string, name?: string, mimeType?: string }>} [options]
+ * @param {Partial<{ api: Function, sessionPath: string, name?: string, mimeType?: string, onProgress?: (percent: number) => void, allowXhrProgress?: boolean }>} [options]
  * @returns {Promise<{fileId: string, name: string, mimeType: string, bytes: number}>}
  */
-export async function uploadSessionFile(file, { api, sessionPath, name, mimeType } = {}) {
+export async function uploadSessionFile(file, {
+  api,
+  sessionPath,
+  name,
+  mimeType,
+  onProgress = null,
+  allowXhrProgress = false,
+} = {}) {
   if (typeof api !== 'function') throw new TypeError('uploadSessionFile requires { api }');
   const session = typeof sessionPath === 'string' ? sessionPath.trim() : '';
   if (!session) throw new Error('还没有会话，文件得等发送时再传');
 
-  const fileName = name || file?.name || 'file';
-  const resolved = mimeType || resolveFileMime(file).mimeType;
+  const fileName = name || (file && 'name' in file && typeof file.name === 'string' ? file.name : '') || 'file';
+  const mimeGuess = mimeType ? null : resolveFileMime(file);
+  const resolved = mimeType || (mimeGuess && mimeGuess.ok ? mimeGuess.mimeType : '');
   if (!isAllowedFileMime(resolved)) throw new Error(`宿主不接受这种文件格式：${resolved || '未知'}`);
 
-  const tooBig = fileSizeProblem(file?.size);
+  const rawSize = Number(file?.size) || 0;
+  const tooBig = fileSizeProblem(rawSize);
   if (tooBig) throw new Error(tooBig);
 
-  const base64Data = await fileToBase64(file);
-  if (base64Data.length > MAX_FILE_BASE64_CHARS) throw new Error(`文件超过 ${formatBytes(MAX_FILE_BYTES)}`);
+  const report = (pct) => {
+    if (typeof onProgress === 'function') onProgress(Math.max(0, Math.min(100, Math.round(pct))));
+  };
 
-  const body = await api(UPLOAD_BLOB_PATH, {
-    method: 'POST',
-    body: JSON.stringify({
+  const canUseXhr = allowXhrProgress && typeof XMLHttpRequest === 'function';
+  const isRealBlob = typeof Blob === 'function' && file instanceof Blob;
+  let body = null;
+
+  if (canUseXhr && isRealBlob) {
+    const qs = [
+      `sessionPath=${encodeURIComponent(session)}`,
+      `name=${encodeURIComponent(fileName)}`,
+      `mimeType=${encodeURIComponent(resolved)}`,
+    ].join('&');
+    const uploadUrl = `${UPLOAD_FILE_PATH}?${qs}`;
+    report(1);
+
+    let payload = /** @type {Blob|Uint8Array} */ (file);
+    let useGzip = false;
+    if (isCompressibleUploadFile(fileName, resolved, rawSize)) {
+      const gzipped = await gzipCompressBlob(file);
+      if (gzipped && gzipped.byteLength > 0 && gzipped.byteLength < rawSize) {
+        payload = gzipped;
+        useGzip = true;
+      }
+    }
+    const basePct = useGzip ? 12 : 2;
+    report(basePct);
+
+    try {
+      body = await postBinaryWithXhr(uploadUrl, payload, {
+        timeoutMs: binaryUploadTimeoutMs(rawSize),
+        contentEncoding: useGzip ? 'gzip' : '',
+        onUploadProgress: (ratio) => report(basePct + ratio * (95 - basePct)),
+      });
+    } catch (err) {
+      if (err?.code === 'timeout') {
+        throw new Error(`上传超时（${formatBytes(rawSize)}），换个网络或换小一点的再试`);
+      }
+      const status = Number(err?.status);
+      if (status === 413) {
+        throw Object.assign(new Error(`文件超过 ${formatBytes(MAX_FILE_BYTES)}`), {
+          status: 413,
+          permanent: true,
+        });
+      }
+      if (status === 403 || status === 404 || status === 501) {
+        if (rawSize > LEGACY_BLOB_MAX_FILE_BYTES) {
+          throw Object.assign(
+            new Error(`超过 ${formatBytes(LEGACY_BLOB_MAX_FILE_BYTES)} 的文件需要本机 owner 网关中转，当前账户或网关不支持`),
+            { status, permanent: true },
+          );
+        }
+        // 小于等于 9 MiB：无缝回退到传统 /api/upload-blob
+        body = null;
+      } else {
+        throw err;
+      }
+    }
+  }
+
+  if (body === null) {
+    report(1);
+    const base64Data = await fileToBase64(file, (ratio) => report(ratio * 25));
+    if (base64Data.length > MAX_FILE_BASE64_CHARS) {
+      throw Object.assign(new Error(`文件超过 ${formatBytes(LEGACY_BLOB_MAX_FILE_BYTES)}，当前通道无法上传`), {
+        permanent: true,
+      });
+    }
+    report(28);
+
+    const jsonBody = JSON.stringify({
       sessionPath: session,
       name: fileName,
       base64Data,
       mimeType: resolved,
       presentation: 'attachment',
-    }),
-  }).catch((err) => {
-    // 超时不是宿主的拒绝，别把它报成「宿主不接受」
-    if (err?.code === 'timeout') {
-      throw new Error(`上传超时（${formatBytes(Number(file?.size) || 0)}），换个网络或换小一点的再试`);
+    });
+    let pendingUpload;
+    if (canUseXhr) {
+      const gzipped = await gzipCompressText(jsonBody);
+      const useGzip = Boolean(gzipped && gzipped.byteLength > 0 && gzipped.byteLength < jsonBody.length);
+      report(30);
+      pendingUpload = postJsonWithXhr(UPLOAD_BLOB_PATH, useGzip ? gzipped : jsonBody, {
+        contentEncoding: useGzip ? 'gzip' : '',
+        onUploadProgress: (ratio) => report(30 + ratio * 66),
+      });
+    } else {
+      pendingUpload = api(UPLOAD_BLOB_PATH, {
+        method: 'POST',
+        body: jsonBody,
+      });
     }
-    throw err;
-  });
+
+    body = await pendingUpload.catch((err) => {
+      // 超时不是宿主的拒绝，别把它报成「宿主不接受」
+      if (err?.code === 'timeout') {
+        throw new Error(`上传超时（${formatBytes(rawSize)}），换个网络或换小一点的再试`);
+      }
+      if (Number(err?.status) === 404) {
+        throw Object.assign(
+          new Error('当前宿主版本已移除旧上传通道（/api/upload-blob），请经由本机网关 /gw/upload-file 上传'),
+          { status: 404, permanent: true },
+        );
+      }
+      throw err;
+    });
+  }
+  report(100);
 
   const upload = Array.isArray(body?.uploads) ? body.uploads[0] : null;
-  if (!upload || upload.error) throw new Error(uploadErrorMessage(upload?.error));
+  if (upload?.error) {
+    const rejected = /** @type {Error & { permanent?: boolean }} */ (new Error(uploadErrorMessage(upload.error)));
+    // 只有已知的不可重试拒绝才让 composer 移除文件；未知错误先保留，用户可稍后重试。
+    if (typeof upload.error === 'string' && /unsupported mimeType|too large|empty blob|base64Data required/i.test(upload.error)) {
+      rejected.permanent = true;
+    }
+    throw rejected;
+  }
+  if (!upload) throw new Error(uploadErrorMessage(''));
   const fileId = typeof upload.fileId === 'string' ? upload.fileId.trim() : '';
   if (!fileId) throw new Error('宿主没有返回文件 ID，这次上传不算成功');
 
@@ -432,10 +671,41 @@ function mimeFromPath(p) {
 }
 
 /**
- * 把一条用户消息的内容拆成文字、图片和文件引用。
+ * 宿主把本次选用的技能以 `[Use skill: <name>]` 逐行拼在用户消息最前面：
+ *   [Use skill: summary]
+ *   [Use skill: polish]
+ *   正文
+ * 只剥开头的整行前缀，绝不误伤正文中间提到的 `[Use skill: ...]`。
+ */
+const LEADING_USE_SKILL_RE = /^\[Use skill:\s*([^\r\n\]]+?)\s*\](?:[ \t]*(?:\r?\n|$))/;
+
+/**
+ * 剥离用户消息开头的 `[Use skill: <name>]` 前缀行。
+ * @param {string} rawText
+ * @returns {{ text: string, skills: string[] }}
+ */
+export function extractUseSkills(rawText) {
+  const text = typeof rawText === 'string' ? rawText : '';
+  /** @type {string[]} */
+  const skills = [];
+  if (!text) return { text, skills };
+  let rest = text.replace(/^\s+/, '');
+  while (true) {
+    const match = LEADING_USE_SKILL_RE.exec(rest);
+    if (!match) break;
+    const name = match[1].trim();
+    if (name && !skills.includes(name)) skills.push(name);
+    rest = rest.slice(match[0].length).replace(/^(?:[ \t]*\r?\n)+/, '');
+  }
+  if (!skills.length) return { text, skills };
+  return { text: rest.replace(/^\s+/, ''), skills };
+}
+
+/**
+ * 把一条用户消息的内容拆成文字、图片、文件引用、引用块和技能标签。
  * @param {string|Array} content
  * @param {{ fileUrl?: (p:string)=>string|null, resourceUrl?: (id:string)=>string|null }} [opts]
- * @returns {{ text: string, images: Array<object>, files: Array<{fileId:string,label:string,kind:string}>, references: Array<object> }}
+ * @returns {{ text: string, images: Array<object>, files: Array<{fileId:string,label:string,kind:string}>, references: Array<object>, skills: string[] }}
  */
 export function splitUserContent(content, opts = {}) {
   const textParts = [];
@@ -495,7 +765,14 @@ export function splitUserContent(content, opts = {}) {
   }
 
   const extracted = extractSessionFiles(text, images, opts);
-  return { text: extracted.text, images, files: extracted.files, references };
+  const skillParsed = extractUseSkills(extracted.text);
+  return {
+    text: skillParsed.text,
+    images,
+    files: extracted.files,
+    references,
+    skills: skillParsed.skills,
+  };
 }
 
 /**
@@ -591,6 +868,15 @@ export function formatBytes(n) {
 }
 
 /**
+ * 只有附件、没有正文时补的正文。
+ *
+ * 为什么放在帧里而不是输入框里：宿主把 sessionFileRefs 展开成 `[SessionFile]` 行，
+ * 帧正文空着时模型只看到一串引用、不知道该干什么。补在帧里 = 真发出去的那句话，
+ * 输入框草稿（rawText）仍是空的，清空输入的判定不受影响。
+ */
+export const ATTACH_ONLY_TEXT = '请查看附件。';
+
+/**
  * 拼出 WS 的 `prompt` 帧。
  *
  * 字段集是实测定下来的，服务端只认这几个：多加字段没用，少字段会被拒。
@@ -614,8 +900,9 @@ export function formatBytes(n) {
  * @param {string} [options.type] 'steer' 走插话，其余一律当普通 prompt
  * @param {string} [options.feedItemId]
  * @param {number} [options.feedRevision]
+ * @param {string[]} [options.skills] 本次选用的技能名称；宿主自己拼 Use skill 前缀，正文不加
  */
-export function buildPromptFrame({ session, text = '', attachments = [], inputId, sessionId, sessionPath, type = 'prompt', feedItemId, feedRevision } = {}) {
+export function buildPromptFrame({ session, text = '', attachments = [], inputId, sessionId, sessionPath, type = 'prompt', feedItemId, feedRevision, skills = [] } = {}) {
   const list = (attachments || []).filter(Boolean);
   const isInlineImage = (a) => !isFileAttachment(a) && !!a.base64 && (isAllowedImageMime(a.mimeType) || !a.mimeType);
   const images = list
@@ -627,12 +914,31 @@ export function buildPromptFrame({ session, text = '', attachments = [], inputId
     sessionPath: sessionPath ?? session?.path ?? null,
   });
 
+  const names = (skills ?? []).slice();
+
+  // 没有有效正文时要不要补「请查看附件。」：
+  //  - 普通 prompt：只有「纯已上传文档」（无内联图片）才补；纯图片 / 图文档混发保持空正文，图本身已经说明意图；
+  //  - 生成中 steer（插话）：宿主 WS 入口只在 `ue.text` 非空时把 `steer` 转成 `interject`，
+  //    因此插话只要带了图片或已上传文档且正文为空，就补一句让服务端接住这次带附件插话。
+  //  - 没有 fileId 的文件项不进 refs，不算「已上传」，不触发补语。
+  const hasBody = String(text ?? '').trim().length > 0;
+  const needAttachOnly = !hasBody && (
+    type === 'steer'
+      ? (refs.length > 0 || images.length > 0)
+      : (refs.length > 0 && images.length === 0)
+  );
+  const bodyText = needAttachOnly ? ATTACH_ONLY_TEXT : text;
+
   return {
     type: type === 'steer' ? 'steer' : 'prompt',
     sessionId: sessionId ?? session?.sessionId ?? null,
     sessionPath: sessionPath ?? session?.path ?? null,
-    text,
-    displayMessage: { text },
+    text: bodyText,
+    // 技能名同时出现在顶层与 displayMessage：两处各自一份副本，谁都不改内部状态。
+    // 正文同理：两处必须是同一句话，否则本地气泡与回显去重会各说各的。
+    ...(names.length
+      ? { skills: names.slice(), displayMessage: { text: bodyText, skills: names.slice() } }
+      : { displayMessage: { text: bodyText } }),
     clientMessageId: inputId,
     inputId,
     ...(typeof feedItemId === 'string' && feedItemId ? { feedItemId } : {}),
@@ -725,26 +1031,29 @@ export async function prepareImage(file, { maxEdge = MAX_EDGE } = {}) {
   let mimeType;
   let blob;
 
-  if (canKeep) {
-    mimeType = declared;
-    blob = file;
-  } else {
-    mimeType = encodeMimeFor(declared);
-    const canvas = document.createElement('canvas');
-    canvas.width = target.width;
-    canvas.height = target.height;
-    const ctx = canvas.getContext('2d');
-    if (!ctx) throw new Error('这个浏览器画不出图');
-    ctx.imageSmoothingQuality = 'high';
-    if (mimeType === 'image/jpeg') {
-      ctx.fillStyle = '#fff';
-      ctx.fillRect(0, 0, canvas.width, canvas.height);
+  try {
+    if (canKeep) {
+      mimeType = declared;
+      blob = file;
+    } else {
+      mimeType = encodeMimeFor(declared);
+      const canvas = document.createElement('canvas');
+      canvas.width = target.width;
+      canvas.height = target.height;
+      const ctx = canvas.getContext('2d');
+      if (!ctx) throw new Error('这个浏览器画不出图');
+      ctx.imageSmoothingQuality = 'high';
+      if (mimeType === 'image/jpeg') {
+        ctx.fillStyle = '#fff';
+        ctx.fillRect(0, 0, canvas.width, canvas.height);
+      }
+      ctx.drawImage(decoded.source, 0, 0, canvas.width, canvas.height);
+      blob = await canvasToBlob(canvas, mimeType, JPEG_QUALITY);
     }
-    ctx.drawImage(decoded.source, 0, 0, canvas.width, canvas.height);
-    blob = await canvasToBlob(canvas, mimeType, JPEG_QUALITY);
+  } finally {
+    // 失败路径也要放掉 Bitmap：一张原图的像素比压完的结果大一个量级
+    if (decoded.bitmap && typeof decoded.source.close === 'function') decoded.source.close();
   }
-
-  if (decoded.bitmap && typeof decoded.source.close === 'function') decoded.source.close();
 
   const base64 = await blobToBase64(blob);
   if (!base64) throw new Error('编码结果为空');

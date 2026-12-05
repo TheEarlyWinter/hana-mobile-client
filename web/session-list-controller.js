@@ -76,6 +76,18 @@ function toSessionList(raw, namespace) {
 }
 
 /**
+ * 按命名空间规范化 `/api/sessions` 响应，供抽屉控制器与首页混排复用。
+ *
+ * @param {any} raw
+ * @param {string} namespace
+ * @returns {object[]}
+ */
+export function normalizeSessionsForNamespace(raw, namespace) {
+  assertNamespace(namespace);
+  return toSessionList(raw, namespace);
+}
+
+/**
  * 创建会话列表控制器。
  *
  * @param {object} [options]

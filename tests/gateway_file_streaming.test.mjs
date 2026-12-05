@@ -658,11 +658,20 @@ await t('卡片 HTML：GET/HEAD 仍完整读取、注入 runtime、源版本按�
   assert.equal(Number(head.headers['content-length']), get.body.length, 'HEAD 与 GET 的 content-length 必须一致');
 
   const ops = probe.contentOpsFor(target);
-  assert.ok(
-    ops.some((e) => e.op === 'readFile'),
-    `HTML 需要注入与源版本，必须完整读取（不能为了流式省略注入）${probe.diagnose(target)}`,
-  );
-  assert.equal(ops.filter((e) => e.op === 'createReadStream').length, 0, 'HTML 不能被当普通静态流直接发出');
+  assert.equal(ops.filter((e) => e.op === 'open').length, 2, `GET 和 HEAD 均通过文件句柄限量读取${probe.diagnose(target)}`);
+  assert.equal(ops.filter((e) => e.op === 'readFile' || e.op === 'createReadStream').length, 0,
+    'HTML 不应走无界读或未经注入的静态流');
+});
+
+await t('超过大小上限的卡片 HTML：GET / HEAD 均拒绝', async () => {
+  const location = await mintCardToken();
+  const target = path.join(cardDir, 'oversize.html');
+  await fsp.writeFile(target, '');
+  await fsp.truncate(target, 8 * 1024 * 1024 + 1);
+  assert.equal((await request(`${location}oversize.html`)).status, 413);
+  const head = await request(`${location}oversize.html`, { method: 'HEAD' });
+  assert.equal(head.status, 413);
+  assert.equal(head.body.length, 0);
 });
 
 await t('卡片路径越界仍 403，缺失资源 404', async () => {

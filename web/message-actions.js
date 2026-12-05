@@ -36,10 +36,15 @@ const RETRY_PATH = '/api/sessions/turns/retry';
 const REPLAY_PATH = '/api/sessions/latest-user-message/replay';
 
 const COPY_LABEL = '复制全文';
+const SELECT_TEXT_LABEL = '自由选词';
 const QUOTE_LABEL = '引用';
+const SHARE_LABEL = '分享';
+const SAVE_MD_LABEL = '存为 .md';
 const RETRY_LABEL = '重试';
 const REPLAY_LABEL = '重发';
 const EDIT_LABEL = '编辑重发';
+const SUB_CONVERSATION_LABEL = '创建子对话';
+const FORK_SESSION_LABEL = '分支为新会话';
 
 function isNonEmptyString(value) {
   return typeof value === 'string' && value.trim() !== '';
@@ -83,6 +88,23 @@ function messageAtOf(message) {
   return null;
 }
 
+/**
+ * 保留渲染层已规范化的可靠 target；不解析 turnKey / id。
+ * @param {any} target
+ * @param {'user'|'assistant'|null} role
+ * @returns {{ role: 'user', entryId: string } | { role: 'assistant_turn', turnInputEntryId: string } | null}
+ */
+function normalizeForkTarget(target, role) {
+  if (!target || typeof target !== 'object') return null;
+  if (role === 'user' && target.role === 'user' && isNonEmptyString(target.entryId)) {
+    return { role: 'user', entryId: target.entryId };
+  }
+  if (role === 'assistant' && target.role === 'assistant_turn' && isNonEmptyString(target.turnInputEntryId)) {
+    return { role: 'assistant_turn', turnInputEntryId: target.turnInputEntryId };
+  }
+  return null;
+}
+
 function normalizeMessage(message) {
   const role = message?.role === 'user' || message?.role === 'assistant' ? message.role : null;
   return {
@@ -93,6 +115,7 @@ function normalizeMessage(message) {
     at: messageAtOf(message),
     isLastAssistant: message?.isLastAssistant,
     isLastUser: message?.isLastUser,
+    forkTarget: normalizeForkTarget(message?.forkTarget, role),
   };
 }
 
@@ -132,11 +155,11 @@ function isLastMessage(message, context, role) {
  * 只留下有默认值的几个（hidden/plan/reason/reasonCode），底下各条规则里的 available: true
  * 就全成了多余属性。
  *
- * @param {'copy'|'quote'|'retry'|'replay'|'edit-resend'} id 与外层 actionsForMessage 声明的五个入口对齐
+ * @param {'copy'|'select-text'|'quote'|'share'|'save-md'|'create-sub-conversation'|'fork-session'|'retry'|'replay'|'edit-resend'} id
  * @param {string} label
- * @param {{ available?: boolean, hidden?: boolean, reason?: string, reasonCode?: any, plan?: any }} [options]
+ * @param {{ available?: boolean, hidden?: boolean, reason?: string, reasonCode?: any, plan?: any, note?: string }} [options]
  */
-function makeAction(id, label, { available, hidden = false, reason = '', reasonCode = null, plan = null } = {}) {
+function makeAction(id, label, { available, hidden = false, reason = '', reasonCode = null, plan = null, note = '' } = {}) {
   const enabled = Boolean(available) && !hidden;
   return {
     id,
@@ -146,6 +169,7 @@ function makeAction(id, label, { available, hidden = false, reason = '', reasonC
     reason: enabled ? '' : reason,
     reasonCode: enabled ? null : reasonCode,
     plan: enabled ? plan : null,
+    ...(enabled && note ? { note } : {}),
   };
 }
 
@@ -166,6 +190,17 @@ function copyAction(message) {
   return makeAction('copy', COPY_LABEL, {
     available: true,
     plan: { kind: 'copy', text: message.text },
+  });
+}
+
+/** 自由选词：在轻量可选中文本弹层中展示正文，方便从长回复里截取局部句子或命令。 */
+function selectTextAction(message) {
+  if (!isNonEmptyString(message.text)) {
+    return unavailable('select-text', SELECT_TEXT_LABEL, 'empty-text', '这条消息没有可选的文字', { hidden: true });
+  }
+  return makeAction('select-text', SELECT_TEXT_LABEL, {
+    available: true,
+    plan: { kind: 'select-text', text: message.text },
   });
 }
 
@@ -197,6 +232,37 @@ function quoteAuthor(message, context) {
   return isNonEmptyString(fallback) ? fallback.trim() : '';
 }
 
+/** 分享单条消息：Android 壳唤起系统分享，其余退回 Web Share / 复制。 */
+function shareAction(message, context) {
+  if (!isNonEmptyString(message.text)) {
+    return unavailable('share', SHARE_LABEL, 'empty-text', '这条消息没有可分享的文字', { hidden: true });
+  }
+  const author = quoteAuthor(message, context);
+  return makeAction('share', SHARE_LABEL, {
+    available: true,
+    plan: { kind: 'share', text: message.text, ...(author ? { title: author } : {}) },
+  });
+}
+
+/** 存为 .md：单条消息导出为 Markdown 文件。 */
+function saveMdAction(message, context, session) {
+  if (!isNonEmptyString(message.text)) {
+    return unavailable('save-md', SAVE_MD_LABEL, 'empty-text', '这条消息没有可保存的文字', { hidden: true });
+  }
+  const author = quoteAuthor(message, context) || (message.role === 'assistant' ? 'Hana' : 'User');
+  const title = isNonEmptyString(/** @type {any} */ (context)?.session?.title)
+    ? String(/** @type {any} */ (context).session.title).trim()
+    : (session.path ? 'hana-message' : 'hana-message');
+  const markdown = `# ${author}\n\n${message.text}\n`;
+  return makeAction('save-md', SAVE_MD_LABEL, {
+    available: true,
+    plan: {
+      kind: 'save-md',
+      markdown,
+      filename: `${title.replace(/[<>:"/\\|?*\u0000-\u001f]+/g, '-').slice(0, 48) || 'hana-message'}.md`,
+    },
+  });
+}
 /** 重试上一轮：只对最后一条助手回复开放；流式中禁用并说明原因。 */
 function retryAction(message, context, session) {
   if (!isLastMessage(message, context, 'assistant')) {
@@ -254,42 +320,105 @@ function editResendAction(message, context, session) {
 }
 
 /**
+ * 围绕历史消息创建子对话或分支为新会话：纯可用性判定与计划构造，不发 HTTP。
+ *
+ * @param {'create-sub-conversation'|'fork-session'} id
+ * @param {string} label
+ * @param {{ role: 'user'|'assistant'|null, text: string, forkTarget: { role: 'user', entryId: string } | { role: 'assistant_turn', turnInputEntryId: string } | null }} message
+ * @param {MessageActionContext} context
+ * @param {{ sessionId: string, path: string }} session
+ */
+function sessionBranchAction(id, label, message, context, session) {
+  if (!session.sessionId) {
+    return unavailable(id, label, 'no-session', '缺少稳定会话标识，暂时不可用');
+  }
+  const ns = /** @type {any} */ (context?.session)?.namespace;
+  if (ns !== 'home' && ns !== 'code') {
+    return unavailable(id, label, 'invalid-namespace', '当前会话类型不支持该操作');
+  }
+  if (context.streaming === true) {
+    return unavailable(id, label, 'streaming', '正在生成回复，结束后可用');
+  }
+  if (!message.forkTarget) {
+    return unavailable(id, label, 'no-durable-target', '重新打开会话后可用');
+  }
+  const note = id === 'fork-session' && message.role === 'assistant' ? '包含本轮完整回复' : '';
+  return makeAction(id, label, {
+    available: true,
+    note,
+    plan: {
+      kind: id,
+      target: message.forkTarget,
+      session: context.session,
+      sourceRole: message.role,
+      quotedText: message.text,
+    },
+  });
+}
+
+/**
+ * @typedef {object} MessageActionContext
+ * @property {{ sessionId?: string|null, path?: string|null, sessionPath?: string|null, namespace?: string|null } | null} [session]
+ * @property {boolean} [streaming]
+ * @property {string|number|null} [lastAssistantId]
+ * @property {string|number|null} [lastUserId]
+ * @property {string} [userName]
+ * @property {string} [agentName]
+ * @property {boolean} [enableExport] 是否附带「分享 / 存为 .md / 自由选词」导出与扩展入口（默认 false，保持核心五动作契约稳定）
+ * @property {boolean} [enableSelectText] 是否单独开启「自由选词」入口（默认跟随 enableExport）
+ * @property {boolean} [enableSessionBranches] 是否附带「创建子对话 / 分支为新会话」入口（默认 false，未接入时隐藏）
+ */
+
+/**
  * 一条消息能做什么。
  *
  * @param {object} message
  *   { id?, role: 'user'|'assistant', text?, content?, author?, name?, at?, ts?,
- *     isLastAssistant?, isLastUser? }
+ *     isLastAssistant?, isLastUser?, forkTarget? }
  *   text 优先；没有 text 时兼容 content 字符串或文本块数组。
  *   author/name/at/ts 只有引用用得到，缺了就不写进 plan。
- * @param {object} [context]
+ * @param {MessageActionContext} [context]
  *   {
- *     session: { sessionId?, path? } | null,
+ *     session: { sessionId?, path?, namespace? } | null,
  *     streaming: boolean,             // 当前是否正在生成回复
  *     lastAssistantId?: string|number,
  *     lastUserId?: string|number,
  *     userName?: string,              // 引用时给用户消息兜底说话人
- *     agentName?: string              // 引用时给助手消息兜底说话人
+ *     agentName?: string,             // 引用时给助手消息兜底说话人
+ *     enableSessionBranches?: boolean
  *   }
  * @returns {{ role: 'user'|'assistant'|null, actions: Array<{
- *   id: 'copy'|'quote'|'retry'|'replay'|'edit-resend',
+ *   id: 'copy'|'select-text'|'quote'|'share'|'save-md'|'create-sub-conversation'|'fork-session'|'retry'|'replay'|'edit-resend',
  *   label: string,
  *   available: boolean,
  *   hidden: boolean,                 // true = 连入口都不该画（结构性不适用）
  *   reason: string,                  // available=false 时的中文原因
  *   reasonCode: string|null,         // no-session / streaming / not-last / empty-text …
- *   plan: object|null                // 可用时的执行计划
+ *   plan: object|null,               // 可用时的执行计划
+ *   note?: string                    // 可用时的简短附注（如助手分支覆盖范围）
  * }> }}
  */
 export function actionsForMessage(message, context = {}) {
   const normalized = normalizeMessage(message);
   if (!normalized.role) return { role: null, actions: [] };
 
-  const ctx = context && typeof context === 'object' ? context : {};
+  const ctx = /** @type {MessageActionContext} */ (context && typeof context === 'object' ? context : {});
   const session = normalizeSession(ctx.session);
+  const withSelectText = ctx.enableSelectText === true || (ctx.enableExport === true && ctx.enableSelectText !== false);
+  const extraSelectText = withSelectText ? [selectTextAction(normalized)] : [];
+  const extraExport = ctx.enableExport === true
+    ? [shareAction(normalized, ctx), saveMdAction(normalized, ctx, session)]
+    : [];
+  const extraBranches = ctx.enableSessionBranches === true
+    ? [
+      sessionBranchAction('create-sub-conversation', SUB_CONVERSATION_LABEL, normalized, ctx, session),
+      sessionBranchAction('fork-session', FORK_SESSION_LABEL, normalized, ctx, session),
+    ]
+    : [];
 
   const actions = normalized.role === 'assistant'
-    ? [copyAction(normalized), quoteAction(normalized, ctx), retryAction(normalized, ctx, session)]
-    : [copyAction(normalized), quoteAction(normalized, ctx), editResendAction(normalized, ctx, session), replayAction(normalized, ctx, session)];
+    ? [copyAction(normalized), ...extraSelectText, quoteAction(normalized, ctx), ...extraBranches, ...extraExport, retryAction(normalized, ctx, session)]
+    : [copyAction(normalized), ...extraSelectText, quoteAction(normalized, ctx), ...extraBranches, ...extraExport, editResendAction(normalized, ctx, session), replayAction(normalized, ctx, session)];
 
   return { role: normalized.role, actions };
 }
@@ -349,6 +478,11 @@ export async function copyTextToClipboard(text, {
   return copyWithExecCommand(text, doc);
 }
 
+/**
+ * @param {string} text
+ * @param {Document} doc
+ * @returns {{ok: boolean, via?: 'clipboard'|'execCommand', code?: string, message: string}}
+ */
 function copyWithExecCommand(text, doc) {
   if (
     !doc
@@ -432,6 +566,66 @@ export async function runMessageAction(action, adapters = {}) {
       return { ok: false, code: 'quote-delegated', message: '引用由消息菜单直接处理，不经过执行器' };
     }
 
+    if (plan.kind === 'select-text') {
+      return { ok: true, code: 'select-text-delegated', message: '自由选词已由菜单弹层接管' };
+    }
+
+    if (plan.kind === 'create-sub-conversation' || plan.kind === 'fork-session') {
+      return { ok: false, code: 'branch-delegated', message: '子对话与分支操作由消息菜单直接处理，不经过执行器' };
+    }
+
+    if (plan.kind === 'share') {
+      if (typeof adapters.shareText === 'function') {
+        const sent = await adapters.shareText({ text: plan.text, title: plan.title || '' });
+        if (sent) return { ok: true, code: 'shared', message: '已调起系统分享' };
+      }
+      const nav = adapters.navigator || globalThis.navigator;
+      if (nav && typeof nav.share === 'function') {
+        try {
+          await nav.share({ ...(plan.title ? { title: plan.title } : {}), text: plan.text });
+          return { ok: true, code: 'shared', message: '已分享' };
+        } catch (shareErr) {
+          if (shareErr?.name === 'AbortError') return { ok: true, code: 'share-cancelled', message: '' };
+        }
+      }
+      const copy = typeof adapters.copy === 'function' ? adapters.copy : copyTextToClipboard;
+      const copied = normalizeCopyResult(await copy(plan.text));
+      return copied.ok
+        ? { ok: true, code: 'copied-fallback', message: '已复制，可直接去其他应用粘贴' }
+        : copied;
+    }
+
+    if (plan.kind === 'save-md') {
+      if (typeof adapters.saveTextFile === 'function') {
+        const saved = await adapters.saveTextFile(plan.markdown, plan.filename);
+        if (saved && saved.ok) {
+          return { ok: true, code: 'saved-md', message: `已保存到 下载/Hana/${saved.uri || plan.filename}` };
+        }
+        if (saved && saved.error && saved.error !== 'unsupported') {
+          return { ok: false, code: 'save-md-failed', message: '保存 Markdown 失败' };
+        }
+      }
+      const doc = adapters.document || globalThis.document;
+      const URLImpl = adapters.URL || globalThis.URL;
+      if (doc && typeof doc.createElement === 'function' && typeof Blob === 'function' && typeof URLImpl?.createObjectURL === 'function') {
+        const blob = new Blob([plan.markdown], { type: 'text/markdown;charset=utf-8' });
+        const href = URLImpl.createObjectURL(blob);
+        const anchor = doc.createElement('a');
+        anchor.href = href;
+        anchor.download = plan.filename || 'hana-message.md';
+        anchor.style.display = 'none';
+        doc.body?.appendChild?.(anchor);
+        try { anchor.click?.(); } finally {
+          anchor.parentNode?.removeChild?.(anchor);
+          if (typeof URLImpl.revokeObjectURL === 'function') {
+            setTimeout(() => { try { URLImpl.revokeObjectURL(href); } catch {} }, 1000);
+          }
+        }
+        return { ok: true, code: 'saved-md', message: `已开始下载 ${plan.filename || 'hana-message.md'}` };
+      }
+      return { ok: false, code: 'save-md-unsupported', message: '当前环境不支持导出 .md 文件' };
+    }
+
     if (plan.kind === 'http') {
       if (typeof adapters.api !== 'function') {
         return { ok: false, code: 'api-unavailable', message: '请求执行器未注入' };
@@ -465,6 +659,105 @@ export async function runMessageAction(action, adapters = {}) {
   }
 }
 
+const QUICK_ACTION_IDS = new Set(['copy', 'select-text', 'quote', 'share']);
+const BRANCH_ACTION_IDS = new Set(['create-sub-conversation', 'fork-session']);
+
+const SVG_NS = 'http://www.w3.org/2000/svg';
+
+/**
+ * 动作图标的纯矢量描述（无 innerHTML，兼容最小 DOM 测试夹具）。
+ * @type {Record<string, Array<[string, Record<string, string>]>>}
+ */
+const ACTION_ICON_SHAPES = {
+  copy: [
+    ['rect', { x: '9', y: '9', width: '13', height: '13', rx: '2' }],
+    ['path', { d: 'M5 15H4a2 2 0 0 1-2-2V4a2 2 0 0 1 2-2h9a2 2 0 0 1 2 2v1' }],
+  ],
+  'select-text': [
+    ['path', { d: 'M4 7V4h3' }],
+    ['path', { d: 'M20 7V4h-3' }],
+    ['path', { d: 'M4 17v3h3' }],
+    ['path', { d: 'M20 17v3h-3' }],
+    ['path', { d: 'M8 9h8' }],
+    ['path', { d: 'M8 15h5' }],
+  ],
+  quote: [
+    ['path', { d: 'M9 14L4 9l5-5' }],
+    ['path', { d: 'M20 20v-7a4 4 0 0 0-4-4H4' }],
+  ],
+  share: [
+    ['circle', { cx: '18', cy: '5', r: '2.5' }],
+    ['circle', { cx: '6', cy: '12', r: '2.5' }],
+    ['circle', { cx: '18', cy: '19', r: '2.5' }],
+    ['path', { d: 'M8.2 10.7l7.6-4.4' }],
+    ['path', { d: 'M8.2 13.3l7.6 4.4' }],
+  ],
+  'create-sub-conversation': [
+    ['path', { d: 'M21 11.5a8.38 8.38 0 0 1-.9 3.8 8.5 8.5 0 0 1-7.6 4.7 8.38 8.38 0 0 1-3.8-.9L3 21l1.9-5.7a8.38 8.38 0 0 1-.9-3.8 8.5 8.5 0 0 1 4.7-7.6 8.38 8.38 0 0 1 3.8-.9h.5a8.48 8.48 0 0 1 8 8v.5z' }],
+    ['path', { d: 'M9 12h6' }],
+    ['path', { d: 'M12 9v6' }],
+  ],
+  'fork-session': [
+    ['circle', { cx: '6', cy: '6', r: '2.5' }],
+    ['circle', { cx: '18', cy: '6', r: '2.5' }],
+    ['circle', { cx: '6', cy: '18', r: '2.5' }],
+    ['path', { d: 'M6 8.5v7' }],
+    ['path', { d: 'M18 8.5c0 4-3 5.5-12 5.5' }],
+  ],
+  'save-md': [
+    ['path', { d: 'M14 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V8z' }],
+    ['path', { d: 'M14 2v6h6' }],
+    ['path', { d: 'M9 15l2 2 4-4' }],
+  ],
+  retry: [
+    ['path', { d: 'M3 12a9 9 0 1 0 3-6.7L3 8' }],
+    ['path', { d: 'M3 3v5h5' }],
+  ],
+  'edit-resend': [
+    ['path', { d: 'M12 20h9' }],
+    ['path', { d: 'M16.5 3.5a2.1 2.1 0 0 1 3 3L7 19l-4 1 1-4 12.5-12.5z' }],
+  ],
+  replay: [
+    ['path', { d: 'M22 2L11 13' }],
+    ['path', { d: 'M22 2l-7 20-4-9-9-4 20-7z' }],
+  ],
+};
+
+/**
+ * 构造纯矢量图标节点；假 DOM 无 createElementNS 时回落为空 span，绝不注入文本。
+ * @param {Document} doc
+ * @param {string} actionId
+ * @param {number} [size]
+ */
+function buildActionIcon(doc, actionId, size = 18) {
+  const shapes = ACTION_ICON_SHAPES[actionId];
+  if (!shapes || typeof doc?.createElementNS !== 'function') {
+    const fallback = doc.createElement('span');
+    fallback.className = 'msg-actions-icon-svg';
+    fallback.setAttribute('aria-hidden', 'true');
+    return fallback;
+  }
+  const svg = doc.createElementNS(SVG_NS, 'svg');
+  svg.setAttribute('class', 'msg-actions-icon-svg');
+  svg.setAttribute('width', String(size));
+  svg.setAttribute('height', String(size));
+  svg.setAttribute('viewBox', '0 0 24 24');
+  svg.setAttribute('fill', 'none');
+  svg.setAttribute('stroke', 'currentColor');
+  svg.setAttribute('stroke-width', '1.85');
+  svg.setAttribute('stroke-linecap', 'round');
+  svg.setAttribute('stroke-linejoin', 'round');
+  svg.setAttribute('aria-hidden', 'true');
+  for (const [tag, attrs] of shapes) {
+    const node = doc.createElementNS(SVG_NS, tag);
+    for (const [k, v] of Object.entries(attrs)) {
+      node.setAttribute(k, v);
+    }
+    svg.appendChild(node);
+  }
+  return svg;
+}
+
 /**
  * 底部操作菜单。
  *
@@ -477,7 +770,7 @@ export async function runMessageAction(action, adapters = {}) {
  * @param {(payload: {action: object, message: object, context: object}) => any} [options.onRun]
  * @param {(err: Error) => void} [options.onError] onRun 同步抛错或异步 reject 时调用
  * @param {Document} [options.document]
- * @returns {{ open: Function, close: Function, destroy: Function, isOpen: Function }}
+ * @returns {{ open: Function, openBranchMenu: Function, closeBranchMenu: Function, close: Function, destroy: Function, isOpen: Function }}
  */
 export function createMessageActionsMenu({
   mount,
@@ -493,10 +786,26 @@ export function createMessageActionsMenu({
   let panel = null;
   let list = null;
   let cancelButton = null;
+  let selectRoot = null;
+  let selectPanel = null;
+  let selectHintEl = null;
+  let selectBodyEl = null;
+  let selectTextEl = null;
+  let branchRoot = null;
+  let branchPanel = null;
+  let branchList = null;
+  let branchAnchor = null;
   let itemButtons = [];
   let openState = null;
   let savedFocus = null;
   let disposed = false;
+
+  const DEFAULT_SELECT_HINT = '长按拖动选择需要的句子、色号或命令';
+  /** 轻浮卡里分支项可用时的辅助说明（不占 .msg-actions-reason，避免混淆不可用原因）。 */
+  const BRANCH_HINTS = {
+    'create-sub-conversation': '挂在当前主会话下，随时可返回',
+    'fork-session': '从这条消息分出独立平级会话',
+  };
 
   function reportError(err) {
     if (typeof onError === 'function') {
@@ -530,8 +839,13 @@ export function createMessageActionsMenu({
 
     panel = doc.createElement('div');
     panel.className = 'msg-actions-panel';
+    panel.tabIndex = -1;
     panel.setAttribute('role', 'menu');
     panel.setAttribute('aria-label', '消息操作');
+
+    const handle = doc.createElement('div');
+    handle.className = 'msg-actions-handle';
+    handle.setAttribute('aria-hidden', 'true');
 
     const title = doc.createElement('div');
     title.className = 'msg-actions-title';
@@ -546,6 +860,7 @@ export function createMessageActionsMenu({
     cancelButton.textContent = '取消';
     cancelButton.addEventListener('click', () => close());
 
+    panel.appendChild(handle);
     panel.appendChild(title);
     panel.appendChild(list);
     panel.appendChild(cancelButton);
@@ -554,41 +869,346 @@ export function createMessageActionsMenu({
     return true;
   }
 
+  function clearActiveSelection() {
+    const win = doc?.defaultView || globalThis.window;
+    const sel = win && typeof win.getSelection === 'function' ? win.getSelection() : null;
+    if (sel && typeof sel.removeAllRanges === 'function') {
+      try { sel.removeAllRanges(); } catch {}
+    }
+  }
+
+  function readSelectedText() {
+    const win = doc?.defaultView || globalThis.window;
+    const sel = win && typeof win.getSelection === 'function' ? win.getSelection() : null;
+    if (!sel) return '';
+    return String(sel.toString() || '');
+  }
+
+  function selectAllOverlayText() {
+    if (!selectTextEl) return false;
+    const win = doc?.defaultView || globalThis.window;
+    const sel = win && typeof win.getSelection === 'function' ? win.getSelection() : null;
+    if (!sel || typeof doc?.createRange !== 'function' || typeof sel.removeAllRanges !== 'function'
+      || typeof sel.addRange !== 'function') {
+      return false;
+    }
+    try {
+      const range = doc.createRange();
+      range.selectNodeContents(selectTextEl);
+      sel.removeAllRanges();
+      sel.addRange(range);
+      return true;
+    } catch {
+      return false;
+    }
+  }
+
+  function ensureSelectDom() {
+    if (disposed) return false;
+    if (selectRoot) return true;
+    if (!doc || typeof doc.createElement !== 'function') return false;
+
+    selectRoot = doc.createElement('div');
+    selectRoot.className = 'msg-select';
+    selectRoot.hidden = true;
+    selectRoot.setAttribute('role', 'dialog');
+    selectRoot.setAttribute('aria-modal', 'true');
+    selectRoot.setAttribute('aria-label', '自由选词');
+
+    selectRoot.addEventListener('click', (event) => {
+      if (event && event.target === selectRoot) close();
+    });
+    selectRoot.addEventListener('keydown', (event) => {
+      if (!event || event.key !== 'Escape') return;
+      if (typeof event.preventDefault === 'function') event.preventDefault();
+      if (typeof event.stopPropagation === 'function') event.stopPropagation();
+      close();
+    });
+
+    selectPanel = doc.createElement('div');
+    selectPanel.className = 'msg-select-panel';
+    selectPanel.tabIndex = -1;
+
+    const head = doc.createElement('div');
+    head.className = 'msg-select-head';
+
+    const titleWrap = doc.createElement('div');
+    titleWrap.className = 'msg-select-title-wrap';
+    const title = doc.createElement('div');
+    title.className = 'msg-select-title';
+    title.textContent = SELECT_TEXT_LABEL;
+    selectHintEl = doc.createElement('div');
+    selectHintEl.className = 'msg-select-hint';
+    selectHintEl.textContent = DEFAULT_SELECT_HINT;
+    titleWrap.appendChild(title);
+    titleWrap.appendChild(selectHintEl);
+
+    const closeBtn = doc.createElement('button');
+    closeBtn.type = 'button';
+    closeBtn.className = 'msg-select-close';
+    closeBtn.textContent = '关闭';
+    closeBtn.addEventListener('click', () => close());
+
+    head.appendChild(titleWrap);
+    head.appendChild(closeBtn);
+
+    selectBodyEl = doc.createElement('div');
+    selectBodyEl.className = 'msg-select-body';
+    selectTextEl = doc.createElement('div');
+    selectTextEl.className = 'msg-select-text';
+    selectBodyEl.appendChild(selectTextEl);
+
+    const foot = doc.createElement('div');
+    foot.className = 'msg-select-foot';
+
+    const selectAllBtn = doc.createElement('button');
+    selectAllBtn.type = 'button';
+    selectAllBtn.className = 'msg-select-btn';
+    selectAllBtn.setAttribute('data-select-action', 'select-all');
+    selectAllBtn.textContent = '全选';
+    selectAllBtn.addEventListener('click', () => {
+      const ok = selectAllOverlayText();
+      if (selectHintEl) {
+        selectHintEl.textContent = ok ? '已全选，可点复制选中或用系统菜单复制' : DEFAULT_SELECT_HINT;
+      }
+    });
+
+    const copySelBtn = doc.createElement('button');
+    copySelBtn.type = 'button';
+    copySelBtn.className = 'msg-select-btn msg-select-btn-primary';
+    copySelBtn.setAttribute('data-select-action', 'copy-selection');
+    copySelBtn.textContent = '复制选中';
+    copySelBtn.addEventListener('click', async () => {
+      const selected = readSelectedText();
+      if (!isNonEmptyString(selected)) {
+        if (selectHintEl) selectHintEl.textContent = '请先长按拖动选中片段，或点「全选」后再复制';
+        return;
+      }
+      const res = await copyTextToClipboard(selected, { document: doc });
+      if (res.ok) {
+        close();
+      } else if (selectHintEl) {
+        selectHintEl.textContent = res.message || '复制失败，请使用系统复制菜单';
+      }
+    });
+
+    foot.appendChild(selectAllBtn);
+    foot.appendChild(copySelBtn);
+
+    selectPanel.appendChild(head);
+    selectPanel.appendChild(selectBodyEl);
+    selectPanel.appendChild(foot);
+    selectRoot.appendChild(selectPanel);
+    mount.appendChild(selectRoot);
+    return true;
+  }
+
+  function openSelectOverlay(text) {
+    if (!ensureSelectDom()) return false;
+    if (root) root.hidden = true;
+    selectTextEl.textContent = String(text ?? '');
+    if (selectHintEl) selectHintEl.textContent = DEFAULT_SELECT_HINT;
+    if (selectBodyEl) selectBodyEl.scrollTop = 0;
+    clearActiveSelection();
+    selectRoot.hidden = false;
+    if (selectPanel && typeof selectPanel.focus === 'function') {
+      try { selectPanel.focus({ preventScroll: true }); } catch {
+        try { selectPanel.focus(); } catch {}
+      }
+    }
+    return true;
+  }
+
+  function clearBranchAnchor() {
+    if (branchAnchor && branchAnchor.classList) {
+      branchAnchor.classList.remove('is-active');
+    }
+    branchAnchor = null;
+  }
+
+  function ensureBranchDom() {
+    if (disposed) return false;
+    if (branchRoot) return true;
+    if (!doc || typeof doc.createElement !== 'function') return false;
+
+    branchRoot = doc.createElement('div');
+    branchRoot.className = 'msg-branch-pop-backdrop';
+    branchRoot.hidden = true;
+    branchRoot.setAttribute('role', 'presentation');
+
+    branchRoot.addEventListener('click', (event) => {
+      if (event && event.target === branchRoot) close();
+    });
+    branchRoot.addEventListener('keydown', (event) => {
+      if (!event || event.key !== 'Escape') return;
+      if (typeof event.preventDefault === 'function') event.preventDefault();
+      if (typeof event.stopPropagation === 'function') event.stopPropagation();
+      close();
+    });
+
+    branchPanel = doc.createElement('div');
+    branchPanel.className = 'msg-branch-pop';
+    branchPanel.tabIndex = -1;
+    branchPanel.setAttribute('role', 'menu');
+    branchPanel.setAttribute('aria-label', '分支操作');
+
+    branchList = doc.createElement('div');
+    branchList.className = 'msg-branch-pop-list';
+
+    branchPanel.appendChild(branchList);
+    branchRoot.appendChild(branchPanel);
+    mount.appendChild(branchRoot);
+    return true;
+  }
+
+  function positionBranchPopover(anchor) {
+    if (!branchPanel || !branchPanel.style) return;
+    const win = doc?.defaultView || globalThis.window;
+    const winW = Number(win?.innerWidth || 0);
+    const winH = Number(win?.innerHeight || 0);
+    const rect = anchor && typeof anchor.getBoundingClientRect === 'function'
+      ? anchor.getBoundingClientRect()
+      : null;
+    if (!rect || (rect.width === 0 && rect.height === 0) || winW <= 0 || winH <= 0) {
+      branchPanel.style.left = '';
+      branchPanel.style.right = '';
+      branchPanel.style.margin = '';
+      branchPanel.style.top = '';
+      branchPanel.style.width = '';
+      branchPanel.style.bottom = '';
+      return;
+    }
+    const margin = 12;
+    const popW = Math.min(288, Math.max(220, winW - margin * 2));
+    branchPanel.style.width = `${popW}px`;
+    const popH = Number(branchPanel.offsetHeight || 0) || 136;
+    const left = Math.min(Math.max(margin, rect.right - popW), Math.max(margin, winW - popW - margin));
+    const belowTop = rect.bottom + 8;
+    const fitsBelow = belowTop + popH <= winH - margin;
+    const top = fitsBelow ? belowTop : Math.max(margin, rect.top - popH - 8);
+    branchPanel.style.left = `${Math.round(left)}px`;
+    branchPanel.style.right = 'auto';
+    branchPanel.style.margin = '0';
+    branchPanel.style.top = `${Math.round(top)}px`;
+    branchPanel.style.bottom = 'auto';
+  }
+
+  function createActionButton(action, variant, { showBranchHint = false } = {}) {
+    const button = doc.createElement('button');
+    button.type = 'button';
+    button.className = variant === 'tile'
+      ? 'msg-actions-item msg-actions-tile'
+      : 'msg-actions-item msg-actions-row';
+    button.setAttribute('data-action', action.id);
+    button.setAttribute('role', 'menuitem');
+
+    const iconWrap = doc.createElement('span');
+    iconWrap.className = variant === 'branch'
+      ? 'msg-actions-icon msg-actions-icon-accent'
+      : 'msg-actions-icon';
+    iconWrap.setAttribute('aria-hidden', 'true');
+    iconWrap.appendChild(buildActionIcon(doc, action.id, variant === 'tile' ? 18 : 16));
+    button.appendChild(iconWrap);
+
+    const label = doc.createElement('span');
+    label.className = 'msg-actions-label';
+    label.textContent = action.label;
+
+    if (variant === 'tile') {
+      button.appendChild(label);
+    } else {
+      const copy = doc.createElement('span');
+      copy.className = 'msg-actions-copy';
+      copy.appendChild(label);
+      if (!action.available) {
+        const reason = doc.createElement('span');
+        reason.className = 'msg-actions-reason';
+        reason.textContent = action.reason;
+        copy.appendChild(reason);
+      } else if (action.note) {
+        const noteEl = doc.createElement('span');
+        noteEl.className = 'msg-actions-reason';
+        noteEl.textContent = action.note;
+        copy.appendChild(noteEl);
+      } else if (showBranchHint && BRANCH_HINTS[action.id]) {
+        const desc = doc.createElement('span');
+        desc.className = 'msg-actions-desc';
+        desc.textContent = BRANCH_HINTS[action.id];
+        copy.appendChild(desc);
+      }
+      button.appendChild(copy);
+    }
+
+    if (!action.available) {
+      button.disabled = true;
+      button.setAttribute('aria-disabled', 'true');
+      button.title = action.reason;
+    } else {
+      button.addEventListener('click', () => choose(action));
+    }
+
+    return button;
+  }
+
   function render(actions) {
     for (const node of [...list.children]) list.removeChild(node);
     itemButtons = [];
 
+    const quickActions = [];
+    const branchActions = [];
+    const secondaryActions = [];
+
     for (const action of actions) {
-      const button = doc.createElement('button');
-      button.type = 'button';
-      button.className = 'msg-actions-item';
-      button.setAttribute('data-action', action.id);
-      button.setAttribute('role', 'menuitem');
-
-      const label = doc.createElement('span');
-      label.className = 'msg-actions-label';
-      label.textContent = action.label;
-      button.appendChild(label);
-
-      if (!action.available) {
-        button.disabled = true;
-        button.setAttribute('aria-disabled', 'true');
-        button.title = action.reason;
-        const reason = doc.createElement('span');
-        reason.className = 'msg-actions-reason';
-        reason.textContent = action.reason;
-        button.appendChild(reason);
+      if (QUICK_ACTION_IDS.has(action.id) && action.available && !action.note) {
+        quickActions.push(action);
+      } else if (BRANCH_ACTION_IDS.has(action.id)) {
+        branchActions.push(action);
       } else {
-        button.addEventListener('click', () => choose(action));
+        secondaryActions.push(action);
       }
+    }
 
-      list.appendChild(button);
-      itemButtons.push(button);
+    if (quickActions.length) {
+      const grid = doc.createElement('div');
+      grid.className = 'msg-actions-grid';
+      grid.setAttribute('data-cols', String(Math.min(quickActions.length, 4)));
+      for (const action of quickActions) {
+        const button = createActionButton(action, 'tile');
+        grid.appendChild(button);
+        itemButtons.push(button);
+      }
+      list.appendChild(grid);
+    }
+
+    if (branchActions.length) {
+      const group = doc.createElement('div');
+      group.className = 'msg-actions-group msg-actions-group-branch';
+      for (const action of branchActions) {
+        const button = createActionButton(action, 'branch');
+        group.appendChild(button);
+        itemButtons.push(button);
+      }
+      list.appendChild(group);
+    }
+
+    if (secondaryActions.length) {
+      const group = doc.createElement('div');
+      group.className = 'msg-actions-group msg-actions-group-secondary';
+      for (const action of secondaryActions) {
+        const button = createActionButton(action, 'row');
+        group.appendChild(button);
+        itemButtons.push(button);
+      }
+      list.appendChild(group);
     }
   }
 
   function choose(action) {
     const current = openState;
+    if (action?.id === 'select-text') {
+      const text = action?.plan?.text ?? current?.message?.text ?? '';
+      if (openSelectOverlay(text)) return;
+    }
     close();
     if (!current || typeof onRun !== 'function') return;
     try {
@@ -605,6 +1225,11 @@ export function createMessageActionsMenu({
     }
   }
 
+  /**
+   * @param {object} [params]
+   * @param {object} [params.message]
+   * @param {MessageActionContext} [params.context]
+   */
   function open({ message, context } = {}) {
     if (disposed) return false;
     const result = actionsForMessage(message, context);
@@ -614,6 +1239,9 @@ export function createMessageActionsMenu({
       return false;
     }
     if (!ensureDom()) return false;
+    if (selectRoot) selectRoot.hidden = true;
+    if (branchRoot) branchRoot.hidden = true;
+    clearBranchAnchor();
 
     openState = {
       message,
@@ -623,16 +1251,82 @@ export function createMessageActionsMenu({
     savedFocus = doc.activeElement || null;
     root.hidden = false;
 
-    const firstEnabled = itemButtons.find((button) => !button.disabled);
-    if (firstEnabled && typeof firstEnabled.focus === 'function') {
-      try { firstEnabled.focus(); } catch { /* 焦点不是功能必需 */ }
+    // 焦点停在无轮廓容器上（panel tabIndex=-1）：键盘 Tab/Escape 仍可接管，但触屏长按打开时不会给第一项「复制全文」套上蓝色焦点框。
+    if (panel && typeof panel.focus === 'function') {
+      try { panel.focus({ preventScroll: true }); } catch {
+        try { panel.focus(); } catch { /* 焦点不是功能必需 */ }
+      }
     }
     return true;
   }
 
-  function close() {
-    const wasOpen = Boolean(root && root.hidden === false);
+  /**
+   * 尾注「分支」图标点击后的二选一轻浮卡：只展示「创建子对话 / 分支为新会话」。
+   * @param {object} [params]
+   * @param {object} [params.message]
+   * @param {MessageActionContext} [params.context]
+   * @param {Element|null} [params.anchor]
+   */
+  function openBranchMenu({ message, context, anchor = null } = {}) {
+    if (disposed) return false;
+    if (anchor && branchRoot && branchRoot.hidden === false && branchAnchor === anchor) {
+      close();
+      return false;
+    }
+    const result = actionsForMessage(message, context);
+    const branchActions = result.actions.filter(
+      (action) => !action.hidden && BRANCH_ACTION_IDS.has(action.id),
+    );
+    if (!branchActions.length) {
+      close();
+      return false;
+    }
+    if (!ensureBranchDom()) return false;
     if (root) root.hidden = true;
+    if (selectRoot) selectRoot.hidden = true;
+    clearBranchAnchor();
+
+    openState = {
+      message,
+      context: context && typeof context === 'object' ? context : {},
+    };
+    for (const node of [...branchList.children]) branchList.removeChild(node);
+    for (const action of branchActions) {
+      branchList.appendChild(createActionButton(action, 'branch', { showBranchHint: true }));
+    }
+
+    if (anchor && anchor.classList) {
+      branchAnchor = anchor;
+      branchAnchor.classList.add('is-active');
+    }
+
+    savedFocus = doc.activeElement || null;
+    branchRoot.hidden = false;
+    positionBranchPopover(anchor);
+
+    if (branchPanel && typeof branchPanel.focus === 'function') {
+      try { branchPanel.focus({ preventScroll: true }); } catch {
+        try { branchPanel.focus(); } catch { /* 焦点不是功能必需 */ }
+      }
+    }
+    return true;
+  }
+
+  function closeBranchMenu() {
+    if (branchRoot && branchRoot.hidden === false) close();
+  }
+
+  function close() {
+    const wasOpen = Boolean(
+      (root && root.hidden === false)
+      || (selectRoot && selectRoot.hidden === false)
+      || (branchRoot && branchRoot.hidden === false),
+    );
+    if (root) root.hidden = true;
+    if (selectRoot) selectRoot.hidden = true;
+    if (branchRoot) branchRoot.hidden = true;
+    clearBranchAnchor();
+    clearActiveSelection();
     openState = null;
     const focusTarget = savedFocus;
     savedFocus = null;
@@ -648,19 +1342,35 @@ export function createMessageActionsMenu({
 
   function destroy() {
     disposed = true;
+    clearBranchAnchor();
+    clearActiveSelection();
     if (root && root.parentNode) root.parentNode.removeChild(root);
+    if (selectRoot && selectRoot.parentNode) selectRoot.parentNode.removeChild(selectRoot);
+    if (branchRoot && branchRoot.parentNode) branchRoot.parentNode.removeChild(branchRoot);
     root = null;
     panel = null;
     list = null;
     cancelButton = null;
+    selectRoot = null;
+    selectPanel = null;
+    selectHintEl = null;
+    selectBodyEl = null;
+    selectTextEl = null;
+    branchRoot = null;
+    branchPanel = null;
+    branchList = null;
     itemButtons = [];
     openState = null;
     savedFocus = null;
   }
 
   function isOpen() {
-    return Boolean(root && root.hidden === false);
+    return Boolean(
+      (root && root.hidden === false)
+      || (selectRoot && selectRoot.hidden === false)
+      || (branchRoot && branchRoot.hidden === false),
+    );
   }
 
-  return { open, close, destroy, isOpen };
+  return { open, openBranchMenu, closeBranchMenu, close, destroy, isOpen };
 }

@@ -5,7 +5,8 @@
  * - 写请求同源 Origin / 显式 allowlist；缺省、null、跨源拒绝
  * - 新建会话不注入 owner token，上游 403 原样透传（本测试 mock 身份是非 owner）
  * - 转发前剥离 Authorization、X-Forwarded-*、Forwarded、X-Real-IP、X-Hana-*
- * - WS 只允许 /ws，错路径 / 无认证 / 坏 Origin 不连上游
+ * - WS 只允许精确 /ws 与 /ws/call，错路径 / 无认证 / 坏 Origin 不连上游
+ * - /ws/call 的语音帧正文即使排障开关全开也不落盘（/ws 对照组照记）
  * - logout 成功撤销 card token；/gw/file no-store
  */
 
@@ -19,6 +20,7 @@ import fsp from 'node:fs/promises';
 import {
   evaluateBindPolicy,
   isAllowedOrigin,
+  isCallWsPath,
   isCreateSessionPath,
   isLogoutPath,
   isWorkspaceContentPath,
@@ -144,6 +146,78 @@ function statusOf(raw) {
   return match ? Number(match[1]) : 0;
 }
 
+/** 客户端帧必须带掩码；掩码固定，断言里就不用担心随机值。 */
+const CLIENT_MASK = [0x37, 0xfa, 0x21, 0x3d];
+
+function clientFrame(text) {
+  const body = Buffer.from(text, 'utf8');
+  const head = Buffer.alloc(body.length < 126 ? 2 : 4);
+  head[0] = 0x81;
+  if (body.length < 126) {
+    head[1] = 0x80 | body.length;
+  } else {
+    head[1] = 0x80 | 126;
+    head.writeUInt16BE(body.length, 2);
+  }
+  const masked = Buffer.from(body);
+  for (let i = 0; i < masked.length; i += 1) masked[i] ^= CLIENT_MASK[i % 4];
+  return Buffer.concat([head, Buffer.from(CLIENT_MASK), masked]);
+}
+
+/** 上游帧不带掩码。 */
+function serverFrame(text) {
+  const body = Buffer.from(text, 'utf8');
+  const head = Buffer.alloc(body.length < 126 ? 2 : 4);
+  head[0] = 0x81;
+  if (body.length < 126) {
+    head[1] = body.length;
+  } else {
+    head[1] = 126;
+    head.writeUInt16BE(body.length, 2);
+  }
+  return Buffer.concat([head, body]);
+}
+
+/** 升级后先等 101、再发帧：head 里的字节不会再触发 data 事件，扫不到就不能当证据。 */
+function probeUpgrade(port, { rawPath = '/ws', headers = {}, frames = [], settleMs = 400 } = {}) {
+  return new Promise((resolve) => {
+    const state = { data: Buffer.alloc(0) };
+    let sent = false;
+    let settled = false;
+    const finish = () => {
+      if (settled) return;
+      settled = true;
+      sock.destroy();
+      resolve(state);
+    };
+    const sock = net.connect(port, '127.0.0.1', () => {
+      sock.write(
+        [
+          `GET ${rawPath} HTTP/1.1`,
+          `Host: 127.0.0.1:${port}`,
+          'Connection: Upgrade',
+          'Upgrade: websocket',
+          'Sec-WebSocket-Version: 13',
+          'Sec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==',
+          ...Object.entries(headers).map(([k, v]) => `${k}: ${v}`),
+          '',
+          '',
+        ].join('\r\n'),
+      );
+    });
+    sock.on('data', (chunk) => {
+      state.data = Buffer.concat([state.data, chunk]);
+      if (sent || !state.data.includes(Buffer.from('101 Switching Protocols'))) return;
+      sent = true;
+      for (const frame of frames) sock.write(frame);
+      setTimeout(finish, settleMs);
+    });
+    sock.on('close', finish);
+    sock.on('error', finish);
+    sock.setTimeout(4000, finish);
+  });
+}
+
 function b64url(s) {
   return Buffer.from(s, 'utf8').toString('base64').replace(/\+/g, '-').replace(/\//g, '_').replace(/=+$/, '');
 }
@@ -165,6 +239,8 @@ const children = [];
 const upstreamHits = [];
 const authCalls = [];
 const upgradeHits = [];
+/** 升级后的裸 socket 不在 http.Server 的连接表里，收尾得自己记着。 */
+const upgradedSockets = new Set();
 let echoHeaders = null;
 let logoutCalls = 0;
 let redirectLocation = '';
@@ -314,6 +390,8 @@ async function startUpstream() {
 
   upstream.on('upgrade', (req, socket) => {
     upgradeHits.push({ url: req.url, headers: req.headers });
+    upgradedSockets.add(socket);
+    socket.on('close', () => upgradedSockets.delete(socket));
     socket.write(
       'HTTP/1.1 101 Switching Protocols\r\n' +
         'Upgrade: websocket\r\n' +
@@ -321,7 +399,21 @@ async function startUpstream() {
         'Sec-WebSocket-Accept: test\r\n' +
         '\r\n',
     );
-    socket.end();
+    // 只有显式 echo=1 的连接才保持并回帧；其余照旧写完 101 就收尾（老用例不变）。
+    if (!String(req.url || '').includes('echo=1')) {
+      socket.end();
+      return;
+    }
+    socket.on('error', () => {});
+    const isCall = String(req.url || '').startsWith('/ws/call');
+    const marker = isCall ? 'UPSTREAM_CALL_MARKER' : 'UPSTREAM_CHAT_MARKER';
+    socket.write(serverFrame(JSON.stringify({ type: 'call_ready', text: marker })));
+    let received = 0;
+    socket.on('data', (chunk) => {
+      if (socket.destroyed) return;
+      received += chunk.length;
+      socket.write(serverFrame(JSON.stringify({ type: 'call_ack', bytes: received })));
+    });
   });
 
   upstreamPort = await listen(upstream);
@@ -350,6 +442,7 @@ function gatewayEnv({ port, overrides = {}, omitHost = false }) {
     HANA_UPSTREAM_PORT: String(upstreamPort),
     HANA_GW_PORT: String(port),
     HANA_GW_HOST: '127.0.0.1',
+    HANA_GW_AUTH_MODE: 'upstream',
     HANA_GW_LOG_WS: '',
   };
   for (const key of [
@@ -430,7 +523,21 @@ async function teardown() {
   for (const child of children) {
     if (child.exitCode === null) child.kill();
   }
-  if (upstream) await new Promise((resolve) => upstream.close(resolve));
+  if (upstream) {
+    // echo=1 的升级连接是长连接：不主动断就永远不关，upstream.close 的回调也永远不会来
+    // （表现为退出时的 unsettled top-level await）。升级后的裸 socket 不在 http.Server 的
+    // 连接表里，closeAllConnections() 盖不到，必须自己记一份。
+    for (const sock of upgradedSockets) sock.destroy();
+    upgradedSockets.clear();
+    upstream.closeAllConnections?.();
+    await new Promise((resolve) => {
+      const timer = setTimeout(resolve, 3000);
+      upstream.close(() => {
+        clearTimeout(timer);
+        resolve();
+      });
+    });
+  }
   // 保留 tests/artifacts 下的夹具，不递归删除。
   console.log(`artifacts kept at ${tmpRoot}`);
 }
@@ -845,6 +952,135 @@ t('WS /ws?query + Cookie + 同源 Origin：升级，且头被清理', async () =
   assert.equal(hit.headers['x-forwarded-for'], undefined);
   assert.equal(hit.headers['x-hana-input-draft-owner'], undefined);
   assert.equal(hit.headers.cookie, VALID_COOKIE);
+});
+
+t('纯策略：WS 只放行精确 /ws 与 /ws/call，尾部斜杠与编码别名不放行', () => {
+  for (const rawPath of ['/ws', '/ws?x=1', '/ws/call', '/ws/call?a=1']) {
+    assert.equal(isWsPath(rawPath), true, `${rawPath} 应放行`);
+  }
+  for (const rawPath of ['/ws/', '/ws/call/', '/ws/speech', '/ws/call/extra', '/ws%2fcall', '/ws%2Fcall']) {
+    assert.equal(isWsPath(rawPath), false, `${rawPath} 必须拒绝`);
+  }
+
+  assert.equal(isCallWsPath('/ws/call'), true);
+  assert.equal(isCallWsPath('/ws/call?a=1'), true);
+  assert.equal(isCallWsPath('/ws'), false);
+  assert.equal(isCallWsPath('/ws/call/'), false);
+  assert.equal(isCallWsPath('/ws/call/extra'), false);
+  assert.equal(isCallWsPath('/ws%2fcall'), false);
+});
+
+t('WS /ws/call：无认证 401、坏 Origin 403，都不连上游 WS', async () => {
+  const beforeAuth = authCalls.length;
+  const beforeUpgrade = upgradeHits.length;
+
+  const noAuth = await rawUpgrade(mainGw.port, {
+    rawPath: '/ws/call',
+    headers: { Origin: originFor(mainGw.port) },
+  });
+  assert.equal(statusOf(noAuth), 401, '无 Cookie 的 /ws/call 必须 401');
+
+  const badOrigin = await rawUpgrade(mainGw.port, {
+    rawPath: '/ws/call',
+    headers: { Origin: 'http://evil.example', Cookie: VALID_COOKIE },
+  });
+  assert.equal(statusOf(badOrigin), 403, '坏 Origin 的 /ws/call 必须 403');
+
+  assert.equal(authCalls.length, beforeAuth, '两条拒绝都不得发起 session 查询');
+  assert.equal(upgradeHits.length, beforeUpgrade, '两条拒绝都不得连上游 WS');
+});
+
+t('WS /ws/call：同源 + Cookie 升级 101，原始 query 与头清理照旧', async () => {
+  const beforeUpgrade = upgradeHits.length;
+  const res = await rawUpgrade(mainGw.port, {
+    rawPath: '/ws/call?call=1',
+    headers: {
+      Origin: originFor(mainGw.port),
+      Cookie: VALID_COOKIE,
+      Authorization: 'Bearer attacker',
+      'X-Forwarded-For': '1.2.3.4',
+    },
+  });
+  assert.equal(statusOf(res), 101);
+  assert.equal(upgradeHits.length, beforeUpgrade + 1);
+  const hit = upgradeHits.at(-1);
+  assert.equal(hit.url, '/ws/call?call=1', 'query 必须原样带给上游');
+  assert.equal(hit.headers.authorization, undefined, 'Authorization 必须在转发前剥掉');
+  assert.equal(hit.headers['x-forwarded-for'], undefined);
+  assert.equal(hit.headers.cookie, VALID_COOKIE, 'Cookie 必须保留');
+});
+
+t('WS 拒绝 /ws/、/ws/call/、/ws/speech、/ws/call/extra、/ws%2fcall：不碰上游', async () => {
+  const beforeAuth = authCalls.length;
+  const beforeUpgrade = upgradeHits.length;
+  for (const rawPath of ['/ws/', '/ws/call/', '/ws/speech', '/ws/call/extra', '/ws%2fcall']) {
+    const res = await rawUpgrade(mainGw.port, {
+      rawPath,
+      headers: { Origin: originFor(mainGw.port), Cookie: VALID_COOKIE },
+    });
+    assert.equal(statusOf(res), 404, `${rawPath} 必须 404`);
+  }
+  assert.equal(authCalls.length, beforeAuth, '拒绝的升级路径不得发起 session 查询');
+  assert.equal(upgradeHits.length, beforeUpgrade, '拒绝的升级路径不得连上游 WS');
+});
+
+t('WS 帧日志全开时 /ws/call 的语音正文仍不落盘（/ws 对照组照记）', async () => {
+  const logDir = path.join(tmpRoot, 'ws-body-logs');
+  await fsp.mkdir(logDir, { recursive: true });
+  const gw = await startGateway({
+    overrides: {
+      // gatewayEnv 默认 HANA_GATEWAY_LOG=off：帧日志挂在整开关下面，这里要显式打开。
+      HANA_GATEWAY_LOG: '',
+      HANA_GW_LOG_WS: '1',
+      HANA_GW_LOG_WS_BODY: '1',
+      HANA_GATEWAY_LOG_DIR: logDir,
+    },
+  });
+
+  const callSecret = 'CALL_AUDIO_SECRET_9f31';
+  const chatSecret = 'CHAT_BODY_SECRET_7a20';
+
+  const call = await probeUpgrade(gw.port, {
+    rawPath: '/ws/call?echo=1',
+    headers: { Origin: originFor(gw.port), Cookie: VALID_COOKIE },
+    frames: [clientFrame(JSON.stringify({ type: 'audio', data: callSecret }))],
+    settleMs: 500,
+  });
+  const callText = call.data.toString('utf8');
+  assert.match(callText, /101 Switching Protocols/, '/ws/call 应完成升级');
+  assert.ok(callText.includes('UPSTREAM_CALL_MARKER'), '上游帧必须透传给客户端（s2c 方向）');
+  assert.ok(callText.includes('"type":"call_ack"'), '客户端语音帧必须到达上游（c2s 方向）');
+
+  const chat = await probeUpgrade(gw.port, {
+    rawPath: '/ws?echo=1',
+    headers: { Origin: originFor(gw.port), Cookie: VALID_COOKIE },
+    frames: [clientFrame(JSON.stringify({ type: 'prompt', text: chatSecret }))],
+    settleMs: 500,
+  });
+  const chatText = chat.data.toString('utf8');
+  assert.ok(chatText.includes('UPSTREAM_CHAT_MARKER'), '/ws 对照组也应完成双向透传');
+  assert.ok(chatText.includes('"type":"call_ack"'));
+
+  // 帧日志是异步落盘的：等它出现再断言，别用固定 sleep 赌 IO。
+  const readFramesLog = async () => {
+    const files = (await fsp.readdir(logDir).catch(() => [])).filter((name) => name.startsWith('ws-frames-'));
+    let text = '';
+    for (const name of files) text += await fsp.readFile(path.join(logDir, name), 'utf8');
+    return { files, text };
+  };
+  const deadline = Date.now() + 4000;
+  let frames = { files: [], text: '' };
+  while (Date.now() < deadline) {
+    frames = await readFramesLog();
+    if (frames.text.includes(chatSecret)) break;
+    await sleep(80);
+  }
+
+  assert.ok(frames.files.length > 0, `正文开关全开时应产生 ws-frames 日志，实际：${frames.files.join(',')}`);
+  assert.ok(frames.text.includes(chatSecret), '/ws 在正文开关打开时必须记正文（这条对照用来证明开关真的生效）');
+  assert.ok(frames.text.includes('UPSTREAM_CHAT_MARKER'), '/ws 的上游正文同样照记');
+  assert.equal(frames.text.includes(callSecret), false, `/ws/call 的语音正文不得落盘：${frames.text.slice(0, 400)}`);
+  assert.equal(frames.text.includes('UPSTREAM_CALL_MARKER'), false, '/ws/call 的上游语音正文同样不得落盘');
 });
 
 t('logout 成功后立即撤销 card token', async () => {

@@ -24,7 +24,7 @@
   align-items: flex-end;
   justify-content: center;
   padding: var(--space-16, 16px);
-  padding-bottom: calc(var(--space-16, 16px) + env(safe-area-inset-bottom, 0px));
+  padding-bottom: calc(var(--space-16, 16px) + var(--safe-bottom, 0px));
   background: rgba(24, 22, 20, 0.42);
   color: var(--text, #3B3D3F);
   font-family: var(--font-ui, sans-serif);
@@ -324,7 +324,7 @@
   justify-content: flex-end;
   gap: var(--space-8, 8px);
   padding: var(--space-10, 10px) var(--space-16, 16px);
-  padding-bottom: calc(var(--space-10, 10px) + env(safe-area-inset-bottom, 0px));
+  padding-bottom: calc(var(--space-10, 10px) + var(--safe-bottom, 0px));
   border-top: 1px solid var(--border-soft, rgba(122, 96, 88, 0.14));
 }
 

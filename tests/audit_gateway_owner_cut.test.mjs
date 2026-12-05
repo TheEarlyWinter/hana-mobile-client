@@ -197,6 +197,7 @@ async function setup() {
     HANA_UPSTREAM_PORT: String(upstreamPort),
     HANA_GW_HOST: '127.0.0.1',
     HANA_GW_PORT: String(gatewayPort),
+    HANA_GW_AUTH_MODE: 'upstream',
     HANA_GW_LOG_WS: '',
   };
   for (const key of [

@@ -12,8 +12,14 @@
 
 import { spawn } from 'node:child_process';
 import { existsSync } from 'node:fs';
+import { mkdtemp, rm } from 'node:fs/promises';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
 
 const edgePath = 'C:\\Program Files (x86)\\Microsoft\\Edge\\Application\\msedge.exe';
+// 测试目标网关。默认打生产 :24000；用 HANA_TEST_GATEWAY_URL 指到非生产端口（如 :24099）
+// 才能确认验的是候选版本，而不是正在跑的那份。
+const GATEWAY_URL = (process.env.HANA_TEST_GATEWAY_URL || 'http://127.0.0.1:24000').replace(/\/+$/, '');
 const dpr = 2.625;
 const layoutHeightCss = 858;
 const initialVisibleHeightCss = 817;
@@ -38,9 +44,30 @@ function fail(name, detail) {
   console.log(`FAIL  ${name}\n      ${detail}`);
 }
 
+// 等 Edge 真正把 CDP 端口开起来。固定 sleep 在冷启动或机器忙时不够用。
+async function waitForCdpPage(port, timeoutMs = 15000) {
+  const deadline = Date.now() + timeoutMs;
+  let lastError = null;
+  while (Date.now() < deadline) {
+    try {
+      const pages = await fetch(`http://127.0.0.1:${port}/json/list`).then((response) => response.json());
+      const page = pages.find((item) => item.type === 'page' && item.webSocketDebuggerUrl) || pages[0];
+      if (page?.webSocketDebuggerUrl) return page;
+    } catch (error) {
+      lastError = error;
+    }
+    await new Promise((resolve) => setTimeout(resolve, 100));
+  }
+  throw new Error(`Edge CDP 端口 ${port} 在 ${timeoutMs}ms 内未就绪${lastError ? `：${lastError.message}` : ''}`);
+}
+
 async function runBrowserTests() {
+  // 不给 --user-data-dir 时 Edge 的 headless 模式会在系统 TEMP 里自建
+  // HeadlessEdge<随机数> 目录，进程退出后不清理。这里显式指定，跑完收尾。
+  const profile = await mkdtemp(join(tmpdir(), 'hana-edge-composer-'));
   const browser = spawn(edgePath, [
     '--headless=new',
+    `--user-data-dir=${profile}`,
     '--remote-debugging-port=9225',
     '--disable-gpu',
     '--no-first-run',
@@ -48,11 +75,8 @@ async function runBrowserTests() {
     'about:blank',
   ]);
 
-  await new Promise((resolve) => setTimeout(resolve, 1000));
-
   try {
-    const pages = await fetch('http://127.0.0.1:9225/json/list').then((r) => r.json());
-    const page = pages.find((p) => p.type === 'page') || pages[0];
+    const page = await waitForCdpPage(9225);
     const ws = new WebSocket(page.webSocketDebuggerUrl);
     await new Promise((resolve) => { ws.onopen = resolve; });
 
@@ -109,7 +133,7 @@ async function runBrowserTests() {
         window.__testViewport = viewport;
       })();`,
     });
-    await send('Page.navigate', { url: 'http://127.0.0.1:24000/' });
+    await send('Page.navigate', { url: `${GATEWAY_URL}/` });
     await new Promise((resolve) => setTimeout(resolve, 1500));
 
     const inspect = async () => {
@@ -175,6 +199,12 @@ async function runBrowserTests() {
     ws.close();
   } finally {
     browser.kill();
+    await new Promise((resolveExit) => {
+      if (browser.exitCode !== null) return resolveExit();
+      const timer = setTimeout(resolveExit, 3000);
+      browser.once('exit', () => { clearTimeout(timer); resolveExit(); });
+    });
+    await rm(profile, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 }).catch(() => {});
   }
 
   console.log(`\n${bad === 0 ? 'ALL PASS' : `${bad} TEST(S) FAILED`}`);

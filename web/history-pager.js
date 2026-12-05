@@ -23,14 +23,23 @@
  *   createHistoryPager({ api, pageSize=50, onPage, onState, canLoad, retry })
  *     -> { open, loadOlder, reset, dispose }
  *
- *   - open(session, { bypassBusy }? )：同步捕获 sessionId/path 标量（至少一者非空，否则抛 TypeError），
- *     递增 epoch、清空 seen/游标，请求最新一页：
+ *   - open(session, { bypassBusy, probe }? )：同步捕获 sessionId/path 标量（至少一者非空，否则抛 TypeError），
+ *     默认（两个选项都不传）递增 epoch、清空 seen/游标，请求最新一页：
  *       GET /api/sessions/messages?sessionId=...&path=...&limit=50
  *     只带有效身份与 limit，不带 namespace / all / before。旧 open 的成功/失败因
  *     epoch 不匹配而静默丢弃。成功后 onPage({entries, prepend:false, hasMore, sessionFiles})。
  *     bypassBusy=true 是「一次性放行」：只为这一次 open 绕过 canLoad('open') 的 busy 门禁
  *     （前台恢复对账要取一页来和屏上内容对照，调用方已经自证过没有新事件）。它不改变
  *     canLoad 的其余语义、不影响 'older'、不在多次 open 之间粘住，本次请求一结束就收回。
+ *     probe=true 是「探测」（与 bypassBusy 正交，可组合）：只把最新一页取回来交给 onPage，
+ *     不改 pager 已保存的 identity / phase / seen / seenBlocks / cursor / hasMore，也不把
+ *     这一页的消息 id、块键记进去重集——那几项描述的是「屏上现有的那几页」，不能被一次
+ *     后台对照请求重置。请求本身照常 loading:true、照常递增 epoch（在途的更早页按既有规则
+ *     作废），busy 复核与 canLoad('open') 不变。probe 下 page.hasMore 取本次响应自己的值
+ *     （供调用方判断「历史是否比实时正文更完整」），pager 自己的 hasMore 不变。没有可比对
+ *     的基线（identity 为空或目标变了）时 probe 退化为普通 open：状态该清就清。
+ *     probe 下的落地信号是 onPage 的返回值：返回 true = 「这一页已经成为屏上唯一内容」，
+ *     pager 按普通 open 的终态写回 seen / cursor / hasMore；返回假值 = 只对照、不动状态。
  *   - loadOlder()：仅当 hasMore && cursor>0 && !loading 且 canLoad('older') 放行可尝试请求
  *       ...&before=<已加载页最早 raw message id>&limit=50
  *     成功后 onPage({entries, prepend:true, hasMore, sessionFiles})；重叠/已见 id 会被过滤。
@@ -139,15 +148,15 @@ function captureIdentity(session) {
 }
 
 function shapeError(message) {
-  const error = new Error(
+  const error = /** @type {Error & {code?: string}} */ (new Error(
     message || '历史消息响应格式不正确：期望数组或 { messages/entries/items: [...] }',
-  );
+  ));
   error.code = 'malformed-response';
   return error;
 }
 
 function busyError() {
-  const error = new Error('正在生成回复，稍后再加载更早的消息');
+  const error = /** @type {Error & {code?: string}} */ (new Error('正在生成回复，稍后再加载更早的消息'));
   error.code = 'busy';
   return error;
 }
@@ -207,7 +216,7 @@ function normalizeRetry(options) {
 // block 的稳定身份字段：只用来做跨页去重，不改写也不推断任何缺失值。
 function blockIdentity(block) {
   const parts = [];
-  for (const key of ['cardId', 'toolCallId', 'messageId', 'fileId']) {
+  for (const key of ['cardId', 'toolCallId', 'messageId', 'fileId', 'taskId']) {
     const value = block[key];
     if (typeof value === 'string' && value) parts.push(`${key}:${value}`);
   }
@@ -286,7 +295,12 @@ function parsePage(raw) {
  *   瞬时故障重试策略，默认 { attempts: 2, delays: [400, 1200], sleep: setTimeout }
  * @param {(() => (object|null))} [options.extraQuery]
  *   每次 open 额外拼的 query（例如网关尾部快照的 _nc 旁路）。只在 open 上生效，翻历史不参与。
- * @returns {{ open: (session: object, options?: {bypassBusy?: boolean}) => Promise<boolean>, loadOlder: () => Promise<boolean>, reset: () => void, dispose: () => void }}
+ * @returns {{ open: (session: object, options?: {bypassBusy?: boolean, probe?: boolean, fresh?: boolean}) => Promise<boolean>, loadOlder: () => Promise<boolean>, reset: () => void, dispose: () => void }}
+ *   open 的三个选项可组合：都不传 = 普通 open（清状态、整页重载）；bypassBusy = 一次性绕过
+ *   busy 门禁的普通 open；probe = 只取一页、不动状态（无基线时退化为普通 open）；
+ *   fresh = 仅强制本次带 `_nc` 绕过网关尾部快照，不放开 busy 门禁；
+ *   probe + bypassBusy = 前台对账用的探测。probe 下 onPage 返回 true 表示「这一页已经换到
+ *   屏上」，pager 据此把该页落地成普通 open 的终态。
  */
 export function createHistoryPager({
   api,
@@ -339,6 +353,7 @@ export function createHistoryPager({
   let oneShotExtra = null;
   // 最近一次请求的来源。reset/dispose 不归零：契约要求「无请求时沿用最近一次」，
   // 而且视图只在 error 非空时才读 phase。
+  /** @type {'initial'|'older'} */
   let phase = 'initial';
   const seen = new Set();
   const seenBlocks = new Set();
@@ -358,7 +373,7 @@ export function createHistoryPager({
     if (before != null) query.set('before', String(before));
     query.set('limit', String(limit));
     // 一次性旁路：只给这一次 open 用，绝不粘到翻历史或下一次打开上。
-    if (oneShotExtra && typeof oneShotExtra === 'object') {
+    if (before == null && oneShotExtra && typeof oneShotExtra === 'object') {
       for (const [name, value] of Object.entries(oneShotExtra)) {
         if (value === undefined || value === null) continue;
         query.set(name, String(value));
@@ -384,7 +399,13 @@ export function createHistoryPager({
     return false;
   }
 
-  function commit(myEpoch, raw, prepend) {
+  /**
+   * 落地一页。
+   *
+   * probe=true 是「探测」：只产出 entries 交给 onPage，不读写游标、去重集与 error——
+   * pager 保存的状态仍然描述屏上已有的那几页，不能被这一页重置。
+   */
+  function commit(myEpoch, raw, prepend, probe = false) {
     if (!isCurrent(myEpoch)) return false;
 
     let parsed;
@@ -421,7 +442,8 @@ export function createHistoryPager({
       if (!message || typeof message !== 'object' || Array.isArray(message)) continue;
 
       const id = messageIndexOf(message);
-      if (id != null) {
+      // 探测页既不按 seen 过滤，也不往 seen 里登记：它不是「屏上已有内容」的一部分。
+      if (id != null && !probe) {
         if (seen.has(id)) continue;
         seen.add(id);
       }
@@ -431,7 +453,7 @@ export function createHistoryPager({
       if (!anchored) continue;
       for (const block of anchored) {
         const key = blockKey(block, blockCounters);
-        if (key != null) {
+        if (key != null && !probe) {
           if (seenBlocks.has(key)) continue;
           seenBlocks.add(key);
         }
@@ -443,41 +465,91 @@ export function createHistoryPager({
     let nextCursor = cursor;
     let nextHasMore = parsed.hasMore;
 
-    if (nextHasMore) {
-      if (earliestRaw == null || earliestRaw <= 0) {
-        // 没有可用的正数 before：before=0 会被宿主当成最新页，必须停。
-        nextHasMore = false;
-      } else if (!prepend) {
-        nextCursor = earliestRaw;
-      } else if (cursor == null || earliestRaw >= cursor) {
-        // 游标不前进（服务端忽略 before / 返回重复页）：停，避免无限循环。
-        nextHasMore = false;
-      } else {
+    // 探测页不推进游标：下面这段（含「不前进就停」）只属于真正落地的页。
+    if (!probe) {
+      if (nextHasMore) {
+        if (earliestRaw == null || earliestRaw <= 0) {
+          // 没有可用的正数 before：before=0 会被宿主当成最新页，必须停。
+          nextHasMore = false;
+        } else if (!prepend) {
+          nextCursor = earliestRaw;
+        } else if (cursor == null || earliestRaw >= cursor) {
+          // 游标不前进（服务端忽略 before / 返回重复页）：停，避免无限循环。
+          nextHasMore = false;
+        } else {
+          nextCursor = earliestRaw;
+        }
+      } else if (earliestRaw != null) {
         nextCursor = earliestRaw;
       }
-    } else if (earliestRaw != null) {
-      nextCursor = earliestRaw;
     }
 
     loading = false;
-    hasMore = nextHasMore;
-    cursor = nextCursor;
-    error = null;
+    // 探测页不落地状态：cursor / hasMore / error 仍然描述屏上已有的那几页。
+    if (!probe) {
+      hasMore = nextHasMore;
+      cursor = nextCursor;
+      error = null;
+    }
 
     const page = {
       entries,
       prepend: Boolean(prepend),
-      hasMore: nextHasMore,
+      // probe 的 hasMore 取响应自己的值：调用方靠它判断「历史是否比实时正文更完整」。
+      hasMore: probe ? parsed.hasMore : nextHasMore,
       sessionFiles: parsed.sessionFiles,
     };
     // 渲染抛错不能把 pager 卡在 loading：收成一次失败（可重试），绝不让 Promise 崩给调用方。
+    let adopted = false;
     try {
-      if (!prepend || entries.length > 0) onPage(page);
+      if (!prepend || entries.length > 0) adopted = Boolean(onPage(page));
     } catch (err) {
       return fail(myEpoch, err);
     }
+    // probe 的落地信号是 onPage 的返回值（见契约）：只有调用方说「这一页已经换到屏上」
+    // 才按普通 open 的终态写回状态；只对照不换屏时一律不动 seen/cursor/hasMore。
+    if (probe && adopted) applyAdoptedPage(parsed);
     emitState();
     return true;
+  }
+
+  /**
+   * 把一页已经换到屏上的页写成普通 open 的终态（seen / cursor / hasMore）。
+   *
+   * 只给 probe 的「已落地」分支用：换屏之后 pager 的状态必须和屏上一致，否则下一次
+   * 「加载更早」会按探测之前的旧游标跳页。与 commit 同一套口径：消息只认 messages 的 id，
+   * 块键按锚点顺序、页内计数器产出。
+   */
+  function applyAdoptedPage(parsed) {
+    seen.clear();
+    seenBlocks.clear();
+    const blocksByAnchor = new Map();
+    for (const block of parsed.blocks) {
+      if (!block || typeof block !== 'object' || Array.isArray(block)) continue;
+      const anchor = toMessageIndex(block.afterIndex);
+      if (anchor == null || anchor >= parsed.messages.length) continue;
+      const anchored = blocksByAnchor.get(anchor);
+      if (anchored) anchored.push(block);
+      else blocksByAnchor.set(anchor, [block]);
+    }
+    const blockCounters = new Map();
+    for (let index = 0; index < parsed.messages.length; index += 1) {
+      const id = messageIndexOf(parsed.messages[index]);
+      if (id != null) seen.add(id);
+      const anchored = blocksByAnchor.get(index);
+      if (!anchored) continue;
+      for (const block of anchored) {
+        const key = blockKey(block, blockCounters);
+        if (key != null) seenBlocks.add(key);
+      }
+    }
+
+    const earliestRaw = earliestIndex(parsed.messages);
+    // 与 commit 的「整页替换」分支同一口径：hasMore 只认显式 true，没有正数 before 时必须停。
+    hasMore = parsed.hasMore === true && earliestRaw != null && earliestRaw > 0;
+    cursor = earliestRaw;
+    error = null;
+    loading = false;
   }
 
   /** 发一次请求；api 同步抛错也折成 { error }，调用方统一判断要不要重试。 */
@@ -501,7 +573,7 @@ export function createHistoryPager({
    * 每次请求前、退避等待后都重新核对 epoch：切走/重置就立刻放弃，旧会话的结果
    * 不能落进新会话。重试用尽才把最后一次的原始错误交给 onState（不包装、不改码）。
    */
-  async function request(myEpoch, before, prepend) {
+  async function request(myEpoch, before, prepend, probe = false) {
     for (let attempt = 0; ; attempt += 1) {
       if (!isCurrent(myEpoch)) return false;
       // 每次真正发 GET 之前都重新核对一次（首试 + 每次退避之后）：退避的几百毫秒里
@@ -511,7 +583,7 @@ export function createHistoryPager({
 
       const result = await requestOnce(before);
       if (!isCurrent(myEpoch)) return false;
-      if (!result.error) return commit(myEpoch, result.raw, prepend);
+      if (!result.error) return commit(myEpoch, result.raw, prepend, probe);
 
       if (!isRetryableError(result.error) || attempt >= retryPlan.attempts) {
         return fail(myEpoch, result.error);
@@ -529,7 +601,7 @@ export function createHistoryPager({
     }
   }
 
-  function open(session, { bypassBusy = false } = {}) {
+  function open(session, { bypassBusy = false, probe = false, fresh = false } = {}) {
     if (disposed) return Promise.resolve(false);
     const nextIdentity = captureIdentity(session);
     const sameTarget = Boolean(
@@ -537,6 +609,9 @@ export function createHistoryPager({
       && identity.sessionId === nextIdentity.sessionId
       && identity.path === nextIdentity.path,
     );
+    // 探测要有可比对的基线：没有已加载页、或目标已经换了，都没有「不能动」的状态可言，
+    // 直接按普通 open 走（该清就清），不让两个语义混在半途。
+    const probing = Boolean(probe) && Boolean(identity) && sameTarget;
 
     // 一次性放行要在所有 busy 早退之前就位；无论这次 open 成功、失败还是被后续复核拦下，
     // 都由下面返回的 Promise 统一收回，绝不留给下一次 open 或其它路径。
@@ -553,14 +628,17 @@ export function createHistoryPager({
 
     epoch += 1;
     const myEpoch = epoch;
-    identity = nextIdentity;
-    phase = 'initial';
-    seen.clear();
-    seenBlocks.clear();
-    cursor = null;
-    hasMore = false;
+    if (!probing) {
+      identity = nextIdentity;
+      phase = 'initial';
+      seen.clear();
+      seenBlocks.clear();
+      cursor = null;
+      hasMore = false;
+    }
     loading = false;
-    error = null;
+    // 探测不碰 error / phase：控制带上那条属于屏上内容的提示不该被后台对照清掉。
+    if (!probing) error = null;
 
     // open 是整页替换：仍按 'open' 问调用方（生成中默认不放行，避免顶掉实时轮）。
     if (!allowsLoad(KIND_OPEN)) {
@@ -571,12 +649,13 @@ export function createHistoryPager({
 
     loading = true;
     emitState();
-    // 这一次 open 的额外参数：bypassBusy（前台对账）或调用方声明的脏标记，
-    // 两者都会让网关绕过尾部快照，去上游拿真数据。
-    oneShotExtra = bypassBusy
-      ? { _nc: String(Date.now()) }
-      : (typeof extraQuery === 'function' ? extraQuery() : null);
-    const pending = request(myEpoch, null, false);
+    // 这一次 open 的额外参数：bypassBusy（前台对账）、fresh（活跃或后台同步补拉）或
+    // 调用方声明的脏标记，三者都会让网关绕过尾部快照，去上游拿真数据。
+    const callerExtra = typeof extraQuery === 'function' ? extraQuery() : null;
+    oneShotExtra = (bypassBusy || fresh)
+      ? { ...(callerExtra && typeof callerExtra === 'object' ? callerExtra : {}), _nc: String(Date.now()) }
+      : callerExtra;
+    const pending = request(myEpoch, null, false, probing);
     // finally 同时也覆盖「同步抛错后折成失败」与退避重试：一次 open 只放行一次。
     return pending.finally(() => {
       forcedOpen = false;

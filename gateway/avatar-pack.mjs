@@ -5,8 +5,11 @@
  * 都是一次独立的隧道往返（单程约 200ms），视觉上就是「头像一个一个蹦出来」。
  * 把 N 个请求压成 1 个：客户端只等一次往返，网关在上游侧本机逐个抓（回环，毫秒级）。
  *
- * 响应：200 `{ avatars: { id: "data:image/png;base64,..." }, skipped: ["too-big"] }`
- *   - 单张超过 128KB（上游原始字节）→ 进 skipped，不报错；
+ * 响应：200 `{ avatars: { id: "data:image/webp;base64,..." }, skipped: ["too-big"] }`
+ *   - **优先复用 avatar-cache 已缩好的 WebP**（几十 KB，见 options.scaledAvatar）：直连上游
+ *     只有 1024×1024 的原图（1.4~2.3MB），对 128KB 的单张上限恒超限，那样这个端点对现网
+ *     头像等于空转；缩放产物拿不到才退回直连，退路语义与原来完全一致；
+ *   - 单张超过 128KB（**真正要发出去的那份字节**）→ 进 skipped，不报错；
  *   - 整包序列化后超过 1.5MB（data URL 字节）→ 从超限的那张起剩下的都进 skipped；
  *   - 上游非 200 / content-type 不是 image/* / 超时 5s / 读失败 → 该 id 进 skipped，不影响其它 id。
  *
@@ -32,14 +35,15 @@
  * 落定即从表里摘掉：成功已经进了上面的 LRU，失败留不留由 CACHEABLE_FAILURE_REASONS 决定。
  *
  * 纯逻辑为主（解析/序列化/缓存都能单独测），只有 `createAvatarPack` 里的
- * `requestAvatar` 碰网络，测试可注入 upstream / timeoutMs / 并发数。
+ * `requestScaled` / `requestAvatar` 碰网络与缩放产物，测试可注入
+ * scaledAvatar / upstream / timeoutMs / 并发数。
  */
 
 import http from 'node:http';
 import { createHash } from 'node:crypto';
 import { UPSTREAM } from './config.mjs';
 import { etagMatches } from './etag.mjs';
-import { checkReadAuth, denyRead } from './upstream-access.mjs';
+import { checkReadAuth, denyRead, isLocalAuthEnabled, resolveLocalUpstreamBearer } from './upstream-access.mjs';
 
 /** 精确路径：与 server.mjs 的路由判定共用一份，避免两处写字面量写漂。 */
 export const AVATAR_PACK_PATH = '/api/mobile/avatars';
@@ -53,7 +57,14 @@ const USER_AVATAR_PATH = '/api/avatar/user';
 const AVATAR_ID_RE = /^[A-Za-z0-9._:-]{1,64}$/;
 
 export const AVATAR_UPSTREAM_TIMEOUT_MS = 5_000;
-/** 单张上限按上游原始字节算（128KB 的图 base64 后约 171KB）。 */
+/**
+ * 单张上限按**真正要发出去的那份字节**算（128KB 的图 base64 后约 171KB）。
+ *
+ * 现网头像原图是 1024×1024 PNG、单张 1.4~2.3MB（见 gateway/avatar-cache.mjs 头注），
+ * 直连上游拿原图必然超限——所以这里不再指望原图：优先取 avatar-cache 缩好的 WebP
+ * （长边 256 / quality 80，正常十几 KB），拿不到才退回直连，由这条上限兜底。
+ * 调大这个数字是错的方向：原图 base64 之后一张就 2MB+，整包 1.5MB 预算连一张都装不下。
+ */
 export const MAX_AVATAR_BYTES = 128 * 1024;
 /** 整包上限按实际要发出去的 data URL 字节算，1.5MB。 */
 export const MAX_AVATAR_PACK_BYTES = 1536 * 1024;
@@ -167,10 +178,19 @@ function requestAvatar({ upstream, timeoutMs, maxBytes, id, cookie, userAgent })
 
     const headers = {
       host: `${upstream.host}:${upstream.port}`,
-      cookie,
       accept: 'image/*',
       connection: 'close',
     };
+    if (isLocalAuthEnabled()) {
+      const owner = resolveLocalUpstreamBearer({ upstreamHost: upstream.host, upstreamPort: upstream.port });
+      if (!owner?.ok || !owner.token) {
+        finish({ ok: false, reason: 'upstream_status' });
+        return;
+      }
+      headers.authorization = `Bearer ${owner.token}`;
+    } else if (cookie) {
+      headers.cookie = cookie;
+    }
     // 只带这三个：if-none-match 之类若透传，上游可能回 304，这里就拿不到图了。
     if (userAgent) headers['user-agent'] = userAgent;
 
@@ -327,6 +347,9 @@ function sendJson(res, status, payload, extraHeaders = {}) {
 /**
  * @param {object} [options]
  * @param {{ host: string, port: number }} [options.upstream] 上游地址（默认取自 config）
+ * @param {Function} [options.scaledAvatar] `(id, ctx) => Promise<{ bytes, mime } | null>`：
+ *        已缩放好的头像字节来源（网关里接的就是 avatar-cache 的同进程入口）。
+ *        返回 null / 抛错 / 形状不对都只是「拿不到」，那张走原来的直连上游路径。
  * @param {Function} [options.checkAuth]  鉴权实现，默认 checkReadAuth
  * @param {Function} [options.deny]       拒绝实现，默认 denyRead
  * @param {Function} [options.now]        时间源，测试可注入
@@ -339,6 +362,7 @@ export function createAvatarPack({
   concurrency = AVATAR_FETCH_CONCURRENCY,
   cacheTtlMs = AVATAR_CACHE_TTL_MS,
   cacheMaxEntries = AVATAR_CACHE_MAX_ENTRIES,
+  scaledAvatar = null,
   checkAuth = checkReadAuth,
   deny = denyRead,
   now = () => Date.now(),
@@ -352,16 +376,43 @@ export function createAvatarPack({
    */
   const inflight = new Map();
 
+  /**
+   * 要一张「已经缩好的」头像字节。三种结果：
+   *   - `{ ok: true, mime, bytes }`：直接用（正常路径，十几 KB 的 WebP）；
+   *   - `{ ok: false, reason: 'too_large' }`：缩放产物本身就超限（缩放参数被改坏了），跳过；
+   *   - `null`：这条来源拿不到（未注入 / sharp 不可用 / 上游非 200 / 图坏了）→ 退回直连。
+   * 不抛：来源自己的异常只等于「拿不到」，单张失败不能冒泡成整包失败。
+   */
+  async function requestScaled({ id, cookie, userAgent }) {
+    if (typeof scaledAvatar !== 'function') return null;
+    let scaled;
+    try {
+      scaled = await scaledAvatar(id, { cookie, userAgent });
+    } catch {
+      return null;
+    }
+    if (!scaled || !Buffer.isBuffer(scaled.bytes) || scaled.bytes.length === 0) return null;
+    const mime = normalizeImageMime(scaled.mime);
+    if (!mime) return null;
+    // 上限对真正要发出去的字节生效。缩放产物正常只有十几 KB，真超了说明那边参数被改坏了：
+    // 这张按 too_large 跳过，而不是退回直连（原图只会更大，白跑一趟还必然再超一次）。
+    if (scaled.bytes.length > maxImageBytes) return { ok: false, reason: 'too_large' };
+    return { ok: true, mime, bytes: scaled.bytes };
+  }
+
   /** 回源一次并落缓存。永远 resolve 成一条缓存条目，同键并发共享这个 Promise。 */
   async function fetchAvatar({ key, id, cookie, userAgent }) {
-    const outcome = await requestAvatar({
-      upstream,
-      timeoutMs,
-      maxBytes: maxImageBytes,
-      id,
-      cookie,
-      userAgent,
-    });
+    // 先问「已缩放」的来源：直连上游只有原图，对现网 1.4~2.3MB 的图恒超限。
+    const outcome =
+      (await requestScaled({ id, cookie, userAgent })) ??
+      (await requestAvatar({
+        upstream,
+        timeoutMs,
+        maxBytes: maxImageBytes,
+        id,
+        cookie,
+        userAgent,
+      }));
 
     if (outcome.ok) {
       const entry = { dataUrl: toDataUrl(outcome.mime, outcome.bytes), mime: outcome.mime, ts: now() };

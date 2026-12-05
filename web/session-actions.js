@@ -238,8 +238,9 @@ function sameList(a, b) {
  * @param {(url: string, init: object) => Promise<any>} [options.fetchImpl]
  *   注入的 fetch（缺省读 globalThis.fetch）。模块不自己建客户端。
  * @param {() => object[]} [options.getList] 读当前列表
- * @param {(list: object[], meta?: {action: string, target: object, phase: 'optimistic'|'rollback'}) => void} [options.commitList]
- *   落地列表（乐观更新与回滚都走它；meta 供装配层只同步目标会话）
+ * @param {(list: object[], meta?: {action: string, target: object, phase: 'optimistic'|'rollback'}) => (((() => void)|void))} [options.commitList]
+ *   落地列表（乐观更新与回滚都走它；meta 供装配层只同步目标会话）。
+ *   可选返回关联首页缓存的一次性回滚闭包；返回 void 的旧调用方保持兼容。
  * @param {() => any} [options.getContext] 可选身份/上下文快照；await 后若变化，
  *   不再提交回滚、不再触发 onError，结果以 stale=true 返回
  * @param {(event: object) => void} [options.onError] 失败回调，用于闪提示
@@ -377,8 +378,10 @@ export function createSessionActions({
     }
 
     // 乐观更新：先让界面动，再发请求。
+    // commitList 可能返回关联首页缓存的一次性回滚闭包；返回 void 的调用方照样兼容。
+    let undoOptimistic;
     try {
-      commitList(after, { action, target: plan.target, phase: 'optimistic' });
+      undoOptimistic = commitList(after, { action, target: plan.target, phase: 'optimistic' });
     } catch (error) {
       return reportError(action, error, { phase: 'plan' });
     }
@@ -411,6 +414,16 @@ export function createSessionActions({
           commitList(before, { action, target: plan.target, phase: 'rollback' });
         } catch {
           stillMine = false;
+        }
+      }
+      // 抽屉已经切走（列表不再是自己那份）时，首页桶仍可能停在自己的乐观结果上：
+      // 用乐观写入时拿到的一次性闭包只恢复那个命名空间的首页缓存，版本已被推进则自行失效。
+      // 抽屉列表依旧只在 sameList 成立时回滚，不能把旧列表写回当前抽屉。
+      if (typeof undoOptimistic === 'function') {
+        try {
+          undoOptimistic();
+        } catch {
+          // 回滚闭包自身出错不影响错误上报与返回值形状
         }
       }
       return reportError(action, error, {

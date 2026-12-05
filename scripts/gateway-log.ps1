@@ -1,4 +1,4 @@
-#Requires -Version 7.0
+﻿#Requires -Version 7.0
 <#
 .SYNOPSIS
   查网关结构化日志（gateway/logs/*.jsonl）。
@@ -8,7 +8,7 @@
   也可以 -Json 拿原始行自己处理。
 
   日志由 gateway/logger.mjs 写出，一行一个 JSON，按天分文件。
-  这里只读，不改、不删、不锁文件。
+  这里只读、不改不删；打开时带 FileShare.ReadWrite，不会挡住网关继续追加。
 
 .EXAMPLE
   pwsh -File scripts/gateway-log.ps1 -Tail 30
@@ -96,23 +96,42 @@ if ($SinceMinutes -gt 0) {
 $records = New-Object System.Collections.Generic.List[object]
 
 foreach ($file in $files) {
-  # 日志是追加写的，最后一行可能写到一半：解析失败就跳过，不当成错误
-  foreach ($line in [System.IO.File]::ReadLines($file.FullName)) {
-    if (-not $line) { continue }
-    if ($line[0] -ne '{') { continue }
-    try { $obj = $line | ConvertFrom-Json } catch { continue }
-    if ($null -eq $obj) { continue }
+  # 日志是追加写的，最后一行可能写到一半：解析失败就跳过，不当成错误。
+  # 必须用 FileShare.ReadWrite 打开：ReadLines 默认 FileShare.Read，那段时间网关那侧的
+  # appendFile 会撞上共享冲突（EBUSY/EACCES），logger 只把整批丢掉、stderr 留一行。
+  $stream = $null
+  $reader = $null
+  try {
+    $stream = [System.IO.File]::Open(
+      $file.FullName,
+      [System.IO.FileMode]::Open,
+      [System.IO.FileAccess]::Read,
+      [System.IO.FileShare]::ReadWrite
+    )
+    $reader = New-Object System.IO.StreamReader($stream, $true)
+    while ($null -ne ($line = $reader.ReadLine())) {
+      if (-not $line) { continue }
+      if ($line[0] -ne '{') { continue }
+      try { $obj = $line | ConvertFrom-Json } catch { continue }
+      if ($null -eq $obj) { continue }
 
-    if ($Errors -and $obj.level -ne 'error') { continue }
-    if ($Kind -ne 'all' -and $obj.kind -ne $Kind) { continue }
-    if ($Path -and $obj.path -and -not ($obj.path -like $Path)) { continue }
-    if ($Path -and -not $obj.path) { continue }
+      if ($Errors -and $obj.level -ne 'error') { continue }
+      if ($Kind -ne 'all' -and $obj.kind -ne $Kind) { continue }
+      if ($Path -and $obj.path -and -not ($obj.path -like $Path)) { continue }
+      if ($Path -and -not $obj.path) { continue }
 
-    $ts = $null
-    if ($obj.ts) { $ts = [datetimeoffset]::Parse($obj.ts).LocalDateTime }
-    if ($lower -and $ts -and $ts -lt $lower) { continue }
+      $ts = $null
+      if ($obj.ts) { $ts = [datetimeoffset]::Parse($obj.ts).LocalDateTime }
+      if ($lower -and $ts -and $ts -lt $lower) { continue }
 
-    $records.Add([pscustomobject]@{ Time = $ts; Raw = $line; Obj = $obj })
+      $records.Add([pscustomobject]@{ Time = $ts; Raw = $line; Obj = $obj })
+    }
+  } catch {
+    # 单个文件读不动（被占用/权限）不影响其它文件，也不影响已读完的部分
+    [Console]::Error.WriteLine("# 跳过读不动的日志文件 $($file.Name)：$($_.Exception.Message)")
+  } finally {
+    if ($reader) { $reader.Dispose() }
+    if ($stream) { $stream.Dispose() }
   }
 }
 

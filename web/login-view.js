@@ -27,8 +27,9 @@ export function createLoginView({
   const byId = (id) => (typeof doc.getElementById === 'function' ? doc.getElementById(id) : null);
 
   const els = {
-    user: byId('inUser'),
-    pass: byId('inPass'),
+    user: /** @type {HTMLInputElement | null} */ (byId('inUser')),
+    pass: /** @type {HTMLInputElement | null} */ (byId('inPass')),
+    togglePass: byId('btnTogglePass'),
     submit: byId('btnLogin'),
     error: byId('loginErr'),
     switchLogin: byId('btnSwitchLogin'),
@@ -40,6 +41,7 @@ export function createLoginView({
   let pending = false;
   let disabled = false;
   let submitLocked = false;
+  let passVisible = false;
   const listeners = [];
 
   function listen(el, type, handler) {
@@ -52,19 +54,43 @@ export function createLoginView({
     if (els.error) els.error.textContent = value;
   }
 
+  function setPassVisible(visible) {
+    passVisible = Boolean(visible);
+    if (els.pass) {
+      /** @type {any} */ (els.pass).type = passVisible ? 'text' : 'password';
+    }
+    const toggle = els.togglePass;
+    if (!toggle) return;
+    const label = passVisible ? '隐藏密码' : '显示密码';
+    if (typeof toggle.setAttribute === 'function') {
+      toggle.setAttribute('aria-pressed', passVisible ? 'true' : 'false');
+      toggle.setAttribute('aria-label', label);
+      toggle.setAttribute('title', label);
+    }
+    if (typeof toggle.querySelector === 'function') {
+      const showIcon = /** @type {any} */ (toggle.querySelector('.login-pass-icon-show'));
+      const hideIcon = /** @type {any} */ (toggle.querySelector('.login-pass-icon-hide'));
+      if (showIcon) showIcon.hidden = passVisible;
+      if (hideIcon) hideIcon.hidden = !passVisible;
+    }
+  }
+
   function applyPending() {
-    for (const el of [els.submit, els.user, els.pass, els.switchLogin]) {
-      if (el) el.disabled = pending;
+    for (const el of [els.submit, els.user, els.pass, els.togglePass, els.switchLogin]) {
+      if (el) /** @type {any} */ (el).disabled = pending;
     }
     if (els.submit) els.submit.textContent = pending ? pendingLabel : submitLabel;
   }
 
   function clearSecrets() {
-    if (els.pass) els.pass.value = '';
+    if (els.pass) /** @type {any} */ (els.pass).value = '';
+    setPassVisible(false);
   }
 
+  /** @param {{ pending?: boolean, error?: string }} [options] */
   function setState(options = {}) {
     if (disabled) return;
+    /** @type {{ pending?: boolean, error?: string }} */
     const state = options && typeof options === 'object' ? options : {};
     if (typeof state.pending === 'boolean') {
       pending = state.pending;
@@ -123,11 +149,18 @@ export function createLoginView({
     onSwitchLogin();
   }
 
+  function handleTogglePass() {
+    if (disabled || pending) return;
+    setPassVisible(!passVisible);
+  }
+
   listen(els.submit, 'click', submit);
   listen(els.user, 'keydown', onKeydown);
   listen(els.pass, 'keydown', onKeydown);
+  listen(els.togglePass, 'click', handleTogglePass);
   listen(els.switchLogin, 'click', handleSwitchLogin);
 
+  setPassVisible(false);
   applyPending();
 
   function dispose() {

@@ -38,6 +38,7 @@ import {
   FONT_SIZE_OPTIONS,
   DEFAULT_FONT_SIZE,
   STORAGE_KEY_FONT_SIZE,
+  sortModelsWithFavorites,
 } from '../web/settings-controller.js';
 
 let bad = 0;
@@ -1402,6 +1403,319 @@ await t('reset：作废在途写结果，且新登录仍可发起写', async () 
   assert.equal(state.currentProvider, 'p2');
   assert.equal(state.savingModel, false);
   assert.equal(switchBodies.length, 2);
+});
+
+await t('加载：思考档位接口失败只影响思考区，模型列表照常可以切', async () => {
+  const controller = createSettingsController({
+    request: async (path) => {
+      if (path.startsWith('/api/session-thinking-level')) {
+        throw new Error('档位接口挂了');
+      }
+      return { models: [{ id: 'm1', name: 'M1', provider: 'p1' }], current: 'm1' };
+    },
+  });
+
+  await controller.load({ sessionPath: 'session-thinking-down.json' });
+
+  const state = controller.getState();
+  assert.equal(state.status, 'loaded', '模型列表成功就必须是 loaded，不能被档位拖成 error');
+  assert.equal(state.error, null);
+  assert.equal(state.models.length, 1);
+  assert.equal(state.thinkingStatus, 'error');
+  assert.ok(String(state.thinkingError).includes('档位接口挂了'), '档位错误要留在思考区');
+});
+
+await t('加载：模型列表慢不阻塞档位，档位先到就先落地', async () => {
+  const modelsDeferred = deferred();
+  const controller = createSettingsController({
+    request: async (path) => {
+      if (path.startsWith('/api/models')) return modelsDeferred.promise;
+      return { thinkingLevel: 'low', thinkingLevels: ['low', 'high'] };
+    },
+  });
+
+  const pending = controller.load({ sessionPath: 'session-models-slow.json' });
+  await tick();
+
+  // 模型还在路上：档位已经落地，整块仍是 loading
+  assert.equal(controller.getState().status, 'loading', '模型没回来之前不能报 loaded');
+  assert.deepEqual(controller.getState().thinkingLevels, ['low', 'high'], '档位不该被模型拖住');
+
+  modelsDeferred.resolve({ models: [{ id: 'm1', name: 'M1', provider: 'p1' }], current: 'm1' });
+  await pending;
+  assert.equal(controller.getState().status, 'loaded');
+});
+
+/* ---------------- 1-C：模型收藏置顶、目录刷新、供应商汇总与测速 ---------------- */
+
+await t('模型收藏：load() 并行拉取 /api/preferences/model-favorites，403/失败时静默降级为空列表', async () => {
+  const okController = createSettingsController({
+    request: async (path) => {
+      if (path === '/api/preferences/model-favorites') {
+        return { favorites: [{ provider: 'anthropic', id: 'claude-4.5-sonnet' }] };
+      }
+      if (path.startsWith('/api/models')) {
+        return {
+          models: [
+            { id: 'gpt-5', name: 'GPT 5', provider: 'openai' },
+            { id: 'claude-4.5-sonnet', name: 'Claude 4.5', provider: 'anthropic' },
+          ],
+          current: 'gpt-5',
+        };
+      }
+      return { thinkingLevel: 'low', thinkingLevels: ['low'] };
+    },
+  });
+
+  await okController.load({ sessionPath: null, agentId: 'a1' });
+  assert.equal(okController.getState().status, 'loaded');
+  assert.deepEqual(okController.getState().favorites, [
+    { provider: 'anthropic', id: 'claude-4.5-sonnet' },
+  ]);
+
+  const forbiddenController = createSettingsController({
+    request: async (path) => {
+      if (path === '/api/preferences/model-favorites') {
+        throw new Error('403 Forbidden');
+      }
+      if (path.startsWith('/api/models')) {
+        return { models: [{ id: 'm1', name: 'M1', provider: 'p1' }], current: 'm1' };
+      }
+      return { thinkingLevel: 'low', thinkingLevels: ['low'] };
+    },
+  });
+
+  await forbiddenController.load({ sessionPath: 's1.json' });
+  assert.equal(forbiddenController.getState().status, 'loaded', '收藏接口 403 绝不能阻塞主加载');
+  assert.deepEqual(forbiddenController.getState().favorites, [], '失败时静默降级为空列表');
+});
+
+await t('sortModelsWithFavorites：已收藏置顶并保留组内原相对顺序，不改变原数组', async () => {
+  const original = [
+    { id: 'm1', name: 'M1', provider: 'p1' },
+    { id: 'm2', name: 'M2', provider: 'p2' },
+    { id: 'm3', name: 'M3', provider: 'p1' },
+    { id: 'm4', name: 'M4', provider: 'p3' },
+  ];
+  const favorites = [
+    { provider: 'p3', id: 'm4' },
+    { provider: 'p2', id: 'm2' },
+  ];
+  const sorted = sortModelsWithFavorites(original, favorites);
+  assert.deepEqual(sorted.map((m) => m.id), ['m2', 'm4', 'm1', 'm3']);
+  assert.deepEqual(original.map((m) => m.id), ['m1', 'm2', 'm3', 'm4'], '原数组顺序不得被篡改');
+});
+
+await t('toggleModelFavorite：乐观切换并 PUT 更新；失败时精确回滚并抛错', async () => {
+  const putCalls = [];
+  const dPut = deferred();
+  let shouldFail = false;
+
+  const controller = createSettingsController({
+    request: async (path, opts = {}) => {
+      if (path === '/api/preferences/model-favorites' && opts.method === 'PUT') {
+        putCalls.push(JSON.parse(opts.body));
+        if (shouldFail) return dPut.promise;
+        const body = JSON.parse(opts.body);
+        return {
+          favorites: body.favorite ? [{ provider: body.provider, id: body.id }] : [],
+        };
+      }
+      if (path === '/api/preferences/model-favorites') {
+        return { favorites: [] };
+      }
+      if (path.startsWith('/api/models')) {
+        return {
+          models: [
+            { id: 'm1', name: 'M1', provider: 'p1' },
+            { id: 'm2', name: 'M2', provider: 'p2' },
+          ],
+          current: 'm1',
+        };
+      }
+      return { thinkingLevel: 'low', thinkingLevels: ['low'] };
+    },
+  });
+
+  await controller.load({ sessionPath: null, agentId: 'a1' });
+
+  // 1. 成功收藏
+  await controller.toggleModelFavorite('m2', 'p2');
+  assert.deepEqual(putCalls[0], { provider: 'p2', id: 'm2', favorite: true });
+  assert.deepEqual(controller.getState().favorites, [{ provider: 'p2', id: 'm2' }]);
+
+  // 2. 取消收藏但服务端失败：先乐观移除，失败后回滚并抛错
+  shouldFail = true;
+  const failing = controller.toggleModelFavorite('m2', 'p2');
+  assert.deepEqual(controller.getState().favorites, [], '请求在途时先乐观更新');
+  dPut.reject(new Error('保存收藏失败'));
+  await assert.rejects(() => failing, /保存收藏失败/);
+  assert.deepEqual(controller.getState().favorites, [{ provider: 'p2', id: 'm2' }], '失败后必须回滚到原收藏态');
+});
+
+await t('refreshModelCatalog：POST /api/model-catalog/refresh 后重拉模型与思考状态，支持并发锁与代次失效', async () => {
+  const seq = [];
+  const dRefresh = deferred();
+  let modelsPhase = 1;
+
+  const controller = createSettingsController({
+    request: async (path, opts = {}) => {
+      seq.push({ method: opts.method || 'GET', path });
+      if (path === '/api/model-catalog/refresh' && opts.method === 'POST') {
+        return dRefresh.promise;
+      }
+      if (path.startsWith('/api/models')) {
+        return modelsPhase === 1
+          ? { models: [{ id: 'm1', name: 'M1', provider: 'p1' }], activeModel: { id: 'm1', provider: 'p1' } }
+          : {
+            models: [
+              { id: 'm1', name: 'M1', provider: 'p1' },
+              { id: 'm2', name: 'M2 New', provider: 'p2' },
+            ],
+            activeModel: { id: 'm1', provider: 'p1' },
+          };
+      }
+      if (path.startsWith('/api/session-thinking-level')) {
+        return { thinkingLevel: 'high', thinkingLevels: ['off', 'high'] };
+      }
+      return { favorites: [] };
+    },
+  });
+
+  await controller.load({ sessionPath: 's-refresh.json' });
+  seq.length = 0;
+  modelsPhase = 2;
+
+  const p1 = controller.refreshModelCatalog();
+  const p2 = controller.refreshModelCatalog();
+  assert.equal(controller.getState().refreshingModels, true);
+  assert.equal(await p2, null, '并发锁：刷新中重复调用返回 null');
+
+  dRefresh.resolve({ ok: true });
+  const res = await p1;
+  assert.equal(res?.ok, true);
+  assert.equal(controller.getState().refreshingModels, false);
+  assert.equal(controller.getState().models.length, 2, '刷新后应重拉最新模型列表');
+  assert.equal(controller.getState().thinkingLevel, 'high');
+  assert.deepEqual(
+    seq.map((c) => `${c.method} ${c.path.split('?')[0]}`),
+    [
+      'POST /api/model-catalog/refresh',
+      'GET /api/models',
+      'GET /api/session-thinking-level',
+    ],
+  );
+});
+
+await t('loadProvidersSummary 与 testProvider：脱敏存储与测速结果记录', async () => {
+  const controller = createSettingsController({
+    request: async (path, opts = {}) => {
+      if (path === '/api/providers/summary') {
+        return {
+          providers: {
+            openai: {
+              display_name: 'OpenAI',
+              base_url: 'https://user:pass@api.openai.com/v1?key=secret',
+              api_key: 'sk-masked-****1234',
+              api: 'openai-responses',
+              models: [{ id: 'gpt-5' }, { id: 'gpt-5-mini' }],
+              config_error: null,
+              is_configured: true,
+              has_credentials: true,
+              enabled: true,
+            },
+            'openai-codex-oauth': {
+              display_name: 'OpenAI Codex (OAuth)',
+              base_url: 'https://chatgpt.com/backend-api',
+              api: 'openai-codex-responses',
+              models: [{ id: 'gpt-5-codex' }],
+              is_configured: true,
+              has_credentials: true,
+              logged_in: true,
+              supports_oauth: true,
+              enabled: true,
+            },
+            'xai-oauth': {
+              display_name: 'xAI Grok (OAuth)',
+              base_url: 'https://api.x.ai/v1',
+              api: 'openai-completions',
+              models: [{ id: 'grok-3' }],
+              is_configured: true,
+              has_credentials: false,
+              logged_in: false,
+              supports_oauth: true,
+              enabled: true,
+            },
+            anthropic: {
+              display_name: 'Anthropic',
+              base_url: 'https://api.anthropic.com',
+              api: 'anthropic-messages',
+              models: [],
+              is_configured: false,
+              has_credentials: false,
+              enabled: true,
+            },
+            broken: {
+              base_url: 'https://bad.example.com/v1',
+              api: 'openai-completions',
+              models: [],
+              config_error: '缺少 API Key',
+            },
+          },
+        };
+      }
+      if (path === '/api/providers/test' && opts.method === 'POST') {
+        const body = JSON.parse(opts.body);
+        if (body.name === 'openai') {
+          return { ok: true, latencyMs: 128, modelsCount: 2, status: 200 };
+        }
+        return { ok: false, error: '连接超时', status: 504 };
+      }
+      return {};
+    },
+  });
+
+  const list = await controller.loadProvidersSummary();
+  assert.equal(list?.length, 3);
+  assert.deepEqual(
+    list?.map((item) => item.name),
+    ['openai', 'openai-codex-oauth', 'broken'],
+    '必须只保留宿主已配置供应商，过滤未配置预设与未登录 OAuth',
+  );
+  const stateAfterLoad = controller.getState();
+  assert.equal(stateAfterLoad.providersStatus, 'ready');
+  assert.deepEqual(stateAfterLoad.providers[0], {
+    name: 'openai',
+    displayName: 'OpenAI',
+    api: 'openai-responses',
+    host: 'api.openai.com',
+    modelsCount: 2,
+    configError: null,
+    hasApiKey: true,
+    enabled: true,
+  });
+  assert.equal(stateAfterLoad.providers[1].displayName, 'OpenAI Codex (OAuth)');
+  assert.equal(stateAfterLoad.providers[1].hasApiKey, true);
+  // 绝不保存或透传 api_key（哪怕掩码）或 URL 凭证
+  assert.equal('api_key' in stateAfterLoad.providers[0], false);
+  assert.equal(JSON.stringify(stateAfterLoad.providers).includes('sk-masked'), false);
+  assert.equal(JSON.stringify(stateAfterLoad.providers).includes('user:pass'), false);
+
+  const okRes = await controller.testProvider('openai');
+  assert.equal(okRes?.ok, true);
+  assert.equal(controller.getState().testingProvider, null);
+  assert.equal(controller.getState().providerTestResults.openai.latencyMs, 128);
+
+  const failRes = await controller.testProvider('broken');
+  assert.equal(failRes?.ok, false);
+  assert.equal(controller.getState().providerTestResults.broken.error, '连接超时');
+
+  controller.reset();
+  const resetState = controller.getState();
+  assert.deepEqual(resetState.favorites, []);
+  assert.equal(resetState.providersStatus, 'idle');
+  assert.deepEqual(resetState.providers, []);
+  assert.deepEqual(resetState.providerTestResults, {});
 });
 
 if (bad > 0) {

@@ -1,50 +1,10 @@
 # hana-mobile
 
-## 这是什么 / 不是什么
+Hana 的手机端：一个**同源网关**、一套**自己写的移动前端**、一个**极薄的 Android WebView 壳**。后端仍然是官方 `hana-server`，作者那行代码一行没改。
 
-**是什么**：一份自用的 Hana 手机端实现——同源网关 + 重新编写的移动前端 + 极薄的 Android WebView 壳。
+手机上打开就是一个正常的聊天界面——会话列表、流式回复、卡片、文件、闲聊、归档都在；但它不是官方 App 的移植，是重新实现的。
 
-**不是什么**：
-
-- **不是官方客户端**，与上游 `hana-server` 的维护者**没有任何隶属或授权关系**；这里的判断、缺陷与取舍都不代表上游。
-- **不保证兼容**。它依赖上游**未公开的内部接口**（`127.0.0.1:23917` 上的 HTTP 与 WebSocket 契约）。上游随时可以改，改了这里就可能坏；出现这种情况本仓库没有义务跟上。
-- **不提供支持**。没有 issue 响应承诺、没有版本兼容声明、没有升级迁移保证。自己部署后遇到的问题请自行排查（安全相关的报告方式见 [SECURITY.md](SECURITY.md)）。
-
-如果你要的是稳定、可预期的官方支持，用官方桌面端，不要在手机上架这一套。
-
-## 最近更新（2026-11-09 → 11-10）
-
-这一轮没加新功能，主要是把真机反馈的毛病修掉、把结构收口，以及把“感觉慢”换成可复现的数字。
-
-**真机上真出过的问题**
-
-- **发完消息回列表再进来，自己那条气泡会消失**：整页重渲染把乐观气泡抹掉了，而助手那一侧有保护、用户这一侧没有。现在整页渲染时兜底补回（120 秒窗口内，页里已有就不补）。
-- **搜索定位有两处装配层缺陷**：给定位模块的查找函数少绑了一层容器，于是它把搜索词当容器用，永远返回 null；而“等首屏上屏”的判据是子节点数，偏偏历史控制带在发请求前就插进了消息区，这条等待等于不存在。前者是“点了搜索结果什么都不闪”，后者是“定位扫了空屏就报没找到”。现在判据改成“真的有轮次”，这两类错位都有用例钉住。
-- **翻过更早历史后再回前台，后台补拉会整页替换消息区**，翻出来的历史被冲回去（实测轮次从 153 掉回 29）。现在这次补拉不再整页替换。
-- **搜索超时、预算用完时不吭声，或者谎报“没有更多历史”**；重试成功的提示也压不掉上一条错误。三种口吻现在分开。
-- 图片卡缩略图只认真实路径，地址为空不再发请求。
-
-**性能（都有实测，不是估的）**
-
-- **头像在网关侧缩放成 WebP 并落盘缓存**：原图 1024×1024、单张 1.4–2.3MB，缩到十几 KB，冷启动省约 9.5MB。缓存头也从“一年 `immutable`”改成 5 分钟——以前换头像后客户端会一直看旧图。
-- **同一会话第二次打开**：尾部快照命中，`/api/sessions/messages` 198ms → 2ms。
-- **流式正文每帧整段重渲染**量过再决定不动：9.3k 字、2481 帧，帧间隔 p99 21ms，没有 O(n²)。
-- **历史 DOM 累积**同理：343 轮 / 2 万节点时 p95 90ms，暂不做窗口化，留作观察项。
-
-**结构与门禁**
-
-- 聊天区装配抽到 `web/chat-panel.js`；渲染状态收敛到 `web/renderer-state.js`，`app.js` 里那层转发与 getter 删了；三处重复实现（工具名、计数、base64url）各留一份。
-- 类型检查走 `tsc --checkJs`，把 JSDoc 当契约。历史噪音用棘轮（ratchet）锁基线：总数或单文件错误数变多就红，变少才放行。
-- 全量测试 **195 个文件**，CI 切四片并行；新用例里一批是装配层的——用真 `app.js` + 真搜索面板跑“搜到一条 → 点结果 → 高亮出现”，故意把签名改错就必须红。
-- 网关的 WebSocket 帧日志拆成第二条流：默认只记方向、操作、字节数和会话前 8 位，正文要显式开环境变量才落，且截断后脱敏。
-
-**版本**
-
-- 版本号只有一处来源：`node scripts/version.mjs set X`，会同时改 `package.json` 与 lockfile 顶层版本。打 APK 用 `scripts/build-apk.ps1`，命令行里不再手抄版本号。
-
-## 长什么样
-
-一个同源网关、一套自己写的移动前端、一个极薄的 Android WebView 壳；后端仍然是官方 `hana-server`，它那行代码一行没改。手机上打开就是一个正常的聊天界面——会话列表、流式回复、卡片、文件、闲聊、归档都在；但它不是官方 App 的移植，是重新实现的。
+实时思考条已接入五种像素花，绘制与播放独立于聊天事件。后台完成通知也已接入；部分系统仍需开启应用专属后台许可，常驻前台服务不能保证免于冻结。已完成的能力、已知缺口与未做真机验收的部分，都写在本文末尾的「边界」一节。
 
 ```
 手机 / 浏览器
@@ -59,8 +19,32 @@
 │  hana-server（官方）     │  源码未改
 └─────────────────────────┘
 
-Android 壳（WebView）──只做几件事──> 加载网关地址 / 切换接入方式 / 系统返回键 / 下载与文件选择
+Android 壳（WebView）──> 连接 / 返回 / 文件选择与下载 / 通知 / 文字分享 / 图片保存 / 系统主题
 ```
+
+## 让你的 AI Agent 一键部署
+
+不想照着文档一步步敲？把下面这段丢给你的 AI Agent：
+
+```
+请阅读并严格按 https://github.com/TheEarlyWinter/hana-mobile-client 里的 DEPLOY_FOR_AGENT.md 部署 hana-mobile。
+先读第二节的硬安全守则并逐条确认，再按第三节的 Step 0→6 执行。
+每一步都要给出实际命令输出作为依据；遇到门禁失败先停下来说明原因，不要绕过或降低断言。
+密码我自己在本机终端里输，任何情况下都不要向我要明文密码。
+```
+
+那份文档是写给 Agent 看的：环境体检、上游协议探测、构建、账号初始化、四种接入方式、三段式自检、常见故障，每一步都带可验证判据。手机端可以直接下 GitHub Releases 里的通用 APK，也可以不装、用浏览器直接打开。
+
+## 最近更新
+
+**0.9.10 → 0.9.19**（2026-11-10 → 2026-12-05）
+
+- **适配官方 `HanaAgent 1.6.2-beta ~ 1.6.22-beta`**：本地自管认证、50 MiB 流式二进制上传、工具审批、工作区搜索与写操作、模型/服务档位/斜杠命令与治理面板。
+- **闲聊实时语音通话**：全双工语音、`VoiceCallService` 前台保活、灵动岛最小化胶囊、通话内审批、`packageRef` 沙盒卡片。
+- **聊天与阅读增强**：KaTeX 懒加载、移动端会话分支、Skill 胶囊去重、系统分享多文件入站、长历史阅读锚点与防跳动。
+- **可移植性与跳机型加固**：Windows PowerShell 5.1 开箱兼容、WebView 锁定 `textZoom(100)` 配合内置四档字号、安全区 CSS 全量收口。
+
+> 以上是代码层面的改动摘要。「所有机型布局都没问题」这类结论本轮没有做过系统性真机验收，不当承诺看。
 
 ## 为什么中间要加一层网关
 
@@ -68,9 +52,13 @@ Android 壳（WebView）──只做几件事──> 加载网关地址 / 切换
 
 网关做的事，就是让前端和它**同源**——页面从 `:24000` 出来，API 也从 `:24000` 走，Cookie 自然带上。网关再用本机回环把请求转给宿主，宿主视角里一切都来自本机。
 
+针对官方 `HanaAgent v1.6.2-beta+`（已移除官方内置 PWA 前端与 `/api/web-auth/*`），网关在保留既有 `upstream` 模式的同时新增**本地自管认证**（`gateway/local-auth.mjs` + 凭据文件 `gateway/auth.local.json`，默认 `HANA_GW_AUTH_MODE=auto` 下存在配置即自动启用）：使用原生 `scrypt` 校验密码并签发 `HttpOnly` 网关会话 Cookie（按 SHA-256 哈希持久化），经严格移动端 API 路由白名单过滤后，再携带本机 `loopback_token` 转发给上游，拒绝一切桌面端管理/中继/扩展接口。
+
 顺带的好处：静态资源、卡片、下载都在同一处托管，不用为每个东西再开一个口子。
 
-## 文件预览能到什么程度
+## 发送和预览文件
+
+只附 PPT、PDF 等文档，不写正文，也可以发送（同样支持在 AI 生成期间携带图片或文件附件插话）。App 会自动加上「请查看附件。」；写了正文就不加这句。单个文档上传上限为 50 MiB，真实文件通过网关流式二进制中转 `POST /gw/upload-file` 传输（`<= 9 MiB` 在不支持中转时仅对 `1.6.2` 之前宿主回退 `/api/upload-blob`；`1.6.2-beta+` 已移除 `/api/upload-blob`，收到 `404` 会给出明确中文错误提示引导走网关中转）。
 
 手机上点开会话里的文件卡片，不下载也能看：
 
@@ -90,43 +78,33 @@ Android 壳（WebView）──只做几件事──> 加载网关地址 / 切换
 | 目录 | 是什么 |
 |---|---|
 | `gateway/` | 网关：静态托管、API 反代、WebSocket 中继、卡片托管、边界策略 |
-| `web/` | 前端源码：94 个零依赖模块 + 23 份样式表，`app.js` 只做装配；构建产物在 `web/dist/`（不进仓库） |
+| `web/` | 原生 ES 模块前端，`app.js` 负责装配；构建产物在 `web/dist/`（不进仓库） |
 | `web/features/` | 按功能拆出来的部件（闲聊、搜索、归档），注册表负责顺序与销毁 |
 | `android/` | 壳：`MainActivity.java` + 手写构建脚本（aapt2 + javac + d8，无 Gradle） |
 | `scripts/` | 全量测试 runner、前端打包、发版脚本、真机调试工具 |
-| `tests/` | 195 个独立 Node 测试脚本；大多数不需要浏览器，少数（真布局、真滚动）要本机装 Chrome 或 Edge |
-| `docs/` | 前端构建与产物缓存的说明（[`docs/dev-build.md`](docs/dev-build.md)） |
+| `tests/` | 独立 Node 测试脚本（当前 270 个文件）；每个文件独立进程、硬超时 60 秒。多数不需要浏览器，真布局与真滚动用例需要本机 Chrome 或 Edge |
+| `docs/` | 前端构建说明（`docs/dev-build.md`）与类型检查基线 |
 
 ## 前端构建
 
-前端原本是几十个 ES 模块 + 23 份样式表裸跑，网关对文本资源发 `no-store`，冷启动要重走 100 来个往返。现在合成两份产物，实测冷启动请求 **103 → 16**（静态资源 99 → 3）。
+前端原本是几十个 ES 模块 + 20 份样式表裸跑，网关对文本资源发 `no-store`，冷启动要重走 100 来个往返。现在合成两份产物，实测冷启动请求 **103 → 16**（静态资源 99 → 3）。
 
 ```powershell
-npm install          # 装两个开发依赖：esbuild（打包）+ typescript（只给类型闸门）
+npm install          # 安装 package.json 声明的依赖
 npm run build        # 构建 web/dist 下的哈希产物与 manifest.json
 npm run build:watch  # 开发时自动重建
 ```
 
 网关启动时按清单里的 `builtAt` 与源文件 mtime 判断是否过期，**过期、清单缺失、或清单点名的文件不在就自动重建**，忘了打包也不会让手机跑旧代码。这里不能用产物 mtime 当基准：产物名带哈希，文件名每次都变，那样会永远判过期、每次启动都重建。细节、约束与排查见 [docs/dev-build.md](docs/dev-build.md)。
 
-产物名带内容哈希（`app.<8hex>.js` / `app.<8hex>.css` + `manifest.json`），首页在响应时按清单注入真名。哈希产物发 `immutable` 长缓存，页面本身 `no-store`，所以**改代码下次打开就是新的，没改的 bundle 一条请求都不发**（真机实测：第二次冷启动 `/dist/` 请求 0 条）。
-
-## 你需要的环境
-
-| 需要 | 为什么 |
-|---|---|
-| **Node 18+** | 网关、构建脚本、测试 runner 都直接跑源码，没有编译步骤 |
-| **一台装了官方桌面端 Hana 并已登录的电脑** | 网关自己不跑模型，只把宿主在 `127.0.0.1:23917` 上的接口反代出来；宿主没装、没登录、端口不同，网关都起不来 |
-| **Windows** | 启动与守护脚本是 Windows 专用的：`start.ps1` / `status.ps1` / `stop.ps1` 用 `Get-NetTCPConnection`、`Get-CimInstance`，守护走 `supervise.cmd`。装 PowerShell 7 也补不出等价实现 |
-| **可选的 Android SDK** | 只有要自己打 APK 才需要（`android/build.ps1` 直接用 `aapt2` / `d8` / `apksigner`，不依赖 Gradle），另需 JDK 17 |
-
-不需要的：数据库、Docker、云服务账号。运行时只有两个 npm 包：`pdfjs-dist`（PDF 预览）和 `sharp`（头像缩放）——后者是可选的，没装也能起网关，只是头像退回原图；开发依赖两个：esbuild（打包）、typescript（类型闸门，不参与运行时）。
+产物名带内容哈希（`app.<8hex>.js` / `app.<8hex>.css`、`chunk-*.js` + `manifest.json`），首页在响应时按清单注入真名。重模块（文件预览、会话导出、治理面板等）已通过动态 `import()` 拆成按需分块；构建期还会为 `>= 1024B` 的产物预生成 `.br` / `.gz`，由网关按 `Accept-Encoding` 协商发送。哈希产物发 `immutable` 长缓存，页面本身 `no-store`，所以**改代码下次打开就是新的，没改的 bundle 一条请求都不发**（真机实测：第二次冷启动 `/dist/` 请求 0 条）。
 
 ## 跑起来
 
 ```powershell
-# 0. 首次：按 package-lock.json 装依赖（网关启动时会自己构建 web/dist，也可以先跑 npm run build）
+# 0. 首次：装依赖（Node ≥ 20.9，推荐 Node 22 LTS）；对接官方 HanaAgent 1.6.2-beta+ 时再设一次本地登录账号
 npm ci
+node gateway/set-password.mjs --username <你的用户名>
 
 # 1. 起网关（会自动把宿主 API 反代到 24000）
 gateway/start.ps1 -Mode lan
@@ -136,6 +114,8 @@ gateway/start.ps1 -Mode lan
 ```
 
 电脑上桌面端 Hana 需要是开着的——网关自己不跑模型，它只是转发。
+
+> `npm ci` 会在 `sharp@0.35.5` 这一步卡 Node 版本：它硬要求 `node >= 20.9.0`。报错信息看起来和 sharp 无关，但根因在这里。装完可以用 `npm run probe:upstream -- --json` 确认本机宿主仍与网关契约兼容（纯只读、只连回环、不输出凭据）。
 
 ## 别的电脑怎么用
 
@@ -156,13 +136,16 @@ http://<网关所在电脑的IP>:24000
 前提是这台电脑上**已经装了官方桌面端 Hana 并登录**。网关不跑模型，它只是把宿主的 `127.0.0.1:23917` 反代出来；宿主没装、没登录、或换了端口，网关都起不来。
 
 ```powershell
-# 1. 拿代码（clone 或直接拷目录都行），装唯一一个依赖
+# 1. 拿代码（clone 或直接拷目录都行），安装项目依赖
 npm install
 
-# 2. 起网关（会自动把宿主 API 反代到 24000）
+# 2. 若桌面端为 HanaAgent 1.6.2-beta+，设置一次网关本地登录凭据
+node gateway/set-password.mjs --username <你的用户名>
+
+# 3. 起网关（会自动把宿主 API 反代到 24000）
 gateway/start.ps1 -Mode lan
 
-# 3. 另开一个窗口确认它在听
+# 4. 另开一个窗口确认它在听
 (Invoke-WebRequest http://127.0.0.1:24000/ -UseBasicParsing).StatusCode   # 期望 200
 ```
 
@@ -180,7 +163,7 @@ gateway/start.ps1 -Mode lan
 
 两台电脑各跑各的网关没问题，但**别让 A 的网关指向 B 的宿主**：这条路依赖本机回环和宿主侧的 Cookie 策略，跨机会被判成跨站。
 
-公网访问（隧道）是额外一套，默认不开；上面的链路只解决“能连上”，公网那一套是另一回事（见下面的「公网隧道」一节）。
+公网访问（隧道）是额外一套，默认不开；需要时看本文「公网隧道（VPS + Cloudflare + frp）」一节。
 
 ## 三种连法：局域网 / 公网隧道 / 本机 USB（附 Tailscale）
 
@@ -206,7 +189,7 @@ pwsh -File gateway\status.ps1
 #  模式       : tunnel
 #  监听地址   : 127.0.0.1:24000（本项目 node PID 27516）
 #  上游服务器 : 0.0.0.0:23917 在监听（PID 25208）
-#  手机填写   : https://your-domain.example
+#  手机填写   : https://<你的域名>
 ```
 
 ### 局域网
@@ -261,8 +244,6 @@ gateway/start.ps1 -Mode lan
 | frpc | 本机 | `%USERPROFILE%\hana-tunnel\frpc.toml` | 把本机 24000 送出去，token 鉴权 |
 | 网关 | 本机 | `gateway/remote.json` | 只监听回环，`EXTERNAL_HTTPS=1` 让 cookie 带 `Secure` |
 
-`remote.json` 不放仓库：公开仓库里只有模板 `gateway/remote.json.example`，用之前自己复制改名成 `gateway/remote.json`，把里面的示例域名换成你自己的（换域名、`allowedOrigins` 怎么填、写错了会怎样，见 [`gateway/remote.md`](gateway/remote.md)）。不复制也能起 `-Mode tunnel`，只是允许的 Origin 为空，手机端的写请求会被挡。
-
 ```powershell
 gateway/start.ps1 -Mode tunnel
 ```
@@ -291,7 +272,7 @@ curl.exe -sS -D- -o NUL https://<你的域名>/dist/<app 哈希>.js   # 期望 i
 | 并发时偶发 502 | QUIC 连接池满 | 换回 TCP（`transport.protocol = "tcp"`） |
 | 公网打得开、本机反而打不开 | 网关没起，只是隧道通着 | `pwsh -File gateway\status.ps1` 看监听与 PID |
 
-部署顺序：frps → frpc → 网关 → 手机。顺序反了也能起来，但排障时看不出是哪一段先断的。这条链路的具体配置（VPS 上的 `frps.toml`、本机的 `frpc.toml`、Cloudflare 的 ingress）根据你自己的环境写，仓库里不存。
+部署顺序：frps → frpc → 网关 → 手机。顺序反了也能起来，但排障时看不出是哪一段先断的。
 
 ### 本机 / USB
 
@@ -339,7 +320,7 @@ gateway/start.ps1 -Mode tailscale  # 监听 tailnet 的 100.x 地址
 ## 测试
 
 ```powershell
-node scripts/run-all-tests.mjs              # 全量，195 个文件，约 450 秒
+node scripts/run-all-tests.mjs              # 全量（当前 270 个测试文件）
 node scripts/run-all-tests.mjs --shard 1/4  # 只跑四分之一，CI 用
 node scripts/run-all-tests.mjs --filter settings
 ```
@@ -350,54 +331,48 @@ node scripts/run-all-tests.mjs --filter settings
 
 这条硬超时不是洁癖：之前有测试断言全过、日志打出 `ALL PASS`，但进程因为留着定时器永远不退，外面等的人分不清"还在跑"和"已经卡死"。
 
-CI 在 `.github/workflows/ci.yml`：先过一遍语法检查与类型棘轮闸门，再把 195 个文件切成四片并行跑。
+CI 在 `.github/workflows/ci.yml`：先做语法与类型门禁，再按当前测试集合分成四片并行跑。
 
 ## 打安装包
 
 ```powershell
-# 打 APK：版本从 package.json 读，命令行里不再出现版本号
-node scripts/version.mjs set 0.9.11
-pwsh -File scripts/build-apk.ps1            # 默认打 share 包
-pwsh -File scripts/build-apk.ps1 -Mode debug  # 开放调试端口的包，别外发
+scripts/build-apk.ps1                 # share 包（默认），版本读 package.json
+scripts/build-apk.ps1 -Mode debug    # debuggable 包，开 WebView 调试端口，别外发
+scripts/build-apk.ps1 -DryRun        # 只打印要执行的命令，不构建
 ```
 
-产物在 `android/dist/`。`scripts/build-apk.ps1` 只是把版本名拼好、跑前端、再调 `android/build.ps1`；后者只用 Android SDK 自带的 `aapt2` / `d8` / `apksigner`，不依赖 Gradle。
+版本号只有一个来源：`package.json` 的 `version`；`versionCode` 不再手写，按 `major*10000 + minor*100 + patch` 算（`0.9.11` → 911）。改版本：
+
+```powershell
+npm run version:set -- 0.9.11
+```
+
+产物在 `android/dist/`。构建脚本只用 Android SDK 自带的 `aapt2` / `d8` / `apksigner`，不依赖 Gradle。
 
 发版（打包 + 校验 + 生成下载页）：
 
 ```powershell
-scripts/release.ps1 -VersionName 0.9.10 -VersionCode 13
+scripts/release.ps1 -VersionName 0.9.11 -VersionCode 911
 ```
 
 发布会自动使用 `build.ps1 -Release`。缺现有签名 key 时，在构建前停止，不生成新 key。普通开发构建仍可生成调试 key，不要用它替换发布身份。
 
-版本基线取 Manifest 与 `web/download/latest.json` 的较大值（这个目录不在仓库里，首次发版时不存在，基线按 0 算；脚本会自己建）。新包应递增版本码；同码重发必须同版本、同 SHA256。稳定 SDK 工具、包名、实际版本、非 debuggable 和 APK 签名都要校验通过，才写下载目录。发布拒绝 `-Debuggable`；`-AllowDowngrade` 只放宽版本降低，不跳过其他校验。脚本目前不比对历次签名证书指纹，现有 key 必须妥善保管。
+版本基线取 Manifest 与 `web/download/latest.json` 的较大值。新包应递增版本码；同码重发必须同版本、同 SHA256。稳定 SDK 工具、包名、实际版本、非 debuggable 和 APK 签名都要校验通过，才写下载目录。发布拒绝 `-Debuggable`；`-AllowDowngrade` 只放宽版本降低，不跳过其他校验。发布会核对签名证书指纹，现有 key 必须妥善保管。旧版 `latest.json` 未记录指纹时，首次升级需保留与其中 SHA-256 一致的已发布 APK；新元数据会自动记录指纹。
 
 ## 几条不该被推翻的决定
 
 - **不改宿主源码**。它升级时我们不该被拖住，所以适配全部放在网关和前端。
-- **只加一个打包步骤，不引框架生态**。前端源码仍是原生 ES 模块（94 个），唯一开发依赖是 esbuild（把它合成一份）；类型检查只在闸门那一层用 typescript，不进入运行时；Android 侧是手写脚本，不用 Gradle。目标是少一层工具链、少一类“本地能跑、换台机器不行”。
+- **保持原生前端，不引重框架**。ES 模块由 esbuild 打包，TypeScript 用于静态检查；PDF 预览使用按需加载的 `pdfjs-dist`，网关头像缩放使用 `sharp`。依赖以 `package.json` 为准，不再称“唯一依赖”或“零运行时依赖”。Android 侧仍用手写脚本，不用 Gradle。
 - **壳不许 `addJavascriptInterface`**。那个接口对所有 frame 生效，卡片 iframe 也能摸到原生对象。网页与原生只走 `WebMessageChannel`，端口只能由壳创建。
-- **前端更新不靠版本号**。网关对页面发 `no-store`，改完刷新就是新的，不用重装 APK。
-
-## 类型检查
-
-前端是纯 JS，类型靠 JSDoc 写、用 `tsc --checkJs` 核。起因是一次真机 bug：某个模块要 `(query) => Element`，装配处传了 `(container, query)`，单测因为假实现恰好对形而全绿——这类“签名对不上”只有类型检查拓得住。
-
-```powershell
-npm run typecheck         # 直接看全部错误
-npm run typecheck:gate    # 棘轮：只允许变少，不允许变多（CI 跑这个）
-```
-
-项目里还有一批 `@param {object}` 泛化的历史噪音，所以门禁不做“零错误才过”：那样只会被人用 `continue-on-error` 绕开。现在的规则是逐文件锁基线（[`docs/typecheck-baseline.json`](docs/typecheck-baseline.json)）：总数或任何单文件的错误数比基线多就红，变少才放行。
+- **前端更新不靠 APK 版本号**。先更新构建产物，再刷新网页；页面 `no-store`，哈希资源按内容缓存。不需要重装 APK，也不需要重启网关。只改源码而未更新产物时，正在运行的网关不会自动得到新界面。
 
 ## 文档
 
-- [`docs/dev-build.md`](docs/dev-build.md)：前端构建、哈希产物、缓存分级与排查。
-- [`gateway/remote.md`](gateway/remote.md)：隧道模式的 `remote.json` 字段与环境变量。
-- [`CONTRIBUTING.md`](CONTRIBUTING.md)：怎么跑测试、代码风格、提交前要做什么。
-- [`SECURITY.md`](SECURITY.md)：安全模型、漏洞报告渠道、公开部署前该想清楚的事。
+- [`DEPLOY_FOR_AGENT.md`](DEPLOY_FOR_AGENT.md)：交给 AI Agent 的部署手册（人照着做也完全可行）。
+- [`docs/dev-build.md`](docs/dev-build.md)：前端构建产物的形状、过期判定与排查。
+- [`CONTRIBUTING.md`](CONTRIBUTING.md)：怎么跑测试、怎么提改动。
+- [`SECURITY.md`](SECURITY.md)：安全问题怎么报。
 
 ## 边界
 
-这个项目只服务自己用：网关默认只监听回环（`-Mode usb`），要局域网得显式 `-Mode lan`，要公网得自己套隧道；没有多用户隔离，没有审计日志，也没有“被人扫到也能撑住”的设计前提。想公开访问请自负安全责任，具体范围见 [SECURITY.md](SECURITY.md)。
+这个项目只服务自己用：网关默认只监听回环（`-Mode usb`），要局域网得显式 `-Mode lan`，要公网得自己套隧道；没有多用户隔离。想公开访问请自负安全责任。

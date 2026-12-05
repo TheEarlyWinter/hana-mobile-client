@@ -19,7 +19,9 @@
  *
  * 假工具协议：
  *   aapt2 compile|link|dump badging    link 复制一个预制的 zip；dump 读 HANA_FAKE_BADGING 的 JSON
- *   d8 / zipalign / apksigner          d8 产 classes.dex；zipalign 复制；apksigner sign 复制、verify 看环境变量
+ *   d8 / zipalign / apksigner          d8 产 classes.dex；zipalign 复制；apksigner sign 复制
+ *                                      （HANA_FAKE_SIGN_EXIT / _TRUNCATE 造失败与残片，_DUMP 留一份写入内容）、
+ *                                      verify 看环境变量
  *   javac / keytool                    javac 产一个 .class；keytool 产一个 keystore 文件
  */
 
@@ -223,7 +225,20 @@ if (tool === 'apksigner') {
     const out = valueOf('--out');
     const input = args[args.length - 1];
     if (!out) die('fake apksigner sign: 没有 --out');
+    // HANA_FAKE_SIGN_TRUNCATE：模拟「签一半就断了」——先往输出文件写一段残片，再决定失败或继续。
+    // 直接 --out 正式文件名的旧实现会把这段残片写进正式产物，原子替换的实现只会把它写进 .partial。
+    const truncate = Number(process.env.HANA_FAKE_SIGN_TRUNCATE || '0');
+    if (truncate > 0) fs.writeFileSync(out, Buffer.alloc(truncate, 0x5a));
+    // 真 apksigner 默认会写 v4 签名副产物 <out>.idsig，这里照样写：那东西也会跟着临时
+    // 文件名跑，正是需要用例盯住的「.partial 残片」来源。
+    fs.writeFileSync(out + '.idsig', 'fake-idsig\n');
+    const signExit = Number(process.env.HANA_FAKE_SIGN_EXIT || '0');
+    if (signExit !== 0) die(process.env.HANA_FAKE_SIGN_ERROR || 'ERROR: apksigner sign failed', signExit);
     fs.copyFileSync(input, out);
+    // 把「临时文件里到底是哪些字节」另存一份：用例要拿它和最终产物逐字节比，
+    // 而临时文件在成功路径上会被改名掉，事后没有别的办法再取到。
+    const dump = process.env.HANA_FAKE_SIGN_DUMP;
+    if (dump) fs.copyFileSync(out, dump);
     process.exit(0);
   }
   if (sub === 'verify') {
@@ -335,7 +350,7 @@ function sha256(buf) {
   return crypto.createHash('sha256').update(buf).digest('hex');
 }
 
-function writeDownloadFixture(proj, { code, name, bytes }) {
+function writeDownloadFixture(proj, { code, name, bytes, signerSha256 }) {
   const dir = path.join(proj, 'web', 'download');
   fs.mkdirSync(dir, { recursive: true });
   const file = `hana-mobile-${name}.apk`;
@@ -348,6 +363,7 @@ function writeDownloadFixture(proj, { code, name, bytes }) {
         versionCode: code,
         file,
         sha256: sha256(bytes),
+        ...(signerSha256 ? { signerSha256 } : {}),
         sizeBytes: bytes.length,
         builtAt: '2026-11-04T22:07:32.6232484+08:00',
       },
@@ -602,6 +618,7 @@ t('release：正常发新版本 14 会写 latest.json / 下载页，并且真的
   assert.equal(latest.versionCode, 14);
   assert.equal(latest.versionName, '0.9.11');
   assert.equal(latest.file, 'hana-mobile-0.9.11.apk');
+  assert.equal(latest.signerSha256, 'ab'.repeat(32), '新元数据应保存核对过的证书指纹');
   assert.ok(p.has(path.join('web', 'download', 'hana-mobile-0.9.11.apk')), 'APK 应落到下载目录');
   const index = fs.readFileSync(path.join(p.proj, 'web', 'download', 'index.html'), 'utf8');
   assert.match(index, /hana-mobile-0\.9\.11\.apk/);
@@ -743,6 +760,18 @@ t('release：-Debuggable 发布请求被拒绝（debuggable 包不许外发）',
   const res = p.runRelease(['-VersionName', '0.9.11', '-VersionCode', '14', '-SkipBuild', '-Debuggable']);
   expectFailure(res, /debuggable/i);
   expectDownloadUntouched(before, p.downloadState(), '-Debuggable');
+});
+
+t('release：签名有效但换了证书，不能发布', () => {
+  const p = makeProject('changed-signer', {
+    published: { ...PUBLISHED, signerSha256: 'cd'.repeat(32) },
+    distApk: { name: '0.9.11', bytes: apkBytes('v14-different-signer') },
+  });
+  p.setBadging({ versionCode: 14, versionName: '0.9.11' });
+  const before = p.downloadState();
+  const res = p.runRelease(['-VersionName', '0.9.11', '-VersionCode', '14', '-SkipBuild']);
+  expectFailure(res, /签名证书/);
+  expectDownloadUntouched(before, p.downloadState(), '签名证书改变');
 });
 
 t('release：包名只是大小写不同（com.Hanamobile.app）也必须拒绝', () => {
@@ -914,6 +943,114 @@ t('build：-Release 与 -Debuggable 互斥，发布构建不产 debuggable 包',
   const res = p.runBuild(['-VersionName', '0.9.11', '-VersionCode', '14', '-Release', '-Debuggable']);
   expectFailure(res, /不能加 -Debuggable/);
   assert.equal(p.has(path.join('android', 'build')), false);
+});
+
+// ---------- 产物落盘：先签 .apk.partial，验签通过才原子替换正式文件名 ----------
+
+/** dist 里的文件名快照：用来坐实「没留下 .partial 残片」。 */
+function distFiles(p) {
+  const dir = path.join(p.proj, 'android', 'dist');
+  return fs.existsSync(dir) ? fs.readdirSync(dir).sort() : [];
+}
+
+/** 失败路径也得看：残留不能只是不叫 .apk，不能有任何 *.partial*。 */
+function expectNoPartial(p, label) {
+  const leftovers = distFiles(p).filter((name) => name.includes('.partial'));
+  assert.deepEqual(leftovers, [], `${label}：dist 里不能留 .partial 残片`);
+}
+
+/* 字节比对不用 assert.deepEqual：APK 是几十 KB 的二进制，Node 对它逐字节生成 diff，
+ * 失败信息能涨到几万行（实测把整个用例进程拖到 abort）。比长度 + SHA256，失败信息一行就够。 */
+function expectSameBytes(actual, expected, message) {
+  assert.equal(actual.length, expected.length, `${message}：长度不同（实际 ${actual.length}，期望 ${expected.length}）`);
+  assert.equal(sha256(actual), sha256(expected), `${message}：SHA256 不同`);
+}
+
+function expectDifferentBytes(actual, unexpected, message) {
+  assert.ok(
+    actual.length !== unexpected.length || sha256(actual) !== sha256(unexpected),
+    `${message}（两边都是 ${actual.length} 字节、SHA256 ${sha256(actual).slice(0, 16)}…）`,
+  );
+}
+
+// 上一份能用的同名包：失败的构建必须让它逐字节原样留着。
+const PREVIOUS_APK = apkBytes('previous-good-apk');
+
+function distApkPath(p, name = 'hana-mobile-0.9.11.apk') {
+  return path.join(p.proj, 'android', 'dist', name);
+}
+
+t('build：apksigner sign 失败时旧包一字节不变，且不留 .partial', () => {
+  const p = makeProject('build-sign-fails', {
+    manifest: { code: 4, name: '0.4' },
+    published: PUBLISHED,
+    // 先手动塞一份残片再失败：直接 --out 正式文件名的旧实现会把这段残片写进正式产物。
+    distApk: { name: '0.9.11', bytes: PREVIOUS_APK },
+  });
+  const res = p.runBuild(['-VersionName', '0.9.11', '-VersionCode', '14'], {
+    HANA_FAKE_SIGN_EXIT: '1',
+    HANA_FAKE_SIGN_TRUNCATE: '2048',
+  });
+  expectFailure(res, /apksigner/);
+  expectSameBytes(fs.readFileSync(distApkPath(p)), PREVIOUS_APK, 'sign 失败时正式 APK 必须逐字节保持原样');
+  assert.deepEqual(distFiles(p), ['hana-mobile-0.9.11.apk'], 'dist 里只应剩那份旧包');
+  expectNoPartial(p, 'sign 失败');
+  assert.doesNotMatch(res.toolLog, /apksigner\.cmd verify/, '签名就没成功，不该走到验签');
+});
+
+t('build：apksigner verify 失败时旧包一字节不变，且不留 .partial', () => {
+  const p = makeProject('build-verify-fails', {
+    manifest: { code: 4, name: '0.4' },
+    published: PUBLISHED,
+    distApk: { name: '0.9.11', bytes: PREVIOUS_APK },
+  });
+  const res = p.runBuild(['-VersionName', '0.9.11', '-VersionCode', '14'], {
+    HANA_FAKE_VERIFY_EXIT: '1',
+    HANA_FAKE_VERIFY_ERROR: 'ERROR: signature verify failed',
+  });
+  expectFailure(res, /apksigner verify|签名/);
+  // 签名本身是成功了的（临时文件里已经是完整新包）：这条用例真的卡在 verify 那一步。
+  assert.match(res.toolLog, /apksigner\.cmd sign/, '应当先签成功');
+  expectSameBytes(fs.readFileSync(distApkPath(p)), PREVIOUS_APK, 'verify 失败时正式 APK 必须逐字节保持原样');
+  assert.deepEqual(distFiles(p), ['hana-mobile-0.9.11.apk'], 'dist 里只应剩那份旧包');
+  expectNoPartial(p, 'verify 失败');
+});
+
+t('build：正常构建把 .partial 原子替换成正式文件，内容一致且不留残片', () => {
+  const p = makeProject('build-atomic-replace', {
+    manifest: { code: 4, name: '0.4' },
+    published: PUBLISHED,
+    distApk: { name: '0.9.11', bytes: PREVIOUS_APK },
+  });
+  // 上一轮被强杀留下的残片（apk 与它的 .idsig）：成功路径必须先把它俩清掉，再签新的。
+  const leftoverPartial = `${distApkPath(p)}.partial`;
+  fs.writeFileSync(leftoverPartial, Buffer.alloc(2048, 0x7f));
+  fs.writeFileSync(`${leftoverPartial}.idsig`, 'stale-idsig\n');
+  const dump = path.join(p.runDir, 'signed-dump.apk');
+  const res = p.runBuild(['-VersionName', '0.9.11', '-VersionCode', '14'], { HANA_FAKE_SIGN_DUMP: dump });
+  expectSuccess(res);
+
+  const apk = distApkPath(p);
+  assert.ok(fs.existsSync(apk), '正式产物应存在');
+  const produced = fs.readFileSync(apk);
+  expectSameBytes(produced, fs.readFileSync(dump), '最终文件必须就是临时文件里那些字节（改名，不是重写）');
+  expectDifferentBytes(produced, PREVIOUS_APK, '同名旧包必须被新包替掉');
+  expectDifferentBytes(produced, Buffer.alloc(2048, 0x7f), '不能是老残留 .partial 的残片');
+  assert.deepEqual(
+    distFiles(p),
+    ['hana-mobile-0.9.11.apk', 'hana-mobile-0.9.11.apk.idsig'],
+    'dist 里只应该有新包和它的 idsig，没别的',
+  );
+  expectNoPartial(p, '正常构建');
+  assert.equal(fs.readFileSync(`${apk}.idsig`, 'utf8'), 'fake-idsig\n', 'idsig 也应跟着新包一起替换');
+
+  // verify 只该验临时文件：替换之前，正式文件名上那份还是旧包。
+  const verifyLine = res.toolLog.split('\n').find((line) => /apksigner\.cmd verify/.test(line)) || '';
+  assert.match(verifyLine, /\.apk\.partial\s*$/, 'verify 必须跑在 .apk.partial 上，不是正式文件名');
+
+  // 完成信息与原来一致：路径 + KB 数。
+  assert.match(res.output, /完成：.*hana-mobile-0\.9\.11\.apk/);
+  assert.match(res.output, /\d[\d,]* KB/);
 });
 
 // ---------- 跑 ----------

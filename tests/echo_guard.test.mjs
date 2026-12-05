@@ -154,6 +154,18 @@ test('两个无 backing 的实例互不影响', () => {
   assert.equal(right.ids.size, 1, '右边的同 id 不受影响');
 });
 
+test('noteSent 可选保留图片/文件预览副本，不影响纯文本旧形状', () => {
+  const echo = createEchoGuard();
+  const images = [{ src: 'data:image/png;base64,AAA', name: 'a.png', mimeType: 'image/png' }];
+  const files = [{ fileId: 'f-1', label: 'note.md' }];
+  echo.noteSent('in-media', '', 2000, { images, files });
+  assert.equal(echo.lastLocalUser.text, '');
+  assert.deepEqual(echo.lastLocalUser.images, images);
+  assert.deepEqual(echo.lastLocalUser.files, files);
+  assert.notEqual(echo.lastLocalUser.images, images, 'images 应浅拷贝隔离外部数组改动');
+  assert.notEqual(echo.lastLocalUser.files, files, 'files 应浅拷贝隔离外部数组改动');
+});
+
 if (failures.length > 0) {
   console.log(`\n${failures.length} TESTS FAILED`);
   process.exit(1);

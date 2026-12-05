@@ -178,6 +178,19 @@ function buildMapping({ viewport, frame, cli }) {
     originY = frame.top;
     scaleX = frame.width / viewport.w;
     scaleY = frame.height / viewport.h;
+    // 边到边 WebView（如全面屏手势底栏）实际画满整屏，但 uiautomator 报出的 WebView
+    // bounds 常扣掉底部导航栏高度（frame.height < viewport.h * scaleX），保持等比可避免 Y 轴整体点偏高。
+    const dpr = viewport.dpr || scaleX;
+    if (
+      frame.left === 0
+      && frame.top === 0
+      && Math.abs(scaleX - dpr) <= 0.08
+      && viewport.h * scaleX > frame.height + 24
+      && viewport.h * scaleX <= frame.height + 260
+    ) {
+      scaleY = scaleX;
+      sources.push('edge-to-edge');
+    }
   }
   if (typeof cli.scale === 'number' && cli.scale > 0) {
     scaleX = cli.scale;

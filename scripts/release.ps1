@@ -1,4 +1,4 @@
-# scripts/release.ps1 —— 一条命令发版：预检 → 打包 → 验包 → 落到下载页
+﻿# scripts/release.ps1 —— 一条命令发版：预检 → 打包 → 验包 → 落到下载页
 #
 # 为什么每一步都是硬检查：
 #   版本号写错、忘了拷 APK、把 debug 包发出去、拿旧包覆盖同版本、换了签名导致装不上——
@@ -82,7 +82,15 @@ function Read-PublishedRelease {
     throw "web\download\latest.json 里的 versionCode 不是整数：$($data.versionCode)"
   }
   $publishedFile = [string]$data.file
+  if ($publishedFile -and $publishedFile -notmatch '^hana-mobile-[0-9]+(?:\.[0-9]+)+\.apk$') {
+    throw 'latest.json 里的 APK 文件名无效。'
+  }
   $publishedHash = ([string]$data.sha256).ToLowerInvariant()
+  $recordedHash = $publishedHash
+  $signerHash = ([string]$data.signerSha256).ToLowerInvariant()
+  if ($signerHash -and $signerHash -notmatch '^[0-9a-f]{64}$') {
+    throw 'latest.json 里的签名证书 SHA-256 无效。'
+  }
   # 老元数据可能没有 sha256：用下载目录里那份 APK 现算，作为同码重发的身份依据。
   if (-not $publishedHash -and $publishedFile) {
     $publishedApkPath = Join-Path $DownloadDir $publishedFile
@@ -95,7 +103,23 @@ function Read-PublishedRelease {
     VersionCode = $parsedCode
     File        = $publishedFile
     Sha256      = $publishedHash
+    RecordedHash = $recordedHash
+    SignerSha256 = $signerHash
   }
+}
+
+# 当前发布链只有一个签名者；不从多个签名者里任选一个匹配。
+function Get-VerifiedSigner {
+  param([string]$Tool, [string]$ApkPath)
+  $verifyRaw = & $Tool verify --print-certs $ApkPath 2>&1
+  $verifyExit = $LASTEXITCODE
+  $verifyText = $verifyRaw | Out-String
+  if ($verifyExit -ne 0) {
+    throw "apksigner verify 失败（退出码 $verifyExit），APK 签名无法验证：$($verifyText.Trim())"
+  }
+  $signers = [regex]::Matches($verifyText, '(?m)^Signer #\d+ certificate SHA-256 digest:\s*([0-9a-fA-F]{64})[^\S\r\n]*\r?$')
+  if ($signers.Count -ne 1) { throw '必须能核实 APK 的唯一签名证书 SHA-256。' }
+  return $signers[0].Groups[1].Value.ToLowerInvariant()
 }
 
 # ---------- 1. 参数检查 ----------
@@ -135,6 +159,13 @@ if ($code -lt $baselineCode) {
   Write-Host "==> -AllowDowngrade：允许发 $code（基线 $baselineCode）" -ForegroundColor Yellow
 }
 
+# 下载目录里的产物文件名只由 versionName 决定（见下面 $apkName），所以「同名不同码」等于
+# 用另一份包覆盖已经分发出去的那份 APK，而下面那个「同码异包」校验只看 versionCode，
+# 根本管不到它。这条以前是漏的：换一个版本码就能绕过 sha256 身份校验、静默覆盖线上文件。
+if ($published -and $published.VersionName -and $VersionName -eq $published.VersionName -and $code -ne $published.VersionCode) {
+  throw "版本名 $VersionName 已经以版本码 $($published.VersionCode) 发布过（sha256 $($published.Sha256)），本次版本码是 $code：web\download\hana-mobile-$VersionName.apk 会被另一份包覆盖，而同码异包校验只看 versionCode，挡不住这条路。要发新包请递增版本名；确实要替换线上这份，先人工更新 web\download\latest.json。"
+}
+
 # 同版本码只允许「同一份包」重发。名字对不上就是同码异包，直接停。
 $republish = $false
 if ($published -and $code -eq $published.VersionCode) {
@@ -171,11 +202,23 @@ Write-Host "==> 使用 build-tools $($buildTools.Name)" -ForegroundColor DarkGra
 # ---------- 4. 打包 ----------
 
 $apkName = "hana-mobile-$VersionName.apk"
+# 只按精确文件名读 dist：build.ps1 先把包签成 <name>.apk.partial，验签过了才原子替换到这个路径。
+# 所以这里要么读到上一份完整的旧包（构建失败时），要么读到完整的新包，永远不会是 .partial
+# 或半截文件；dist 里也没有任何地方用通配符扫 *.apk，不会把 .partial 当成产物。
 $apkPath = Join-Path $distDir $apkName
 
 if ($SkipBuild) {
   if (-not (Test-Path -LiteralPath $apkPath)) {
-    throw "用了 -SkipBuild，但找不到 $apkPath"
+    # 同版本名可能有别的命名（scripts\build-apk.ps1 产出的是 -share / -Debuggable 后缀）。
+    # 直接报出实际存在的文件名，比只说“找不到”省一轮排查。
+    $siblings = @(Get-ChildItem -LiteralPath $distDir -Filter "hana-mobile-$VersionName*.apk" -File -ErrorAction SilentlyContinue |
+      ForEach-Object { $_.Name })
+    $hint = if ($siblings.Count -gt 0) {
+      "android\dist 里同版本的其它命名：$($siblings -join ' / ')。本脚本只认 hana-mobile-$VersionName.apk；scripts\build-apk.ps1 产出的是带 -share / -Debuggable 后缀的名字，两者不通用。"
+    } else {
+      'android\dist 里没有这个版本的 APK；去掉 -SkipBuild 让本脚本自己打包。'
+    }
+    throw "用了 -SkipBuild，但找不到 $apkPath。$hint"
   }
   Write-Host "==> 跳过打包，用现成的 $apkName" -ForegroundColor DarkGray
 } else {
@@ -229,14 +272,28 @@ if ($badgingText -match '(?m)^application-debuggable\s*$') {
   throw "APK 是 debuggable 的（application-debuggable），不能外发"
 }
 
-$verifyRaw = & $apksigner verify --print-certs $apkPath 2>&1
-$verifyExit = $LASTEXITCODE
-if ($verifyExit -ne 0) {
-  throw "apksigner verify 失败（退出码 $verifyExit），这个包不能发：$(($verifyRaw | Out-String).Trim())"
+$signer = Get-VerifiedSigner -Tool $apksigner -ApkPath $apkPath
+$hash = (Get-FileHash -LiteralPath $apkPath -Algorithm SHA256).Hash.ToLowerInvariant()
+
+if ($published) {
+  $expectedSigner = $published.SignerSha256
+  if (-not $expectedSigner -and -not $republish) {
+    # 老版元数据没有签名指纹。只用与线上已记录哈希一致的上一版 APK 建立基线。
+    if (-not $published.File -or -not $published.RecordedHash) {
+      throw '缺少可信的历史签名证书基线，请先核对已发布的 APK 和 latest.json。'
+    }
+    $previousApk = Join-Path $downloadDir $published.File
+    if (-not (Test-Path -LiteralPath $previousApk -PathType Leaf) -or
+        (Get-FileHash -LiteralPath $previousApk -Algorithm SHA256).Hash.ToLowerInvariant() -ne $published.RecordedHash) {
+      throw '无法核对历史签名证书：请先把 latest.json 对应的已发布 APK 放回下载目录，并核对 SHA-256。'
+    }
+    $expectedSigner = Get-VerifiedSigner -Tool $apksigner -ApkPath $previousApk
+  }
+  if ($expectedSigner -and $signer -ne $expectedSigner) {
+    throw 'APK 签名证书与已发布版本不同，不能覆盖更新。请用原发布签名重新打包。'
+  }
 }
 Write-Host "==> 包身份与签名核对通过" -ForegroundColor DarkGray
-
-$hash = (Get-FileHash -LiteralPath $apkPath -Algorithm SHA256).Hash.ToLowerInvariant()
 Write-Host "==> SHA256 $hash" -ForegroundColor DarkGray
 
 # ---------- 6. 落盘：同版本同包幂等，其余情况才改下载目录 ----------
@@ -297,6 +354,7 @@ $latestJson = [ordered]@{
   versionCode = $code
   file = $apkName
   sha256 = $hash
+  signerSha256 = $signer
   sizeBytes = $apk.Length
   builtAt = (Get-Date).ToString('o')
 } | ConvertTo-Json

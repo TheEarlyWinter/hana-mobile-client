@@ -634,6 +634,8 @@ await t('首页发送：旧身份等 WS 时切登录，旧草稿不能发进新�
   // 旧身份卡在 openSession 里时，用户退出登录。
   getEl('btnSwitchLogin').dispatchEvent('click');
   await waitFor(showLogin, '应回登录页');
+  getEl('homeInput').value = 'NEW-HOME-DRAFT';
+  getEl('homeInput').dispatchEvent('input');
   assert.equal(getEl('btnHomeSend').disabled, false, '退出后首页发送锁必须复位');
   await delay(150); // 让旧的 WS 等待循环至少跑过一轮（修复后应已退出）
   net.principal = { id: 'user-2', scopes: [] };

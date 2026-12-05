@@ -8,10 +8,12 @@
  *
  * 契约：
  *   createToaster({ doc, mount, now }) -> { show(text, opts), dismiss(id), clear(), dispose() }
- *   show(text, { level = 'error', detail = '' })
+ *   show(text, { level = 'error', detail = '', sticky = false })
  *
  * 行为：
  *   1. level:'error' 是业务性错误，**不自动消失**，必须点 ✕ 关；level:'info' 3 秒后自消；
+ *      但 info 带 sticky: true 时也不自消，要显式 dismiss(id)——“进行中”的状态
+ *      （如搜索定位正在翻历史）必须一直挂到它自己结束，不能 3 秒就假装完了；
  *   2. 长文本（超过 120 字或带换行）先折成 2 行 + 「展开」，展开后限高 40vh 可滚动；
  *   3. 带 detail（Error.stack、原始报错文本）时给「详情」入口，点开显示等宽原文，可复制；
  *   4. 同时最多 3 条，第 4 条进来时最旧的一条自动关掉；
@@ -297,7 +299,8 @@ export function createToaster({ doc = globalThis.document, mount = null, now = (
 
   function startTimer(rec) {
     stopTimer(rec);
-    if (rec.level !== 'info') return;
+    // error 常驻；sticky 的 info 同理，必须由 dismiss / ✕ 收掉。
+    if (rec.level !== 'info' || rec.sticky) return;
     rec.timer = setTimer(() => {
       rec.timer = null;
       close(rec);
@@ -339,7 +342,8 @@ export function createToaster({ doc = globalThis.document, mount = null, now = (
   /**
    * 显示一条提示。
    * @param {string} text 正文（必填，空串直接忽略）
-   * @param {{ level?: 'error'|'info', detail?: string }} [opts]
+   * @param {{ level?: 'error'|'info', detail?: string, sticky?: boolean }} [opts]
+   *   sticky 只对 info 有意义：挂住不自消，等 dismiss(id) 或用户点 ✕
    * @returns {object|null} 这条提示的快照；被忽略或实例已销毁时返回 null
    */
   function show(text, opts = {}) {
@@ -348,6 +352,7 @@ export function createToaster({ doc = globalThis.document, mount = null, now = (
     if (!message) return null;
     const options = opts || {};
     const level = options.level === 'info' ? 'info' : 'error';
+    const sticky = options.sticky === true;
     const detail = options.detail == null ? '' : String(options.detail);
     const stamp = Number(clock()) || 0;
 
@@ -366,6 +371,10 @@ export function createToaster({ doc = globalThis.document, mount = null, now = (
         twin.level = 'error';
         applyLevel(twin);
         stopTimer(twin);
+      } else if (sticky && twin.level === 'info') {
+        // 同一条状态重复 show 时不能把它变回 3 秒自灭（伪进度条会被自己刷掉）
+        twin.sticky = true;
+        stopTimer(twin);
       } else {
         startTimer(twin);
       }
@@ -377,6 +386,7 @@ export function createToaster({ doc = globalThis.document, mount = null, now = (
       id: ++seq,
       text: message,
       level,
+      sticky,
       detail: '',
       count: 1,
       at: stamp,

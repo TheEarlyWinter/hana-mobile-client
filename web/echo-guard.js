@@ -1,9 +1,9 @@
 /* web/echo-guard.js — 「这条回显是不是我刚发的」
  *
  * 服务端会把自己发出去的用户消息再回显一遍。气泡在发送成功那一刻已经乐观画好了，
- * 回显要是再画一次，屏上就是两条一模一样的用户消息。所以发送时记一笔，收到回显时核销：
- *   1. 回显带 inputId：按 id 认（一条只核销一次；32 条是留给断线重连的余量）；
- *   2. 回显不带 id：5 秒内文本完全相同也当成自己发的。
+ * 所以发送时记 inputId，收到带相同 ID 的回显时核销（一条只核销一次；32 条留给重连迟到的回显）。
+ * 旧协议不带 ID 时无法分辨本端回显与另一台设备刚发的同文消息；event-router 不按正文吞消息，
+ * 宁可让本端回显重复显示，也不静默丢掉另一端的真实消息。
  *
  * 这两份记账原先挂在 app 的 S 上（composer 写、event-router 读），S 因此替两个模块存
  * 私有状态。现在收成一份实例，装配层建一个同时注入两边，读写都只经过这里。
@@ -16,21 +16,36 @@
 /** 记住最近多少个已发 inputId。回显几秒内就到，32 条足够覆盖重连后迟到的回显。 */
 const MAX_SENT_IDS = 32;
 
-/** 不带 id 的回显：文本相同且落在这个窗口内，就当自己发的。 */
+/** 旧调用方若显式选择正文启发式，所用的时间窗口；event-router 不用它做去重。 */
 const LOCAL_USER_WINDOW_MS = 5000;
+
+/**
+ * 兼容老单测的存储字段（运行时按需读写在 backing 上）。
+ * @typedef {object} EchoLocalSend
+ * @property {string} text
+ * @property {number} at
+ * @property {Array<any>} [images]
+ * @property {Array<any>} [files]
+ * @property {Array<string>} [skills]
+ *
+ * @typedef {object} EchoGuardBacking
+ * @property {Set<string>} [sentInputs]
+ * @property {EchoLocalSend|null} [lastLocalUser]
+ */
 
 /**
  * @param {object|null} [backing] 可选的老式 state：读写它的 sentInputs / lastLocalUser
  * @returns {{
- *   noteSent: (inputId: string, text: string, now?: number) => void,
+ *   noteSent: (inputId: string, text: string, now?: number, extras?: { images?: Array<any>, files?: Array<any>, skills?: Array<string> }|null) => void,
  *   takeEcho: (inputId: string) => boolean,
  *   matchesRecent: (text: string, now?: number, windowMs?: number) => boolean,
  *   ids: Set<string>,
- *   lastLocalUser: {text: string, at: number}|null,
+ *   lastLocalUser: EchoLocalSend|null,
  *   reset: () => void,
  * }}
  */
 export function createEchoGuard(backing = null) {
+  const store = /** @type {EchoGuardBacking|null} */ (backing);
   /** 不传 backing 时自己的两份记账。 */
   const ownIds = new Set();
   let ownLastUser = null;
@@ -40,17 +55,17 @@ export function createEchoGuard(backing = null) {
    * lastLocalUser，有的什么都不给（那几份只测别的分支），都要能跑。
    */
   function idsOf() {
-    if (!backing) return ownIds;
-    if (!(backing.sentInputs instanceof Set)) backing.sentInputs = new Set();
-    return backing.sentInputs;
+    if (!store) return ownIds;
+    if (!(store.sentInputs instanceof Set)) store.sentInputs = new Set();
+    return store.sentInputs;
   }
 
   function lastUserOf() {
-    return backing ? backing.lastLocalUser ?? null : ownLastUser;
+    return store ? store.lastLocalUser ?? null : ownLastUser;
   }
 
   function setLastUser(value) {
-    if (backing) backing.lastLocalUser = value;
+    if (store) store.lastLocalUser = value;
     else ownLastUser = value;
   }
 
@@ -59,8 +74,10 @@ export function createEchoGuard(backing = null) {
    * @param {string} inputId 发送帧里的 inputId
    * @param {string} text 发出去的正文（没有 id 的回显靠它比对）
    * @param {number} [now] 当前时间；用例可以传假时钟
+   * @param {{ images?: Array<any>, files?: Array<any>, skills?: Array<string> }|null} [extras]
+   *   本端同时发出的图片/文件预览元数据与技能名；整页替换兜底时靠它连图带文件与技能标签一起补回或去重
    */
-  function noteSent(inputId, text, now = Date.now()) {
+  function noteSent(inputId, text, now = Date.now(), extras = null) {
     if (typeof inputId === 'string' && inputId) {
       const ids = idsOf();
       ids.add(inputId);
@@ -71,8 +88,19 @@ export function createEchoGuard(backing = null) {
         ids.delete(oldest);
       }
     }
+    const images = extras && Array.isArray(extras.images) && extras.images.length ? extras.images.slice() : null;
+    const files = extras && Array.isArray(extras.files) && extras.files.length ? extras.files.slice() : null;
+    const skills = extras && Array.isArray(extras.skills)
+      ? extras.skills.filter((s) => typeof s === 'string' && s.trim()).map((s) => s.trim())
+      : [];
     // 回显也可能不带 id，正文与时间就是唯一线索：每次发送都整条换掉，不留上一条。
-    setLastUser({ text, at: now });
+    setLastUser({
+      text,
+      at: now,
+      ...(images ? { images } : {}),
+      ...(files ? { files } : {}),
+      ...(skills.length ? { skills } : {}),
+    });
   }
 
   /**
@@ -89,7 +117,7 @@ export function createEchoGuard(backing = null) {
   }
 
   /**
-   * 没带 id 的回显：最近一次发送的正文相同、且还在这 5 秒窗口里，就当自己发的。
+   * 兼容旧调用方的正文启发式。它不能安全地区分跨端同文消息，event-router 不得用它吞事件。
    * 窗口从发送那一刻算，不是从上次核销算。
    */
   function matchesRecent(text, now = Date.now(), windowMs = LOCAL_USER_WINDOW_MS) {

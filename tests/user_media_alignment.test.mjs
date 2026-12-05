@@ -2,8 +2,9 @@ import { spawn } from 'node:child_process';
 import { createServer as createHttpServer } from 'node:http';
 import { createServer as createNetServer } from 'node:net';
 import { existsSync } from 'node:fs';
-import { readFile } from 'node:fs/promises';
-import { extname, resolve, sep } from 'node:path';
+import { mkdtemp, readFile, rm } from 'node:fs/promises';
+import { tmpdir } from 'node:os';
+import { extname, join, resolve, sep } from 'node:path';
 import { fileURLToPath } from 'node:url';
 
 // 浏览器位置不写死：CI 容器和各人的开发机装的地方不一样，先认 CHROME_PATH，
@@ -129,8 +130,11 @@ async function main() {
   });
   const staticPort = server.address().port;
   const cdpPort = await freePort();
+  // 不给 --user-data-dir 时浏览器会在系统 TEMP 里自建 profile 目录且不清理。
+  const profile = await mkdtemp(join(tmpdir(), 'hana-edge-media-'));
   const browser = spawn(browserPath, [
     '--headless=new',
+    `--user-data-dir=${profile}`,
     `--remote-debugging-port=${cdpPort}`,
     '--disable-gpu',
     '--no-first-run',
@@ -205,6 +209,20 @@ async function main() {
       await wait(50);
     }
     if (!ready) throw new Error('真实 app 包 / dist/app.css 未在静态 fixture 页面加载完成');
+
+    // 资源就绪不等于布局就绪：headless 在机器忙时可能还没算出样式，此时
+    // getBoundingClientRect 全是 0，断言会以「右缘 0 ≤ 24」这种假结果收场。
+    // 等 body 真正有尺寸再测，不放宽任何断言。
+    const layoutDeadline = Date.now() + 8000;
+    let laidOut = false;
+    while (Date.now() < layoutDeadline) {
+      try {
+        laidOut = await evaluate('document.body.getBoundingClientRect().width > 0');
+        if (laidOut) break;
+      } catch {}
+      await wait(50);
+    }
+    if (!laidOut) throw new Error('页面布局未建立（body 宽度仍为 0）');
 
     const setup = await evaluate(`(() => {
       document.getElementById('view-login').hidden = true;
@@ -387,6 +405,7 @@ async function main() {
     if (ws && ws.readyState === WebSocket.OPEN) ws.close();
     browser.kill();
     await new Promise((resolveClose) => server.close(() => resolveClose()));
+    await rm(profile, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 }).catch(() => {});
   }
 }
 

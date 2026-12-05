@@ -152,15 +152,16 @@ function makeController({ createResult } = {}) {
   return { controller, created, loaded, flashes, state };
 }
 
-await t('新建 Code 会话：请求体带 namespace=code 与 cwd，并按 code 重新拉列表', async () => {
+await t('新建 Code 会话：请求体带 namespace=code 与 cwd，不携带 memoryEnabled，并按 code 重新拉列表', async () => {
   const { controller, created, loaded } = makeController();
 
-  controller.newSession('code', { cwd: 'C:\\proj\\demo' });
+  controller.newSession('code', { cwd: 'C:\\proj\\demo', memoryEnabled: true });
   await delay(20);
 
   assert.equal(created.length, 1, '必须只发一次创建请求');
   assert.equal(created[0].namespace, 'code', '宿主靠 body.namespace 决定 Chat / Code');
   assert.equal(created[0].cwd, 'C:\\proj\\demo', '宿主要求 Code 会话必须自带目录（code_repository_required）');
+  assert.equal('memoryEnabled' in created[0], false, 'Code 对话不承担记忆，请求体不得带 memoryEnabled');
   assert.equal(created[0].agentId, 'agent-1', 'agentId 不能丢');
   assert.deepEqual(loaded, ['code'], '建完要按新会话的命名空间刷新列表');
 });

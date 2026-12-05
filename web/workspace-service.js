@@ -1,11 +1,11 @@
 /* web/workspace-service.js
  *
  * 工作区服务层契约与通信实现。
- * 负责与后端 /api/mobile/workspace/* 交互，包含真实根发现、文件查询、有界分块读取、
- * 保守顺序上传以及同源下载 URL 构建。
+ * 负责与后端 /api/workspace/* 交互，包含真实根发现、文件查询、基于 Range 的有界读取、
+ * 保守顺序上传以及同源下载 URL 构建（downloadUrl 仍生成 /api/mobile/workspace/content
+ * 以兼容已装机 Android 壳的白名单，经由网关透明改写到 /api/workspace/content）。
  *
- * 预览限制（宿主实测）：本地 content-chunk 响应没有 version，无法检测同尺寸并发改写；
- * 文件 >20MiB 会被宿主直接 413，文本也只能下载，不能声称能截断所有大文本。
+ * 预览限制（1.6.x 实测）：服务端支持 HTTP Range 与 ETag/X-Hana-File-MtimeMs/X-Hana-File-Size；
  * 纯预览不是事务快照。
  */
 
@@ -23,35 +23,59 @@ export const PREVIEW_MAX_CHUNKS = 128;
 /** 纯文本只读截断上限：64KiB */
 export const TEXT_PREVIEW_MAX_BYTES = 64 * 1024;
 
+/** 现有运行时会给普通 Error 附加这些字段；这里仅描述该契约。 */
+/** @typedef {Error & { code?: string, status?: number, data?: unknown }} WorkspaceServiceError */
+/** @typedef {{ mountId?: string, agentId?: string }} WorkspaceContext */
+/** @typedef {{ workspaceId: string, mountId: string, label: string, [key: string]: unknown }} WorkspaceRoot */
+/** @typedef {{ name: string, relativePath: string, parentSubdir: string, isDir: boolean, size: number, mtime: string | number, [key: string]: unknown }} WorkspaceSearchResult */
+/** @typedef {{ subdir?: string, name?: unknown, offset?: number, maxLength?: number }} PreviewChunkOptions */
+/** @typedef {{ subdir?: string, name?: unknown, maxBytes?: number }} TextPreviewOptions */
+/** @typedef {{ subdir?: string, name?: unknown, maxBytes?: number, maxChunks?: number }} FullBytesOptions */
+/** @typedef {{ name?: unknown, contentBase64?: unknown }} UploadFileDraft */
+/** @typedef {{ subdir?: string, files?: UploadFileDraft[] }} UploadOptions */
+/** @typedef {{ subdir?: string, name?: unknown }} MkdirOptions */
+/** @typedef {{ subdir?: string, name?: unknown, content?: unknown, expectedVersion?: unknown }} WriteTextOptions */
+/** @typedef {{ subdir?: string, oldName?: unknown, newName?: unknown }} RenameOptions */
+/** @typedef {{ subdir?: string, name?: unknown, destSubdir?: string }} MoveOptions */
+/** @typedef {{ subdir?: string, name?: unknown }} SafeDeleteOptions */
+/** @typedef {{ subdir?: string, name?: unknown }} DownloadOptions */
+/** @typedef {{ fetchImpl?: typeof fetch, timeoutMs?: number }} WorkspaceServiceOptions */
+
 /**
  * 校验并清洗文件名。
  * 拒绝空、点、双点、路径分隔符、控制字符；保留原合法文件名，不进行二次 URL decode。
  */
+/** @param {unknown} name @returns {string} */
 export function validateFileName(name) {
   if (typeof name !== 'string') {
+    /** @type {WorkspaceServiceError} */
     const err = new Error('invalid_file_name: file name must be a string');
     err.code = 'invalid_file_name';
     throw err;
   }
   const s = name;
   if (!s || s === '.' || s === '..') {
+    /** @type {WorkspaceServiceError} */
     const err = new Error('invalid_file_name: file name cannot be empty, "." or ".."');
     err.code = 'invalid_file_name';
     throw err;
   }
   // 首尾空白会改变磁盘上的真实文件名（Windows 会静默 trim），这里整体拒绝，绝不 trim 后上传
   if (s.trim() !== s) {
+    /** @type {WorkspaceServiceError} */
     const err = new Error('invalid_file_name: file name cannot have leading or trailing whitespace');
     err.code = 'invalid_file_name';
     throw err;
   }
   if (s.includes('/') || s.includes('\\')) {
+    /** @type {WorkspaceServiceError} */
     const err = new Error('invalid_file_name: file name cannot contain path separators');
     err.code = 'invalid_file_name';
     throw err;
   }
   // 拦截 ASCII 控制字符 (0-31 及 127)
   if (/[\x00-\x1F\x7F]/.test(s)) {
+    /** @type {WorkspaceServiceError} */
     const err = new Error('invalid_file_name: file name cannot contain control characters');
     err.code = 'invalid_file_name';
     throw err;
@@ -64,12 +88,14 @@ export function validateFileName(name) {
  * 严格拒绝绝对路径（以斜杠开头）、驱动器盘符（如 C:）及 UNC 路径（如 \\server）；
  * 统一替换反斜杠为斜杠，过滤前后空白与斜杠；严格拦截包含 ".." 的路径逃逸。
  */
+/** @param {unknown} p @returns {string} */
 export function normalizeSubdir(p) {
   if (typeof p !== 'string' || !p.trim()) return '';
   const raw = p.trim();
 
   // 严格拦截 UNC 路径 (e.g. \\server\share 或 //server/share)
   if (raw.startsWith('\\\\') || raw.startsWith('//')) {
+    /** @type {WorkspaceServiceError} */
     const err = new Error('unc_path_rejected: UNC paths are not allowed in subdir');
     err.code = 'unc_path_rejected';
     throw err;
@@ -77,6 +103,7 @@ export function normalizeSubdir(p) {
 
   // 严格拦截以斜杠或反斜杠开头的绝对路径（不得静默转成相对路径）
   if (raw.startsWith('/') || raw.startsWith('\\')) {
+    /** @type {WorkspaceServiceError} */
     const err = new Error('absolute_path_rejected: absolute paths are not allowed in subdir');
     err.code = 'absolute_path_rejected';
     throw err;
@@ -84,6 +111,7 @@ export function normalizeSubdir(p) {
 
   // 严格拦截 Windows 驱动器盘符 (e.g. C:, D:)
   if (/^[a-zA-Z]:/.test(raw)) {
+    /** @type {WorkspaceServiceError} */
     const err = new Error('drive_path_rejected: drive letters are not allowed in subdir');
     err.code = 'drive_path_rejected';
     throw err;
@@ -93,6 +121,7 @@ export function normalizeSubdir(p) {
   const parts = normalized.split('/').filter(Boolean);
   for (const part of parts) {
     if (part === '..') {
+      /** @type {WorkspaceServiceError} */
       const err = new Error('path_traversal: path cannot contain ".."');
       err.code = 'path_traversal';
       throw err;
@@ -159,12 +188,14 @@ export function isTextPreviewable(name) {
 
 /**
  * 严格标准 Base64 解码。
- * Node 的 Buffer.from(..., 'base64') 会静默跳过非法字符并接受错误填充，
- * 所以必须先做字符/长度检查，再用重新编码比对，确认是规范编码。
+ * 宽容解码器会静默跳过非法字符并接受错误填充，所以必须先做字符/长度检查，
+ * 再用重新编码比对，确认是规范编码。
  */
+/** @param {unknown} b64 @returns {Uint8Array} */
 function base64ToUint8Array(b64) {
   if (b64 == null) b64 = '';
   if (typeof b64 !== 'string') {
+    /** @type {WorkspaceServiceError} */
     const err = new Error('invalid_base64: chunk data must be a string');
     err.code = 'invalid_base64';
     throw err;
@@ -175,26 +206,23 @@ function base64ToUint8Array(b64) {
     b64.length % 4 === 0 &&
     /^(?:[A-Za-z0-9+/]{4})*(?:[A-Za-z0-9+/]{2}==|[A-Za-z0-9+/]{3}=)?$/.test(b64);
   if (!validShape) {
+    /** @type {WorkspaceServiceError} */
     const err = new Error('invalid_base64: chunk data is not standard Base64');
     err.code = 'invalid_base64';
     throw err;
   }
 
-  let bytes;
-  let canonical;
-  if (typeof Buffer !== 'undefined') {
-    const buf = Buffer.from(b64, 'base64');
-    bytes = new Uint8Array(buf);
-    canonical = buf.toString('base64');
-  } else {
-    const bin = atob(b64);
-    bytes = new Uint8Array(bin.length);
-    for (let i = 0; i < bin.length; i += 1) bytes[i] = bin.charCodeAt(i);
-    canonical = btoa(bin);
-  }
+  // 只用 atob/btoa：浏览器与 Node 16+ 都有。以前这里对 Node 另走 Buffer，因为担心 Node 没有 atob；
+  // 现在两边在「形状已合法」之后行为一致（实测 'QR==' 都解成 'A'、重新编码都是 'QQ=='），
+  // 而那个分支让类型检查必须认识 Node 全局（jsconfig 故意不引 @types/node），也留下两个解码器行为漂移的隐患。
+  const bin = atob(b64);
+  const bytes = new Uint8Array(bin.length);
+  for (let i = 0; i < bin.length; i += 1) bytes[i] = bin.charCodeAt(i);
+  const canonical = btoa(bin);
 
   // 拒绝非规范填充位（如 "QR==" 解码成 A 但规范写法是 "QQ=="）
   if (canonical !== b64) {
+    /** @type {WorkspaceServiceError} */
     const err = new Error('invalid_base64: chunk data is not canonical Base64');
     err.code = 'invalid_base64';
     throw err;
@@ -202,7 +230,9 @@ function base64ToUint8Array(b64) {
   return bytes;
 }
 
+/** @param {string} code @param {string} message @returns {WorkspaceServiceError} */
 function chunkError(code, message) {
+  /** @type {WorkspaceServiceError} */
   const err = new Error(`${code}: ${message}`);
   err.code = code;
   return err;
@@ -233,129 +263,149 @@ function assertNonNegativeSafeInteger(value, code, label) {
   }
 }
 
+/** @param {Headers | Record<string, any> | null | undefined} headers @param {string} name @returns {string | null} */
+function headerValue(headers, name) {
+  if (!headers) return null;
+  if (typeof headers.get === 'function') {
+    const val = headers.get(name);
+    return typeof val === 'string' ? val : null;
+  }
+  const lower = name.toLowerCase();
+  for (const [k, v] of Object.entries(headers)) {
+    if (k.toLowerCase() === lower && typeof v === 'string') return v;
+  }
+  return null;
+}
+
 /**
- * 严格校验并解析单块响应。
- * 所有字段都以服务端 body 为准，绝不使用“声明长度”代替真实 decoded 长度。
+ * 严格解析 Content-Range 头：
+ *   - `bytes <start>-<end>/<totalBytes>`
+ *   - `bytes *\/<totalBytes>`（416 不可满足区间，例如 0 字节文件）
+ * 非法形状返回 null。
+ *
+ * @param {string | null} raw
+ * @returns {{ kind: 'range', start: number, end: number, totalBytes: number } | { kind: 'unsatisfiable', totalBytes: number } | null}
  */
-function parseChunkResponse(chunk, { requestedOffset, maxLength, expectedTotal, expectedVersion, first }) {
-  if (!chunk || chunk.ok !== true) {
-    throw chunkError('chunk_read_failed', 'failed to read file chunk');
+function parseContentRangeHeader(raw) {
+  if (typeof raw !== 'string') return null;
+  const trimmed = raw.trim();
+  const rangeMatch = /^bytes\s+(\d+)-(\d+)\/(\d+)$/i.exec(trimmed);
+  if (rangeMatch) {
+    const start = Number(rangeMatch[1]);
+    const end = Number(rangeMatch[2]);
+    const totalBytes = Number(rangeMatch[3]);
+    if (
+      !Number.isSafeInteger(start) || start < 0 ||
+      !Number.isSafeInteger(end) || end < start ||
+      !Number.isSafeInteger(totalBytes) || totalBytes <= 0 ||
+      end >= totalBytes
+    ) {
+      return null;
+    }
+    return { kind: 'range', start, end, totalBytes };
   }
-
-  assertNonNegativeSafeInteger(chunk.offset, 'invalid_offset', 'chunk.offset');
-  if (chunk.offset !== requestedOffset) {
-    throw chunkError(
-      'offset_mismatch',
-      `expected chunk offset ${requestedOffset}, but received ${chunk.offset}`
-    );
+  const unsatMatch = /^bytes\s+\*\/(\d+)$/i.exec(trimmed);
+  if (unsatMatch) {
+    const totalBytes = Number(unsatMatch[1]);
+    if (!Number.isSafeInteger(totalBytes) || totalBytes < 0) return null;
+    return { kind: 'unsatisfiable', totalBytes };
   }
+  return null;
+}
 
-  assertNonNegativeSafeInteger(chunk.length, 'invalid_length', 'chunk.length');
-  if (chunk.length > maxLength) {
-    throw chunkError(
-      'length_exceeds_max',
-      `chunk.length ${chunk.length} exceeds this round maxLength ${maxLength}`
-    );
+/** 从响应头提取内容版本指纹，供多块拉取检测并发改写。 */
+function extractContentVersion(headers) {
+  const etag = headerValue(headers, 'etag');
+  const mtimeMs = headerValue(headers, 'x-hana-file-mtimems');
+  const size = headerValue(headers, 'x-hana-file-size');
+  /** @type {Record<string, string>} */
+  const version = {};
+  if (etag && etag.trim()) version.etag = etag.trim();
+  if (mtimeMs && mtimeMs.trim()) version.mtimeMs = mtimeMs.trim();
+  if (size && size.trim()) version.size = size.trim();
+  return Object.keys(version).length > 0 ? version : null;
+}
+
+/** @param {Uint8Array} bytes @returns {string} */
+function uint8ToBase64(bytes) {
+  if (!bytes || bytes.length === 0) return '';
+  let bin = '';
+  const step = 8192;
+  for (let i = 0; i < bytes.length; i += step) {
+    const slice = bytes.subarray(i, Math.min(bytes.length, i + step));
+    bin += String.fromCharCode(...slice);
   }
+  return btoa(bin);
+}
 
-  assertNonNegativeSafeInteger(chunk.totalBytes, 'invalid_total_bytes', 'chunk.totalBytes');
-  if (!first && chunk.totalBytes !== expectedTotal) {
+/** @param {Response} res @returns {Promise<WorkspaceServiceError>} */
+async function makeHttpError(res) {
+  let bodyData;
+  try {
+    bodyData = await res.json();
+  } catch (_) {
+    try {
+      bodyData = await res.text();
+    } catch (_) {
+      bodyData = '';
+    }
+  }
+  /** @type {WorkspaceServiceError} */
+  const err = new Error(
+    `HTTP ${res.status} ${res.statusText}${
+      bodyData ? ': ' + (typeof bodyData === 'string' ? bodyData : JSON.stringify(bodyData)) : ''
+    }`
+  );
+  err.status = res.status;
+  err.data = bodyData;
+  return err;
+}
+
+function assertChunkMatchesBaseline(chunk, expectedTotal, expectedVersion) {
+  if (chunk.totalBytes !== expectedTotal) {
     throw chunkError(
       'total_bytes_changed',
       `totalBytes changed from ${expectedTotal} to ${chunk.totalBytes} during chunk reading`
     );
   }
-
-  if (typeof chunk.eof !== 'boolean') {
-    throw chunkError('invalid_eof', 'chunk.eof must be a boolean');
-  }
-
-  const bytes = base64ToUint8Array(chunk.data);
-  if (bytes.length !== chunk.length) {
-    throw chunkError(
-      'length_mismatch',
-      `decoded bytes length ${bytes.length} does not match chunk.length ${chunk.length}`
-    );
-  }
-
-  if (chunk.offset + chunk.length > chunk.totalBytes) {
-    throw chunkError('chunk_overrun', 'chunk extends beyond totalBytes');
-  }
-
-  const computedEof = chunk.offset + chunk.length >= chunk.totalBytes;
-  if (chunk.eof !== computedEof) {
-    throw chunkError(
-      'eof_mismatch',
-      `chunk.eof ${chunk.eof} does not match offset ${chunk.offset} + length ${chunk.length} >= total ${chunk.totalBytes}`
-    );
-  }
-
-  if (chunk.length === 0 && !chunk.eof) {
-    throw chunkError('zero_progress', 'received 0 bytes before EOF');
-  }
-
   const version = canonicalVersion(chunk.version);
-  if (!first && version !== expectedVersion) {
+  if (version !== expectedVersion) {
     throw chunkError('version_conflict', 'file content changed during chunk reading');
   }
-
-  return {
-    bytes,
-    length: chunk.length,
-    totalBytes: chunk.totalBytes,
-    version,
-  };
 }
 
 /**
  * 创建工作区服务客户端实例。
  *
- * @param {object} [options]
- * @param {Function} [options.fetchImpl] - fetch 实现（默认读取 globalThis.fetch）
- * @param {number} [options.timeoutMs=15000] - 网络请求超时时间
+ * @param {WorkspaceServiceOptions} [options]
  */
 export function createWorkspaceService({ fetchImpl, timeoutMs = 15000 } = {}) {
   const getFetch = () => fetchImpl || globalThis.fetch;
 
-  async function request(url, init = {}) {
-    const fn = getFetch();
+  /**
+   * 有限超时包装：覆盖 fetch() 本身以及响应体读取（res.json() / res.arrayBuffer()），
+   * 防止 mock/宿主忽略 signal 或响应头已到、正文永不解析。
+   *
+   * @template T
+   * @param {string} url
+   * @param {(signal: AbortSignal | undefined) => Promise<T>} taskFn
+   * @param {AbortSignal} [externalSignal]
+   * @returns {Promise<T>}
+   */
+  async function runWithTimeout(url, taskFn, externalSignal) {
     const controller = typeof AbortController !== 'undefined' ? new AbortController() : null;
-    const mergedSignal = init.signal || controller?.signal;
+    const mergedSignal = externalSignal || controller?.signal;
     let timer = null;
     const timeoutValue = Number(timeoutMs);
     const effectiveTimeout = Number.isFinite(timeoutValue) && timeoutValue > 0 ? timeoutValue : 0;
 
-    // 实际网络工作。超时不能只靠 AbortController：mock/宿主可能忽略 signal，
-    // 或者响应头已到、res.json() 永远不解析，此时必须由外层的有限 race 结束 Promise。
-    const work = (async () => {
-      const res = await fn(url, { ...init, signal: mergedSignal });
-      if (!res.ok) {
-        let bodyData;
-        try {
-          bodyData = await res.json();
-        } catch (_) {
-          try {
-            bodyData = await res.text();
-          } catch (_) {
-            bodyData = '';
-          }
-        }
-        const err = new Error(
-          `HTTP ${res.status} ${res.statusText}${
-            bodyData ? ': ' + (typeof bodyData === 'string' ? bodyData : JSON.stringify(bodyData)) : ''
-          }`
-        );
-        err.status = res.status;
-        err.data = bodyData;
-        throw err;
-      }
-      return await res.json();
-    })();
+    const work = taskFn(mergedSignal);
 
     let timeoutPromise = null;
     if (effectiveTimeout > 0) {
       timeoutPromise = new Promise((_, reject) => {
         timer = setTimeout(() => {
+          /** @type {WorkspaceServiceError} */
           const timeoutErr = new Error(
             `request_timeout: request to ${url} timed out after ${effectiveTimeout}ms`
           );
@@ -375,6 +425,7 @@ export function createWorkspaceService({ fetchImpl, timeoutMs = 15000 } = {}) {
       return timeoutPromise ? await Promise.race([work, timeoutPromise]) : await work;
     } catch (err) {
       if (err?.name === 'AbortError' || err?.code === 'request_timeout') {
+        /** @type {WorkspaceServiceError} */
         const timeoutErr = new Error(`request_timeout: request to ${url} timed out`);
         timeoutErr.code = 'request_timeout';
         throw timeoutErr;
@@ -385,10 +436,26 @@ export function createWorkspaceService({ fetchImpl, timeoutMs = 15000 } = {}) {
     }
   }
 
+  /** @param {string} url @param {RequestInit} [init] */
+  async function request(url, init = {}) {
+    const fn = getFetch();
+    return runWithTimeout(
+      url,
+      async (signal) => {
+        const res = await fn(url, { ...init, signal });
+        if (!res.ok) throw await makeHttpError(res);
+        return await res.json();
+      },
+      init.signal ?? undefined,
+    );
+  }
+
+  /** @param {WorkspaceContext | null | undefined} context @returns {{ mountId: string, agentId: string }} */
   function validateContext(context) {
     const mountId = context?.mountId || 'default';
     const agentId = context?.agentId || '';
     if (mountId === 'default' && !agentId) {
+      /** @type {WorkspaceServiceError} */
       const err = new Error('agent_id_required: default root requires an explicit agentId');
       err.code = 'agent_id_required';
       throw err;
@@ -402,22 +469,26 @@ export function createWorkspaceService({ fetchImpl, timeoutMs = 15000 } = {}) {
    * 响应里的 mountId 才是工作区根身份；这里不构造任何文件系统路径。
    *
    * 返回值是一个信封，不是数组：装配层要取 `workspaces` 才能拿到具名根。
-   * @returns {Promise<{ ok: boolean, studioId: any, localDeviceName: string, workspaces: object[] }>}
+   * studioId 来自服务端 JSON，现有逻辑不校验其具体形状，因此保留为 unknown。
+   * @returns {Promise<{ ok: boolean, studioId: unknown, localDeviceName: string, workspaces: WorkspaceRoot[] }>}
    */
   async function listRoots() {
     const data = await request('/api/studio/workspaces');
 
     if (data && (data.ok === false || (typeof data.error === 'string' && data.error))) {
+      /** @type {WorkspaceServiceError} */
       const err = new Error(data.error || 'list_roots_failed');
       err.code = data.error || 'list_roots_failed';
       throw err;
     }
     if (!data || !Array.isArray(data.workspaces)) {
+      /** @type {WorkspaceServiceError} */
       const err = new Error('invalid_roots_response: workspaces must be an array');
       err.code = 'invalid_roots_response';
       throw err;
     }
 
+    /** @type {WorkspaceRoot[]} */
     const workspaces = [];
     for (const item of data.workspaces) {
       if (!item || typeof item !== 'object') continue;
@@ -442,7 +513,7 @@ export function createWorkspaceService({ fetchImpl, timeoutMs = 15000 } = {}) {
   /**
    * 拉取指定工作区子目录的文件列表。
    *
-   * @param {object} context - { mountId, agentId }
+   * @param {WorkspaceContext} context - { mountId, agentId }
    * @param {string} [subdir=''] - 目标子目录
    */
   async function list(context, subdir = '') {
@@ -455,10 +526,11 @@ export function createWorkspaceService({ fetchImpl, timeoutMs = 15000 } = {}) {
     if (cleanSubdir) q.set('subdir', cleanSubdir);
 
     const queryString = q.toString().replace(/\+/g, '%20');
-    const data = await request(`/api/mobile/workspace/files?${queryString}`);
+    const data = await request(`/api/workspace/files?${queryString}`);
 
     // HTTP 200 ok: false 或包含 error 时抛出异常，绝不伪造 ok: true
     if (data && data.ok === false) {
+      /** @type {WorkspaceServiceError} */
       const err = new Error(data.error || 'list_files_failed');
       err.code = data.error || 'list_files_failed';
       throw err;
@@ -475,42 +547,227 @@ export function createWorkspaceService({ fetchImpl, timeoutMs = 15000 } = {}) {
   }
 
   /**
-   * 单块拉取文件内容片段。
+   * 在指定工作区内按关键字搜索文件与目录。
+   * 空查询直接返回空结果，不发起网络请求。
    *
-   * @param {object} context - { mountId, agentId }
-   * @param {object} params - { subdir, name, offset, maxLength }
+   * @param {WorkspaceContext} context - { mountId, agentId }
+   * @param {string} [query=''] - 搜索关键字
+   * @returns {Promise<{ ok: boolean, rootId: string, mountId: string, agentId: string, query: string, results: WorkspaceSearchResult[] }>}
    */
-  async function previewChunk(context, { subdir = '', name, offset = 0, maxLength = 64 * 1024 } = {}) {
+  async function search(context, query = '') {
+    const { mountId, agentId } = validateContext(context);
+    const cleanQuery = typeof query === 'string' ? query.trim() : String(query ?? '').trim();
+
+    if (!cleanQuery) {
+      return {
+        ok: true,
+        rootId: mountId,
+        mountId,
+        agentId,
+        query: '',
+        results: [],
+      };
+    }
+
+    const q = new URLSearchParams();
+    q.set('mountId', mountId);
+    if (agentId) q.set('agentId', agentId);
+    q.set('q', cleanQuery);
+
+    const queryString = q.toString().replace(/\+/g, '%20');
+    const data = await request(`/api/workspace/search?${queryString}`);
+
+    if (data && data.ok === false) {
+      const code =
+        (typeof data.error === 'string' && data.error) ||
+        (typeof data.code === 'string' && data.code) ||
+        'search_failed';
+      /** @type {WorkspaceServiceError} */
+      const err = new Error(code);
+      err.code = code;
+      err.data = data;
+      throw err;
+    }
+
+    return {
+      ok: true,
+      rootId: data?.rootId || mountId,
+      mountId: data?.mountId || mountId,
+      agentId: data?.agentId || agentId,
+      query: typeof data?.query === 'string' ? data.query : cleanQuery,
+      results: Array.isArray(data?.results) ? data.results : [],
+    };
+  }
+
+  /**
+   * 通过 `GET /api/workspace/content` + `Range` 拉取有界字节片段。
+   * 仅对返回头与实际读取字节做严格核对，绝不盲信声明长度。
+   *
+   * @param {WorkspaceContext} context - { mountId, agentId }
+   * @param {PreviewChunkOptions} [params]
+   */
+  async function fetchRangeChunk(context, { subdir = '', name, offset = 0, maxLength = 64 * 1024 } = {}) {
     const { mountId, agentId } = validateContext(context);
     const cleanName = validateFileName(name);
     const cleanSubdir = normalizeSubdir(subdir);
     assertNonNegativeSafeInteger(offset, 'invalid_offset', 'offset');
     assertNonNegativeSafeInteger(maxLength, 'invalid_max_length', 'maxLength');
 
-    // 宿主 dct handler（bundle index.js:163812-163838）只读 offset/maxLength，
-    // 不识别 versioned，也没有 metadataOnly；不要发送不存在的字段。
     const q = new URLSearchParams();
     q.set('mountId', mountId);
     if (agentId) q.set('agentId', agentId);
     if (cleanSubdir) q.set('subdir', cleanSubdir);
     q.set('name', cleanName);
-    q.set('offset', String(offset));
-    q.set('maxLength', String(maxLength));
 
-    const queryString = q.toString().replace(/\+/g, '%20');
-    return request(`/api/mobile/workspace/content-chunk?${queryString}`);
+    const url = `/api/workspace/content?${q.toString().replace(/\+/g, '%20')}`;
+    const fn = getFetch();
+
+    return runWithTimeout(url, async (signal) => {
+      if (maxLength === 0) {
+        const res = await fn(url, { method: 'HEAD', signal });
+        if (!res.ok) throw await makeHttpError(res);
+        const rawLen = headerValue(res.headers, 'content-length');
+        const totalBytes = rawLen !== null && /^\d+$/.test(rawLen.trim()) ? Number(rawLen.trim()) : NaN;
+        if (!Number.isSafeInteger(totalBytes) || totalBytes < 0) {
+          throw chunkError('invalid_total_bytes', 'missing or invalid Content-Length on HEAD response');
+        }
+        return {
+          ok: true,
+          offset,
+          length: 0,
+          totalBytes,
+          eof: offset >= totalBytes,
+          bytes: new Uint8Array(0),
+          version: extractContentVersion(res.headers),
+        };
+      }
+
+      const rangeEnd = offset + maxLength - 1;
+      const res = await fn(url, {
+        headers: { Range: `bytes=${offset}-${rangeEnd}` },
+        signal,
+      });
+
+      if (res.status === 416) {
+        const parsed = parseContentRangeHeader(headerValue(res.headers, 'content-range'));
+        if (parsed?.kind === 'unsatisfiable' && parsed.totalBytes === 0 && offset === 0) {
+          return {
+            ok: true,
+            offset: 0,
+            length: 0,
+            totalBytes: 0,
+            eof: true,
+            bytes: new Uint8Array(0),
+            version: extractContentVersion(res.headers),
+          };
+        }
+        const err = chunkError('range_not_satisfiable', 'requested range is not satisfiable');
+        err.status = 416;
+        throw err;
+      }
+
+      if (!res.ok) throw await makeHttpError(res);
+
+      if (res.status === 206) {
+        const parsed = parseContentRangeHeader(headerValue(res.headers, 'content-range'));
+        if (!parsed || parsed.kind !== 'range') {
+          throw chunkError('invalid_content_range', 'missing or malformed Content-Range header');
+        }
+        if (parsed.start !== offset) {
+          throw chunkError(
+            'offset_mismatch',
+            `expected chunk offset ${offset}, but received ${parsed.start}`
+          );
+        }
+        const declaredLen = parsed.end - parsed.start + 1;
+        if (declaredLen > maxLength) {
+          throw chunkError(
+            'length_exceeds_max',
+            `chunk.length ${declaredLen} exceeds this round maxLength ${maxLength}`
+          );
+        }
+        if (parsed.start + declaredLen > parsed.totalBytes) {
+          throw chunkError('chunk_overrun', 'chunk extends beyond totalBytes');
+        }
+
+        const bytes = new Uint8Array(await res.arrayBuffer());
+        if (bytes.length !== declaredLen) {
+          throw chunkError(
+            'length_mismatch',
+            `decoded bytes length ${bytes.length} does not match Content-Range length ${declaredLen}`
+          );
+        }
+        const eof = parsed.start + bytes.length >= parsed.totalBytes;
+        if (bytes.length === 0 && !eof) {
+          throw chunkError('zero_progress', 'received 0 bytes before EOF');
+        }
+        return {
+          ok: true,
+          offset: parsed.start,
+          length: bytes.length,
+          totalBytes: parsed.totalBytes,
+          eof,
+          bytes,
+          version: extractContentVersion(res.headers),
+        };
+      }
+
+      if (res.status === 200) {
+        const rawLen = headerValue(res.headers, 'content-length');
+        const declaredTotal = rawLen !== null && /^\d+$/.test(rawLen.trim()) ? Number(rawLen.trim()) : null;
+        if (declaredTotal !== null && declaredTotal > PREVIEW_MAX_BYTES) {
+          throw chunkError('range_not_supported', 'server ignored Range header for oversized file');
+        }
+        const full = new Uint8Array(await res.arrayBuffer());
+        if (full.length > PREVIEW_MAX_BYTES) {
+          throw chunkError('range_not_supported', 'server ignored Range header for oversized file');
+        }
+        if (offset > full.length) {
+          const err = chunkError('range_not_satisfiable', 'offset exceeds file length');
+          err.status = 416;
+          throw err;
+        }
+        const bytes = full.subarray(offset, Math.min(full.length, offset + maxLength));
+        return {
+          ok: true,
+          offset,
+          length: bytes.length,
+          totalBytes: full.length,
+          eof: offset + bytes.length >= full.length,
+          bytes,
+          version: extractContentVersion(res.headers),
+        };
+      }
+
+      throw chunkError('chunk_read_failed', `unexpected status ${res.status}`);
+    });
+  }
+
+  /**
+   * 单块拉取文件内容片段（兼容调用方返回 base64 形状）。
+   *
+   * @param {WorkspaceContext} context - { mountId, agentId }
+   * @param {PreviewChunkOptions} [params]
+   */
+  async function previewChunk(context, { subdir = '', name, offset = 0, maxLength = 64 * 1024 } = {}) {
+    const chunk = await fetchRangeChunk(context, { subdir, name, offset, maxLength });
+    return {
+      ok: true,
+      offset: chunk.offset,
+      length: chunk.length,
+      totalBytes: chunk.totalBytes,
+      eof: chunk.eof,
+      data: uint8ToBase64(chunk.bytes),
+      ...(chunk.version ? { version: chunk.version } : {}),
+    };
   }
 
   /**
    * 纯文本专用有界分块读取（最多拉取 maxBytes <= 64KiB），绝不为了读文本拉取 8MiB 全量。
+   * 基于 `GET /api/workspace/content` 的 HTTP Range，携带版本头跨块核对；无锁读取，不是事务快照。
    *
-   * 宿主限制（已亲读 dct/b5）：content-chunk 对 >20MiB 文件直接 413 file_too_large，
-   * 文本也无法分块截断，只能走下载；64KiB 上限只适用于宿主允许读取的文件。
-   * 响应没有 version 时，即使每块 totalBytes 相同，也无法检测同尺寸并发改写；
-   * 这里是有界预览，不是事务快照。
-   *
-   * @param {object} context - { mountId, agentId }
-   * @param {object} params - { subdir, name, maxBytes }
+   * @param {WorkspaceContext} context - { mountId, agentId }
+   * @param {TextPreviewOptions} [params]
    */
   async function readTextPreview(context, { subdir = '', name, maxBytes = TEXT_PREVIEW_MAX_BYTES } = {}) {
     const requestedCap =
@@ -543,23 +800,18 @@ export function createWorkspaceService({ fetchImpl, timeoutMs = 15000 } = {}) {
 
       const needed = capBytes - accumulatedLength;
       const maxLength = Math.min(64 * 1024, needed);
-      const chunk = await previewChunk(context, { subdir, name, offset, maxLength });
-      const parsed = parseChunkResponse(chunk, {
-        requestedOffset: offset,
-        maxLength,
-        expectedTotal: totalBytes,
-        expectedVersion,
-        first: totalBytes === null,
-      });
+      const chunk = await fetchRangeChunk(context, { subdir, name, offset, maxLength });
 
       if (totalBytes === null) {
-        totalBytes = parsed.totalBytes;
-        expectedVersion = parsed.version;
+        totalBytes = chunk.totalBytes;
+        expectedVersion = canonicalVersion(chunk.version);
+      } else {
+        assertChunkMatchesBaseline(chunk, totalBytes, expectedVersion);
       }
 
-      byteChunks.push(parsed.bytes);
-      accumulatedLength += parsed.length;
-      offset += parsed.length;
+      byteChunks.push(chunk.bytes);
+      accumulatedLength += chunk.length;
+      offset += chunk.length;
 
       if (accumulatedLength >= totalBytes) {
         complete = true;
@@ -596,14 +848,11 @@ export function createWorkspaceService({ fetchImpl, timeoutMs = 15000 } = {}) {
 
   /**
    * 有界循环分块拉取完整文件字节（专用于安全光栅图片预览）。
-   * 包含首块尺寸核对、严格 offset / decoded 长度 / 安全整数 totalBytes 与版本一致性校验。
-   *
-   * 宿主本地 content-chunk 的 b5 响应没有 version 字段；只有响应实际提供 version 时
-   * 才按稳定 JSON 值比较。没有 version 时，总长相同无法检测同尺寸并发改写。
+   * 包含首块尺寸核对、严格 offset / Content-Range / 实际字节数与版本头一致性校验。
    * 纯预览不是交易快照，不能据此声称文件内容在读取期间稳定。
    *
-   * @param {object} context - { mountId, agentId }
-   * @param {object} params - { subdir, name, maxBytes, maxChunks }
+   * @param {WorkspaceContext} context - { mountId, agentId }
+   * @param {FullBytesOptions} [params]
    */
   async function readFullBytes(
     context,
@@ -637,33 +886,28 @@ export function createWorkspaceService({ fetchImpl, timeoutMs = 15000 } = {}) {
 
       const remaining =
         totalBytes === null ? effectiveMaxBytes - accumulatedLength : totalBytes - offset;
-      // 0 字节文件也允许发一次 maxLength=1，让服务端返回 totalBytes=0 的合法空块。
+      // 0 字节文件也允许发一次 Range: bytes=0-0，由 416 bytes */0 或 200 空响应返回 totalBytes=0。
       const maxLength = Math.min(64 * 1024, Math.max(1, remaining));
-      const chunk = await previewChunk(context, { subdir, name, offset, maxLength });
-      const parsed = parseChunkResponse(chunk, {
-        requestedOffset: offset,
-        maxLength,
-        expectedTotal: totalBytes,
-        expectedVersion,
-        first: totalBytes === null,
-      });
+      const chunk = await fetchRangeChunk(context, { subdir, name, offset, maxLength });
 
       if (totalBytes === null) {
-        totalBytes = parsed.totalBytes;
-        expectedVersion = parsed.version;
+        totalBytes = chunk.totalBytes;
+        expectedVersion = canonicalVersion(chunk.version);
         if (totalBytes > effectiveMaxBytes) {
           return {
             ok: false,
             oversized: true,
             totalBytes,
-            filename: chunk.filename || name,
+            filename: name,
           };
         }
+      } else {
+        assertChunkMatchesBaseline(chunk, totalBytes, expectedVersion);
       }
 
-      byteChunks.push(parsed.bytes);
-      accumulatedLength += parsed.length;
-      offset += parsed.length;
+      byteChunks.push(chunk.bytes);
+      accumulatedLength += chunk.length;
+      offset += chunk.length;
 
       if (accumulatedLength === totalBytes) {
         complete = true;
@@ -695,8 +939,8 @@ export function createWorkspaceService({ fetchImpl, timeoutMs = 15000 } = {}) {
   /**
    * 上传文件列表（保守移动端限制：单文件 <= 10MiB，总 <= 20MiB，<= 10件，禁止空文件）。
    *
-   * @param {object} context - { mountId, agentId }
-   * @param {object} params - { subdir, files: [ { name, contentBase64 } ] }
+   * @param {WorkspaceContext} context - { mountId, agentId }
+   * @param {UploadOptions} [params]
    */
   async function upload(context, { subdir = '', files = [] } = {}) {
     const { mountId, agentId } = validateContext(context);
@@ -706,6 +950,7 @@ export function createWorkspaceService({ fetchImpl, timeoutMs = 15000 } = {}) {
       throw new Error('files_required: files array must not be empty');
     }
     if (files.length > MOBILE_MAX_UPLOAD_FILES_COUNT) {
+      /** @type {WorkspaceServiceError} */
       const err = new Error(`too_many_files: maximum ${MOBILE_MAX_UPLOAD_FILES_COUNT} files allowed`);
       err.code = 'too_many_files';
       throw err;
@@ -719,6 +964,7 @@ export function createWorkspaceService({ fetchImpl, timeoutMs = 15000 } = {}) {
         ? f.contentBase64
         : String(f?.contentBase64 ?? '');
       if (!b64.trim()) {
+        /** @type {WorkspaceServiceError} */
         const err = new Error(`empty_file_not_supported: file "${cleanName}" has empty content`);
         err.code = 'empty_file_not_supported';
         throw err;
@@ -728,6 +974,7 @@ export function createWorkspaceService({ fetchImpl, timeoutMs = 15000 } = {}) {
       try {
         bytes = base64ToUint8Array(b64);
       } catch (cause) {
+        /** @type {WorkspaceServiceError} */
         const err = new Error(
           `invalid_base64: file "${cleanName}" is not standard Base64 (${cause.message})`
         );
@@ -736,12 +983,14 @@ export function createWorkspaceService({ fetchImpl, timeoutMs = 15000 } = {}) {
       }
       const fileBytes = bytes.length;
       if (fileBytes === 0) {
+        /** @type {WorkspaceServiceError} */
         const err = new Error(`empty_file_not_supported: file "${cleanName}" has empty content`);
         err.code = 'empty_file_not_supported';
         throw err;
       }
 
       if (fileBytes > MOBILE_MAX_SINGLE_FILE_BYTES) {
+        /** @type {WorkspaceServiceError} */
         const err = new Error(
           `file_too_large: file "${cleanName}" (${fileBytes} bytes) exceeds 10MiB limit`
         );
@@ -753,6 +1002,7 @@ export function createWorkspaceService({ fetchImpl, timeoutMs = 15000 } = {}) {
     }
 
     if (totalBytes > MOBILE_MAX_TOTAL_UPLOAD_BYTES) {
+      /** @type {WorkspaceServiceError} */
       const err = new Error(
         `total_size_too_large: total upload size (${totalBytes} bytes) exceeds 20MiB limit`
       );
@@ -767,7 +1017,7 @@ export function createWorkspaceService({ fetchImpl, timeoutMs = 15000 } = {}) {
       files: validatedFiles,
     };
 
-    const res = await request('/api/mobile/workspace/upload', {
+    const res = await request('/api/workspace/upload', {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify(payload),
@@ -777,10 +1027,159 @@ export function createWorkspaceService({ fetchImpl, timeoutMs = 15000 } = {}) {
   }
 
   /**
+   * 向宿主工作区动作端点发送 POST 请求并校验业务响应。
+   *
+   * @param {string} action
+   * @param {WorkspaceContext} context
+   * @param {Record<string, unknown>} [bodyFields]
+   * @returns {Promise<{ ok?: boolean, [key: string]: unknown }>}
+   */
+  async function postAction(action, context, bodyFields = {}) {
+    const { mountId, agentId } = validateContext(context);
+    const payload = {
+      action,
+      mountId,
+      ...(agentId ? { agentId } : {}),
+      ...bodyFields,
+    };
+
+    const data = await request('/api/workspace/actions', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(payload),
+    });
+
+    if (data && data.ok === false) {
+      const code =
+        (typeof data.error === 'string' && data.error) ||
+        (typeof data.code === 'string' && data.code) ||
+        `${action}_failed`;
+      /** @type {WorkspaceServiceError} */
+      const err = new Error(code);
+      err.code = code;
+      err.data = data;
+      throw err;
+    }
+
+    return data;
+  }
+
+  /**
+   * 在工作区指定子目录下新建文件夹。
+   *
+   * @param {WorkspaceContext} context - { mountId, agentId }
+   * @param {MkdirOptions} [params]
+   */
+  async function mkdir(context, { subdir = '', name } = {}) {
+    validateContext(context);
+    const cleanSubdir = normalizeSubdir(subdir);
+    const cleanName = validateFileName(name);
+    return postAction('mkdir', context, {
+      subdir: cleanSubdir,
+      name: cleanName,
+    });
+  }
+
+  /**
+   * 在工作区指定子目录下创建或覆写文本文件。
+   *
+   * @param {WorkspaceContext} context - { mountId, agentId }
+   * @param {WriteTextOptions} [params]
+   */
+  async function writeText(context, { subdir = '', name, content = '', expectedVersion } = {}) {
+    validateContext(context);
+    const cleanSubdir = normalizeSubdir(subdir);
+    const cleanName = validateFileName(name);
+    if (typeof content !== 'string') {
+      /** @type {WorkspaceServiceError} */
+      const err = new Error('invalid_content: content must be a string');
+      err.code = 'invalid_content';
+      throw err;
+    }
+    return postAction('writeText', context, {
+      subdir: cleanSubdir,
+      name: cleanName,
+      content,
+      ...(expectedVersion ? { expectedVersion } : {}),
+    });
+  }
+
+  /**
+   * 重命名工作区指定子目录下的文件或文件夹。
+   *
+   * @param {WorkspaceContext} context - { mountId, agentId }
+   * @param {RenameOptions} [params]
+   */
+  async function rename(context, { subdir = '', oldName, newName } = {}) {
+    validateContext(context);
+    const cleanSubdir = normalizeSubdir(subdir);
+    const cleanOld = validateFileName(oldName);
+    const cleanNew = validateFileName(newName);
+    if (cleanOld === cleanNew) {
+      /** @type {WorkspaceServiceError} */
+      const err = new Error('same_name: oldName and newName must be different');
+      err.code = 'same_name';
+      throw err;
+    }
+    return postAction('rename', context, {
+      subdir: cleanSubdir,
+      oldName: cleanOld,
+      newName: cleanNew,
+    });
+  }
+
+  /**
+   * 将工作区文件或文件夹移动到目标子目录。
+   *
+   * @param {WorkspaceContext} context - { mountId, agentId }
+   * @param {MoveOptions} [params]
+   */
+  async function move(context, { subdir = '', name, destSubdir = '' } = {}) {
+    validateContext(context);
+    const cleanSubdir = normalizeSubdir(subdir);
+    const cleanName = validateFileName(name);
+    const cleanDest = normalizeSubdir(destSubdir);
+    if (cleanDest === cleanSubdir) {
+      /** @type {WorkspaceServiceError} */
+      const err = new Error('same_destination: destination subdir is the same as source subdir');
+      err.code = 'same_destination';
+      throw err;
+    }
+    const selfPath = cleanSubdir ? `${cleanSubdir}/${cleanName}` : cleanName;
+    if (cleanDest === selfPath || cleanDest.startsWith(`${selfPath}/`)) {
+      /** @type {WorkspaceServiceError} */
+      const err = new Error('invalid_destination: cannot move a folder into itself or its descendant');
+      err.code = 'invalid_destination';
+      throw err;
+    }
+    return postAction('move', context, {
+      subdir: cleanSubdir,
+      name: cleanName,
+      destSubdir: cleanDest,
+    });
+  }
+
+  /**
+   * 安全删除工作区指定子目录下的文件或文件夹。
+   *
+   * @param {WorkspaceContext} context - { mountId, agentId }
+   * @param {SafeDeleteOptions} [params]
+   */
+  async function safeDelete(context, { subdir = '', name } = {}) {
+    validateContext(context);
+    const cleanSubdir = normalizeSubdir(subdir);
+    const cleanName = validateFileName(name);
+    return postAction('safeDelete', context, {
+      subdir: cleanSubdir,
+      name: cleanName,
+    });
+  }
+
+  /**
    * 生成规范的同源下载 URL。
    *
-   * @param {object} context - { mountId, agentId }
-   * @param {object} params - { subdir, name }
+   * @param {WorkspaceContext} context - { mountId, agentId }
+   * @param {DownloadOptions} [params]
    */
   function downloadUrl(context, { subdir = '', name } = {}) {
     const { mountId, agentId } = validateContext(context);
@@ -794,16 +1193,24 @@ export function createWorkspaceService({ fetchImpl, timeoutMs = 15000 } = {}) {
     q.set('name', cleanName);
 
     const queryString = q.toString().replace(/\+/g, '%20');
+    // 已装机 Android 壳（0.9.18 MainActivity.isWorkspaceContentUrl）仅放行
+    // /api/mobile/workspace/content；网关在本地认证模式下会将其透明改写为 /api/workspace/content。
     return `/api/mobile/workspace/content?${queryString}`;
   }
 
   return {
     listRoots,
     list,
+    search,
     previewChunk,
     readTextPreview,
     readFullBytes,
     upload,
+    mkdir,
+    writeText,
+    rename,
+    move,
+    safeDelete,
     downloadUrl,
   };
 }

@@ -38,8 +38,11 @@ function isProcessAlive(pid) {
   try {
     process.kill(pid, 0);
     return true;
-  } catch {
-    return false;
+  } catch (err) {
+    // 只有 ESRCH 才是“没有这个进程”。EPERM 是“进程在、但我没权限碰它”——
+    // Windows 上对一个完整性级别更高的进程（例如管理员启的宿主）就是这样，
+    // 把它当成“已死”会让 owner 代办直接回 503 stale_pid。
+    return Boolean(err && err.code === 'EPERM');
   }
 }
 

@@ -68,6 +68,14 @@ const SNIPPET_EXTRA_PAGES = 2;
 /** 标题命中、正文里确实找不到锚点时的可见提示（第 3 条）。 */
 const TITLE_TOP_HINT = '标题命中，已到会话开头';
 
+/**
+ * 定位进行中的状态文案。
+ *
+ * 宿主拉一页历史 7.5–8.4 秒，整次定位常常沉默 10–45 秒。下面那些 hint 都是「结束之后」才说的话，
+ * 用户在这几十秒里看到的全是「点了没反应」——所以这里需要一条从开始挂到结束的状态。
+ */
+const PROGRESS_TEXT = '正在往前翻历史…';
+
 /** 正文命中、翻完了也没锚到时的提示。静默失败看起来就是「搜索没生效」。 */
 const CONTENT_MISS_HINT = '没找到包含这段内容的轮次';
 
@@ -338,6 +346,9 @@ function findTurnIn(container, query) {
  * @param {number} [options.maxPageCap=12] 翻页预算的硬上限（按会话体量估出来的预算不超过它）
  * @param {number} [options.pageSize=50] 宿主历史每页条数（估算翻页预算用）
  * @param {(text: string) => void} [options.showHint] 定位结束时的用户可见提示（title 命中退到顶部时用）
+ * @param {(text: string|null) => void} [options.onProgress]
+ *        进行中的状态：定位开始时收到一次非空文案，任何结束路径（找到 / 超时 / 预算用完 / 取消 /
+ *        出错）都会收到 null 表示清除。本模块不建 UI，谁接谁负责画和收。
  * @param {number} [options.timeoutMs] 整次定位的截止时间；0 / 负数表示不设截止；
  *   不传则按会话规模自动算（小会话 12 秒，大会话正文命中按 PAGE_COST_MS × 页数放宽，上限 45 秒）
  * @param {number} [options.highlightMs=1600] 高亮停留多久
@@ -374,6 +385,7 @@ export function createSearchJump({
   maxPageCap = DEFAULT_PAGE_CAP,
   pageSize: pageSizeOption = DEFAULT_PAGE_SIZE,
   showHint = null,
+  onProgress = null,
   timeoutMs,
   highlightMs = DEFAULT_HIGHLIGHT_MS,
   now = () => Date.now(),
@@ -523,6 +535,8 @@ export function createSearchJump({
       deadline: budget === Infinity ? Infinity : now() + budget,
       timer: null,
       onAbort: null,
+      /** 这次定位是否已经把进度状态挂上去了（endProgress 只清一次）。 */
+      progress: false,
     };
 
     if (budget !== Infinity) {
@@ -570,8 +584,35 @@ export function createSearchJump({
     }
   }
 
+  /**
+   * 挂上／清掉「进行中」状态。null 表示清除。
+   * 和 showHint 同一个立场：进度只是增强，回调抛错不能把定位的结论带崩。
+   */
+  function progress(text) {
+    if (typeof onProgress !== 'function') return;
+    try {
+      onProgress(text);
+    } catch (err) {
+      // 同上：状态条画不出来也不能让定位停在这
+    }
+  }
+
+  /**
+   * 收掉这次定位的进度状态。
+   *
+   * 每个出口都从这里走，避免「找到就不清」「超时就忘了清」这类漏。
+   * token 不对说明这次已经被新的顶掉了：屏幕上的状态属于新那一次，不能替别人清。
+   */
+  function endProgress(my) {
+    if (!my || !my.progress) return;
+    my.progress = false;
+    if (my.token !== seq) return;
+    progress(null);
+  }
+
   /** 把一次定位收尾，返回给调用方的结果。 */
   function settle(my, res) {
+    endProgress(my);
     if (my.timer !== null) {
       try {
         clearT(my.timer);
@@ -655,6 +696,8 @@ export function createSearchJump({
    * @param {number} pagesLoaded
    */
   function settleMiss(my, plan, box, reason, pagesLoaded, hint = CONTENT_MISS_HINT) {
+    // 状态条先收：结束提示是这一轮真正要对用户说的话，不能被「还在翻」盖在上面。
+    endProgress(my);
     // 超时本身就是「已停」状态，但这一条恰恰要出声：不能因为 run 停了就把提示吐掉。
     if (isStale(my) && reason !== 'timeout') return settle(my, result(staleReason(my), pagesLoaded));
 
@@ -785,6 +828,9 @@ export function createSearchJump({
 
     const my = createRun(seq, signal, timeoutForPlan(plan, messageCount));
     run = my;
+    // 状态条从这一刻挂到结束：真机上这段时间什么都没发生是用户最直接的「搜索坏了」的证据。
+    my.progress = true;
+    progress(PROGRESS_TEXT);
     return runLoop(my, plan);
   }
 
@@ -795,6 +841,11 @@ export function createSearchJump({
     if (my) killRun(my);
     seq += 1;
     run = null;      // isLocating() 立刻变 false，不等在途的 promise 收尾
+    // 用户已经按了关/点了别的：状态条立刻收，不等在途那次走到 settle（token 已经变了）。
+    if (my && my.progress) {
+      my.progress = false;
+      progress(null);
+    }
     clearHighlight();
   }
 
@@ -808,6 +859,10 @@ export function createSearchJump({
     if (my) killRun(my);
     seq += 1;
     run = null;
+    if (my && my.progress) {
+      my.progress = false;
+      progress(null);
+    }
     // 先把我们加的 class 摘掉（此刻 disposed 还是 false，允许这最后一次清理），
     // 之后再有任何回调都不写 DOM。
     clearHighlight();

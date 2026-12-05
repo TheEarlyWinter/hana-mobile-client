@@ -1,4 +1,4 @@
-# ---------------------------------------------------------------------
+﻿# ---------------------------------------------------------------------
 # 网关状态快照（只读）：模式、监听地址、PID、手机该填的地址。
 #
 # 进程身份只认 process-identity.ps1 的受控判定：
@@ -14,7 +14,10 @@
 
 param(
   [string]$Mode = '',
-  [int]$Port = 0
+  [int]$Port = 0,
+  [string]$CertFile = '',
+  [int]$CertWarnDays = 30,
+  [switch]$NoCertCheck
 )
 
 $ErrorActionPreference = 'Stop'
@@ -32,6 +35,46 @@ function Fail([string]$message) {
 
 if ($Port -ne 0 -and ($Port -lt 1 -or $Port -gt 65535)) {
   Fail "端口非法：$Port"
+}
+if ($CertWarnDays -lt 1) {
+  Fail "证书预警天数非法：$CertWarnDays（必须 >= 1）"
+}
+
+function Get-TlsCertExpiryInfo([string]$Path, [int]$WarnDays) {
+  $cert = $null
+  try {
+    $cert = [System.Security.Cryptography.X509Certificates.X509Certificate2]::new($Path)
+    $notAfterUtc = $cert.NotAfter.ToUniversalTime()
+    $daysLeft = [int][math]::Floor(($notAfterUtc - [DateTime]::UtcNow).TotalDays)
+    $expiryDate = $notAfterUtc.ToString('yyyy-MM-dd')
+    if ($daysLeft -lt 0) {
+      return [pscustomobject]@{
+        Status = 'expired'
+        Line = "[过期] 已过期 $([math]::Abs($daysLeft)) 天（到期日 $expiryDate）"
+        Note = "公网证书已过期（$expiryDate），请按 docs/ops-current-link.md 续签并重载 VPS Nginx。"
+      }
+    }
+    if ($daysLeft -le $WarnDays) {
+      return [pscustomobject]@{
+        Status = 'warn'
+        Line = "[即将到期] 剩余 $daysLeft 天（到期日 $expiryDate，阈值 ${WarnDays} 天）"
+        Note = "公网证书将在 $daysLeft 天后过期（$expiryDate），请尽快按 docs/ops-current-link.md 续签并重载 VPS Nginx。"
+      }
+    }
+    return [pscustomobject]@{
+      Status = 'ok'
+      Line = "正常（剩余 $daysLeft 天，到期日 $expiryDate）"
+      Note = ''
+    }
+  } catch {
+    return [pscustomobject]@{
+      Status = 'error'
+      Line = '[异常] 无法解析证书文件'
+      Note = '公网证书文件无法解析，请核对证书路径与 PEM 格式。'
+    }
+  } finally {
+    if ($null -ne $cert) { $cert.Dispose() }
+  }
 }
 
 $modeOverride = ''
@@ -304,6 +347,28 @@ foreach ($line in $phoneLines) {
     "               $line"
   }
 }
+
+if (-not $NoCertCheck) {
+  $explicitCert = "$CertFile".Trim()
+  if ($explicitCert) {
+    if (Test-Path -LiteralPath $explicitCert -PathType Leaf) {
+      $certInfo = Get-TlsCertExpiryInfo -Path $explicitCert -WarnDays $CertWarnDays
+      "  公网证书   : $($certInfo.Line)"
+      if ($certInfo.Note) { $notes.Add($certInfo.Note) }
+    } else {
+      '  公网证书   : [异常] 找不到指定证书文件'
+      $notes.Add('未找到指定的公网证书文件，请检查 -CertFile 路径。')
+    }
+  } else {
+    $defaultCert = if ($env:USERPROFILE) { Join-Path $env:USERPROFILE 'hana-tunnel\hana-ip-ca\cert.pem' } else { '' }
+    if ($defaultCert -and (Test-Path -LiteralPath $defaultCert -PathType Leaf)) {
+      $certInfo = Get-TlsCertExpiryInfo -Path $defaultCert -WarnDays $CertWarnDays
+      "  公网证书   : $($certInfo.Line)"
+      if ($certInfo.Note) { $notes.Add($certInfo.Note) }
+    }
+  }
+}
+
 foreach ($note in $notes) { "  提示       : $note" }
 
 "  日志       : $logPath（控制台流，只剩启动与崩溃）"

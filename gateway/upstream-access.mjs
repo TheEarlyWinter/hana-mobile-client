@@ -6,7 +6,8 @@
  */
 
 import http from 'node:http';
-import { UPSTREAM } from './config.mjs';
+import { HANA_HOME, UPSTREAM } from './config.mjs';
+import { loadLocalOwner } from './local-owner.mjs';
 import { sanitizeUpstreamHeaders } from './security-policy.mjs';
 
 /** 网关托管的卡片/会话文件不公开：每个请求都拿 Cookie 去问上游登录态。 */
@@ -15,22 +16,52 @@ const AUTH_TIMEOUT_MS = 5_000;
 /** 认证响应只应是几百字节的会话快照；超限直接销毁，不解析也不缓存。 */
 const AUTH_RESPONSE_MAX_BYTES = 64 * 1024;
 
-/** 转发到上游前的头：客户端凭据/伪造转发头先剥掉，Host 覆盖成上游地址。 */
-export function upstreamHeaders(headers) {
+let activeLocalAuth = null;
+
+/** 启用网关自管本地认证；传入 null 退回上游 Cookie 鉴权。 */
+export function configureLocalAuth(localAuthInstance) {
+  activeLocalAuth = localAuthInstance || null;
+}
+
+export function isLocalAuthEnabled() {
+  return activeLocalAuth !== null;
+}
+
+/** 读取本机 server-info.json 中的 loopback_token（每次现读，跟随宿主轮换）。 */
+export function resolveLocalUpstreamBearer({ hanaHome = HANA_HOME, upstreamHost = UPSTREAM.host, upstreamPort = UPSTREAM.port } = {}) {
+  return loadLocalOwner({ hanaHome, upstreamHost, upstreamPort });
+}
+
+/**
+ * 转发到上游前的头：客户端凭据/伪造转发头先剥掉，Host 覆盖成上游地址；
+ * 本地认证模式下额外剥除手机 Cookie（可选 Origin/Referer）并注入 loopback bearer。
+ */
+export function upstreamHeaders(headers, { bearerToken = null, stripCookie = false, stripOrigin = false } = {}) {
   const out = sanitizeUpstreamHeaders(headers);
   out.host = `${UPSTREAM.host}:${UPSTREAM.port}`;
+  if (stripCookie || bearerToken) delete out.cookie;
+  if (stripOrigin) {
+    delete out.origin;
+    delete out.referer;
+  }
+  if (bearerToken) out.authorization = `Bearer ${bearerToken}`;
   return out;
 }
 
 /**
- * 读取类资源（/gw/card、/gw/file）的鉴权：转发客户端的 Cookie 问上游
- * `/api/web-auth/session`，只有上游明确返回 authenticated === true 才放行。
+ * 读取类资源（/gw/card、/gw/file）的鉴权：
+ *   - 若启用了网关自管本地认证，则直接验证本地会话 Cookie；
+ *   - 否则转发客户端 Cookie 问上游 `/api/web-auth/session`。
  * 不看来源地址——回环连接不代表已登录（桌面端自己也走回环）。
  *
  * signal 可选：HTTP 新建会话用它在客户端断开时取消还在等待的鉴权。
  * 不传时行为与原来完全一致；取消只表示“这次检查不再需要”，绝不等于已认证。
  */
 export async function checkReadAuth(req, { signal } = {}) {
+  if (activeLocalAuth) {
+    if (signal?.aborted) return { ok: false, status: 503, reason: 'auth_cancelled' };
+    return activeLocalAuth.authenticateRequest(req);
+  }
   const cookie = req.headers.cookie;
   if (!cookie) return { ok: false, status: 401, reason: 'unauthenticated' };
   if (signal?.aborted) return { ok: false, status: 503, reason: 'auth_cancelled' };

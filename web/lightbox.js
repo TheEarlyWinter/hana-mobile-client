@@ -7,7 +7,9 @@
  *  - 双指捏合缩放（1x–4x）、双击在 1x / 2x 之间切换；放大时拖动是平移，边界夹住；
  *  - 未放大时横向拖动超过屏宽 15% 才翻页；下滑超过同样阈值关闭；
  *  - 不拖动的一次点按关闭（留 220ms 给双击判定）；Esc 关闭，←/→ 切换；
- *  - 切换图片即复原缩放与平移（不记忆每张的状态），简单可预期。
+ *  - 切换图片即复原缩放与平移（不记忆每张的状态），简单可预期；
+ *  - 注入了 saveImage 时，顶栏多一个「保存到相册」胶囊按钮：点击期间显示「保存中…」并禁用，
+ *    避免连点把同一张图存两遍。怎么存（dataURL、桥、提示）不归这里管，本模块只调回调。
  *
  * 不管什么：
  *  - 不碰 style.css / app.js / index.html / chat-renderer.js：类名统一 lightbox- 前缀，
@@ -43,6 +45,8 @@ const DOUBLE_TAP_SLOP_PX = 40;
 const TAP_CLOSE_MS = 220;
 /** 拖到首/末张还不能翻页时，跟手的阻尼（0.35 = 拖 100px 只动 35px）。 */
 const EDGE_DAMP = 0.35;
+/** 保存按钮的常态文案；「保存中…」是它的等待态（见 setSaving）。 */
+const SAVE_LABEL = '保存到相册';
 
 const EPS = 1e-6;
 
@@ -136,6 +140,9 @@ function setAttrs(node, attrs) {
  * @param {{setTimeout: Function, clearTimeout: Function}} [options.timers] 单击关闭的延迟定时器
  * @param {() => number} [options.now] 时间源（双击判定）
  * @param {number} [options.threshold] 覆盖默认的拖动阈值（px）
+ * @param {((item: {src: string, alt: string}) => Promise<unknown>|unknown)|null} [options.saveImage]
+ *   存进相册的执行体（装配层注入，通常来自 web/image-save.js）。不注入就不画保存按钮：
+ *   按钮能不能用是装配层的判断，看图器不猜——它只管「有回调就画钮、点了就叫回调」。
  * @returns {{open: Function, close: Function, isOpen: Function, next: Function, prev: Function, getState: Function}}
  */
 export function createLightbox({
@@ -147,6 +154,7 @@ export function createLightbox({
   timers = globalThis,
   now = () => Date.now(),
   threshold = null,
+  saveImage = null,
 } = {}) {
   if (!doc || typeof doc.createElement !== 'function') {
     throw new TypeError('createLightbox 需要一个能 createElement 的 document');
@@ -164,6 +172,8 @@ export function createLightbox({
     scale: MIN_SCALE,
     panX: 0,
     panY: 0,
+    /** 正在存的那一张。只用来开关按钮状态，不参与任何手势判定。 */
+    saving: false,
   };
 
   let root = null;
@@ -173,6 +183,7 @@ export function createLightbox({
   let prevBtn = null;
   let nextBtn = null;
   let closeBtn = null;
+  let saveBtn = null;
   let images = [];
 
   /** 当前按在屏上的手指：pointerId → { id, x, y }。 */
@@ -649,7 +660,16 @@ export function createLightbox({
     setAttrs(counter, { 'aria-live': 'polite' });
     closeBtn = makeButton('lightbox-btn lightbox-close', '关闭', '×');
     bar.appendChild(counter);
-    bar.appendChild(closeBtn);
+    // 右侧两个按钮包一层：顶栏是 space-between，不包的话保存和关闭会被拆到两头，
+    // 右边空白到中间那一段会变成「看着像按钮、点了却关掉了」的陷阱区
+    const actions = doc.createElement('div');
+    actions.className = 'lightbox-actions';
+    if (typeof saveImage === 'function') {
+      saveBtn = makeButton('lightbox-btn lightbox-save', SAVE_LABEL, SAVE_LABEL);
+      actions.appendChild(saveBtn);
+    }
+    actions.appendChild(closeBtn);
+    bar.appendChild(actions);
     root.appendChild(bar);
   }
 
@@ -661,6 +681,7 @@ export function createLightbox({
     if (prevBtn) prevBtn.addEventListener('click', onPrevClick);
     if (nextBtn) nextBtn.addEventListener('click', onNextClick);
     if (closeBtn) closeBtn.addEventListener('click', onCloseClick);
+    if (saveBtn) saveBtn.addEventListener('click', onSaveClick);
     if (keyHost && typeof keyHost.addEventListener === 'function') {
       keyHost.addEventListener('keydown', onKeyDown);
     }
@@ -677,6 +698,7 @@ export function createLightbox({
     if (prevBtn) prevBtn.removeEventListener('click', onPrevClick);
     if (nextBtn) nextBtn.removeEventListener('click', onNextClick);
     if (closeBtn) closeBtn.removeEventListener('click', onCloseClick);
+    if (saveBtn) saveBtn.removeEventListener('click', onSaveClick);
     if (keyHost && typeof keyHost.removeEventListener === 'function') {
       keyHost.removeEventListener('keydown', onKeyDown);
     }
@@ -698,6 +720,37 @@ export function createLightbox({
     close();
   }
 
+  /* --------------------------- 存进相册 --------------------------- */
+
+  /**
+   * 按钮的两种状态：普通、「保存中…」。
+   *
+   * 为何要禁用：壳那边一次存图要解码 + 写盘，几 MB 的图在手机上明显有延迟；
+   * 不禁用的话连点几下就会往相册里存好几张同一张图。
+   */
+  function setSaving(on) {
+    state.saving = Boolean(on);
+    if (!saveBtn) return;   // 存的过程中被关掉了：DOM 已经拆了，没有什么可恢复
+    saveBtn.disabled = state.saving;
+    saveBtn.textContent = state.saving ? '保存中…' : SAVE_LABEL;
+  }
+
+  async function onSaveClick(event) {
+    if (event && typeof event.stopPropagation === 'function') event.stopPropagation();
+    if (!state.open || state.saving) return;
+    if (typeof saveImage !== 'function') return;
+    const item = state.items[state.index];
+    if (!item) return;
+    setSaving(true);
+    try {
+      await saveImage({ src: item.src, alt: item.alt });
+    } catch {
+      // 注入方自己的异常不该把看图页弄坏：按钮复位，用户还能再点一次
+    } finally {
+      setSaving(false);
+    }
+  }
+
   /* --------------------------- 生命周期 --------------------------- */
 
   function teardown(notify) {
@@ -711,6 +764,7 @@ export function createLightbox({
     prevBtn = null;
     nextBtn = null;
     closeBtn = null;
+    saveBtn = null;
     images = [];
     pointers = new Map();
     gesture = null;
@@ -723,6 +777,8 @@ export function createLightbox({
     state.scale = MIN_SCALE;
     state.panX = 0;
     state.panY = 0;
+    // 存图不跟着重开：一次点击对应一次存，重开另一组图没有理由继承「保存中…」
+    state.saving = false;
 
     if (wasOpen && notify && typeof onClose === 'function') onClose();
   }
@@ -780,6 +836,7 @@ export function createLightbox({
       scale: state.scale,
       panX: state.panX,
       panY: state.panY,
+      saving: state.saving,
     };
   }
 

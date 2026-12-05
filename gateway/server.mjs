@@ -18,19 +18,33 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { ensureWebBundle } from './web-build.mjs';
 import {
+  isAllowedMobileApiRoute,
   isAllowedOrigin,
   isCreateSessionPath,
   isEncodedAliasOfProtectedPath,
+  isLoopbackHost,
   isOwnerSessionCreatePath,
+  isWebAuthPath,
   isWriteMethod,
   OWNER_SESSION_CREATE_PATH,
 } from './security-policy.mjs';
+import { createLocalAuth } from './local-auth.mjs';
 import { isEligibleOwnerPrincipal, isOwnerPrincipalCandidate, loadLocalOwner } from './local-owner.mjs';
-import { checkReadAuth, denyRead, upstreamHeaders } from './upstream-access.mjs';
+import {
+  checkReadAuth,
+  configureLocalAuth,
+  denyRead,
+  isLocalAuthEnabled,
+  resolveLocalUpstreamBearer,
+  upstreamHeaders,
+} from './upstream-access.mjs';
 import { createAvatarPack, isAvatarPackPath, upstreamPathForAvatarId } from './avatar-pack.mjs';
 import { createAvatarCache } from './avatar-cache.mjs';
 import { createSessionDigest, SESSION_DIGEST_PATH } from './session-digest.mjs';
-import { CARD_RUNTIME_PATH, denyCardRuntime, serveCard, serveSharedCardRuntime } from './card-host.mjs';
+import { createTurnState, TURN_STATE_PATH } from './turn-state.mjs';
+import { createFileUpload, FILE_UPLOAD_PATH } from './file-upload.mjs';
+import { CARD_RUNTIME_PATH, denyCardRuntime, revokeCardTokens, serveCard, serveSharedCardRuntime } from './card-host.mjs';
+import { revokeCardPackageTokens, serveCardPackage } from './card-package-host.mjs';
 import { serveFeedCard } from './feed-card-host.mjs';
 import { serveSessionFile } from './session-files.mjs';
 import { serveStatic } from './static-files.mjs';
@@ -38,10 +52,16 @@ import { createWebsocketProxy } from './websocket-proxy.mjs';
 import { createHttpProxy } from './http-proxy.mjs';
 import { createTailCache } from './tail-cache.mjs';
 import { createTailServe } from './tail-serve.mjs';
+import { createDeskActivityProxy } from './desk-activity-proxy.mjs';
+import { createWorkspaceSearch } from './workspace-search.mjs';
+import { createSessionStat } from './file-utils.mjs';
 import { createLogger } from './logger.mjs';
 import {
   ALLOWED_ORIGINS,
+  AUTH_FILE,
+  AUTH_MODE,
   EXTERNAL_HTTPS,
+  EXTERNAL_SCHEME,
   GATEWAY_SCHEME,
   HANA_HOME,
   LISTEN,
@@ -51,11 +71,47 @@ import {
   LOG_MAX_BYTES,
   LOG_WS,
   LOG_WS_BODY,
+  SESSION_FILE,
+  SESSION_TTL_MS,
   TLS_OPTIONS,
   UPSTREAM,
   WEB_ROOT,
   startupError,
 } from './config.mjs';
+
+const localAuth = (() => {
+  if (AUTH_MODE !== 'local') {
+    configureLocalAuth(null);
+    return null;
+  }
+  try {
+    const auth = createLocalAuth({
+      authFile: AUTH_FILE,
+      sessionFile: SESSION_FILE,
+      sessionTtlMs: SESSION_TTL_MS,
+      secureCookie: EXTERNAL_SCHEME === 'https',
+      getOwnerInfo: () =>
+        loadLocalOwner({
+          hanaHome: HANA_HOME,
+          upstreamHost: UPSTREAM.host,
+          upstreamPort: UPSTREAM.port,
+        }),
+      onLogout: () => {
+    revokeCardTokens();
+    // 卡片包令牌与 /gw/card 的令牌同一生命周期：登出即全部失效
+    revokeCardPackageTokens();
+  },
+    });
+    configureLocalAuth(auth);
+    return auth;
+  } catch (err) {
+    startupError(`failed to initialize local auth: ${err?.message || err}`);
+    return null;
+  }
+})();
+
+/** 关闭窗口：SIGINT/SIGTERM 之后最多等这么久，到点强制断开所有连接退出。 */
+const SHUTDOWN_TIMEOUT_MS = 2_500;
 
 /** 结构化日志：gateway/logs/*.jsonl，单文件 5MB 滚一段、只留 5 份；HANA_GATEWAY_LOG=off 时整体关闭。 */
 const logger = LOG_ENABLED
@@ -124,6 +180,16 @@ function denyEncodedPath(res) {
   res.end(JSON.stringify({ error: 'encoded_path_not_allowed' }));
 }
 
+function denyApiRoute(res) {
+  res.writeHead(403, {
+    'content-type': 'application/json; charset=utf-8',
+    'cache-control': 'no-store',
+    'referrer-policy': 'no-referrer',
+    'x-content-type-options': 'nosniff',
+  });
+  res.end(JSON.stringify({ error: 'api_route_not_allowed' }));
+}
+
 /* HTTP 反向代理（含强制下载、hop-by-hop 清理）已拆到 http-proxy.mjs。 */
 
 /**
@@ -145,6 +211,10 @@ const tailCache = tailCacheEnabled
 const tailServe = tailCache
   ? createTailServe({
     cache: tailCache,
+    // 命中快照时不会打上游，反代那道鉴权也就不会发生：命中前自己问一次登录态。
+    checkAuth: checkReadAuth,
+    // 桌面端直接追加 .jsonl 时不经过移动网关，用 stat 兜底识别磁盘前进。
+    statSession: createSessionStat({ rootDir: HANA_HOME }),
     log: (line) => {
       if (typeof logger?.log === 'function') logger.log({ level: 'warn', msg: line });
       else console.warn(line);
@@ -169,9 +239,6 @@ const { proxyHttp } = createHttpProxy({
     }
     : null,
 });
-
-/* 头像聚合：网关自己的端点（自己验身份），不是反代。 */
-const avatarPack = createAvatarPack();
 
 /* ------------------------------------------------------------------ */
 /* 头像缩放缓存：原图 1.4~2.3MB 的 PNG → 几十 KB 的 WebP               */
@@ -201,12 +268,26 @@ function fetchUpstreamAvatar({ id, cookie, userAgent }) {
       resolve(value);
     };
 
-    const headers = upstreamHeaders({
-      cookie,
-      accept: 'image/*',
-      connection: 'close',
-      ...(userAgent ? { 'user-agent': userAgent } : {}),
-    });
+    const localAuthMode = isLocalAuthEnabled();
+    let bearerToken = null;
+    if (localAuthMode) {
+      const owner = resolveLocalUpstreamBearer();
+      if (!owner?.ok || !owner.token) {
+        finish({ ok: false, reason: 'owner_unavailable' });
+        return;
+      }
+      bearerToken = owner.token;
+    }
+
+    const headers = upstreamHeaders(
+      {
+        cookie,
+        accept: 'image/*',
+        connection: 'close',
+        ...(userAgent ? { 'user-agent': userAgent } : {}),
+      },
+      localAuthMode ? { bearerToken, stripCookie: true, stripOrigin: true } : undefined,
+    );
 
     let avatarReq;
     try {
@@ -274,13 +355,35 @@ const avatarCache = createAvatarCache({
   },
 });
 
+/* 头像聚合：网关自己的端点（自己验身份），不是反代。
+ * 取图优先走上面那份缩放缓存的产物：聚合端点是直连上游的，只有 1.4~2.3MB 的原图，
+ * 对它 128KB 的单张上限恒超限，等于这个功能一直空转。scaledAvatar 是进程内调用
+ * （不重复鉴权、不重复回源，缓存命中时零上游请求），拿不到才退回 pack 自己的直连。 */
+const avatarPack = createAvatarPack({
+  scaledAvatar: (id, ctx) => avatarCache.scaledAvatar(id, ctx),
+});
+
 /* 会话摘要：同样是网关自己的端点，手机回前台时问一句「谁跑完了」。 */
 const sessionDigest = createSessionDigest();
 
-/** 摘要路径判定：URL 解析失败就当不匹配（不把异常抛进请求主流程）。 */
-function matchesDigestPath(rawUrl) {
+/* 回合状态：手机壳在 WebView 被冻结时靠它判断「这一轮到底完了没有」。
+ * 状态由 WS 帧喂进来（见下面 createWebsocketProxy 的 onSessionFrame），这里只管造一份。 */
+const turnState = createTurnState();
+
+/* 大文件二进制中转上传：绕开 /api/upload-blob 的 9 MiB base64 限制，上限 50 MiB。 */
+const fileUpload = createFileUpload({
+  upstreamHost: UPSTREAM.host,
+  upstreamPort: UPSTREAM.port,
+  hanaHome: HANA_HOME,
+});
+
+/**
+ * 网关自有端点（/gw/*）的路径匹配：URL 解不开就当不匹配，
+ * 不把异常抛进请求主流程。HTTP 与 WS 是两条链，这个只看 pathname。
+ */
+function matchesPath(rawUrl, path) {
   try {
-    return new URL(rawUrl, 'http://localhost').pathname === SESSION_DIGEST_PATH;
+    return new URL(rawUrl, 'http://localhost').pathname === path;
   } catch {
     return false;
   }
@@ -321,7 +424,7 @@ function isJsonContentType(value) {
  * 所以白名单只允许 agentId / namespace / cwd 三个键，其余一律拒绝——
  * 仍然不让手机端把任意字段（例如服务端管理的 codeWorktree）塞进创建请求。
  */
-const OWNER_ALLOWED_KEYS = new Set(['agentId', 'namespace', 'cwd', 'thinkingLevel']);
+const OWNER_ALLOWED_KEYS = new Set(['agentId', 'namespace', 'cwd', 'thinkingLevel', 'memoryEnabled']);
 const OWNER_NAMESPACES = new Set(['home', 'code']);
 const OWNER_CWD_MAX_LENGTH = 4096;
 /** 思考档位只校验形状：真实可选值随模型/Agent 变（实测 /api/session-thinking-level 给的是 off/medium/high/max），
@@ -373,6 +476,14 @@ function parseOwnerBody(raw) {
       return { ok: false, status: 400, error: 'invalid_request' };
     }
     body.thinkingLevel = thinkingLevel;
+  }
+
+  if ('memoryEnabled' in parsed) {
+    const { memoryEnabled } = parsed;
+    if (typeof memoryEnabled !== 'boolean') {
+      return { ok: false, status: 400, error: 'invalid_request' };
+    }
+    body.memoryEnabled = memoryEnabled;
   }
 
   if ('cwd' in parsed) {
@@ -632,10 +743,33 @@ async function maybeProxyOwnerSession(req, res, principal, createClient = null) 
 
 /* WebSocket、卡片托管、会话文件与静态托管已拆到各自模块，这里只管路由与启动。 */
 
+const maybeProxyDeskActivity = createDeskActivityProxy({
+  hanaHome: HANA_HOME,
+  upstreamHost: UPSTREAM.host,
+  upstreamPort: UPSTREAM.port,
+});
+
+const workspaceSearch =
+  localAuth && isLoopbackHost(UPSTREAM.host)
+    ? createWorkspaceSearch({
+        hanaHome: HANA_HOME,
+        upstreamHost: UPSTREAM.host,
+        upstreamPort: UPSTREAM.port,
+      })
+    : null;
+
 const { proxyUpgrade } = createWebsocketProxy({
   isAllowedGatewayOrigin,
   log: logger ? (entry) => logger.log(entry) : null,
   frameLog: wsFrameLogger ? (entry) => wsFrameLogger.log(entry) : null,
+  // 尾部快照失效：ws 帧里一出现「这个会话有新轮次」（含助手回复已落库的那个终态帧），
+  // 就把它的快照作废。不作废的话，用户从列表再点开同一会话（open 不带 `_nc`）会拿到
+  // 最多十分钟前的首屏——“少一条回复”，要再开一次才对齐。
+  // 帧里只有会话坐标（sessionId / sessionPath），作废就靠 tail-cache 存在 entry 里的那份。
+  onSessionActivity: tailServe ? (session) => { tailServe.invalidateSession(session); } : null,
+  // 回合状态：帧里的「起 / 止」各记一笔，壳查 /gw/turn-state 时读它。
+  // 类型语义（哪种帧算起、算止）全在 turn-state 里，代理只负责把帧边界算对。
+  onSessionFrame: (frame) => { turnState.note(frame); },
 });
 
 async function handleRequest(req, res) {
@@ -656,6 +790,12 @@ async function handleRequest(req, res) {
   if (isWriteMethod(req.method) && !isAllowedGatewayOrigin(req)) {
     req.resume();
     denyOrigin(res);
+    return;
+  }
+
+  // 本地认证模式下由网关直接接管 /api/web-auth/{session,login,logout}。
+  if (localAuth && isWebAuthPath(url)) {
+    await localAuth.handleRequest(req, res);
     return;
   }
 
@@ -700,12 +840,29 @@ async function handleRequest(req, res) {
     return;
   }
 
+  if (url.startsWith('/gw/card-pkg/')) {
+    const pathname = new URL(url, 'http://localhost').pathname;
+    serveCardPackage(req, res, pathname).catch((err) => {
+      res.gatewayError = err;
+      if (res.headersSent) {
+        res.destroy(err);
+        return;
+      }
+      res.writeHead(500, { 'content-type': 'text/plain; charset=utf-8' }).end('card package error');
+    });
+    return;
+  }
   if (url.startsWith('/gw/card/')) {
     const pathname = new URL(url, 'http://localhost').pathname;
     serveCard(req, res, pathname).catch((err) => {
       res.gatewayError = err;
-      if (!res.headersSent) res.writeHead(500, { 'content-type': 'text/plain; charset=utf-8' });
-      res.end(`card error: ${err?.message || err}`);
+      // 头已经发出去（卡片正文/帧正在流式写）：再 end 一段错误文本等于把正文拼坏，只能断开。
+      // 两种情况都不把 err.message 放进响应体——它是宿主绝对路径，跟 /shared/ 保持同一套约定。
+      if (res.headersSent) {
+        res.destroy(err);
+        return;
+      }
+      res.writeHead(500, { 'content-type': 'text/plain; charset=utf-8' }).end('card error');
     });
     return;
   }
@@ -713,8 +870,11 @@ async function handleRequest(req, res) {
     const pathname = new URL(url, 'http://localhost').pathname;
     serveFeedCard(req, res, pathname).catch((err) => {
       res.gatewayError = err;
-      if (!res.headersSent) res.writeHead(500, { 'content-type': 'text/plain; charset=utf-8' });
-      res.end(`feed card error: ${err?.message || err}`);
+      if (res.headersSent) {
+        res.destroy(err);
+        return;
+      }
+      res.writeHead(500, { 'content-type': 'text/plain; charset=utf-8' }).end('feed card error');
     });
     return;
   }
@@ -722,8 +882,11 @@ async function handleRequest(req, res) {
     const pathname = new URL(url, 'http://localhost').pathname;
     serveSessionFile(req, res, pathname).catch((err) => {
       res.gatewayError = err;
-      if (!res.headersSent) res.writeHead(500, { 'content-type': 'text/plain; charset=utf-8' });
-      res.end(`file error: ${err?.message || err}`);
+      if (res.headersSent) {
+        res.destroy(err);
+        return;
+      }
+      res.writeHead(500, { 'content-type': 'text/plain; charset=utf-8' }).end('file error');
     });
     return;
   }
@@ -735,8 +898,19 @@ async function handleRequest(req, res) {
   }
   // 会话摘要：手机回前台时问一句「离开期间哪些会话跑完了」。
   // 与头像聚合一样必须放在 isApiPath 之前，否则会被整体反代给上游（宿主没有这个路由）。
-  if (req.method === 'GET' && matchesDigestPath(url)) {
+  if (req.method === 'GET' && matchesPath(url, SESSION_DIGEST_PATH)) {
     await sessionDigest.handle(req, res);
+    return;
+  }
+  // 回合状态：手机壳每几秒问一句「这个会话还在跑吗」，WebView 被冻结时通知靠它发出来。
+  // 与上面两条一样必须排在 isApiPath 之前，否则会被整体反代给上游（宿主没有这个路由）。
+  if (req.method === 'GET' && matchesPath(url, TURN_STATE_PATH)) {
+    await turnState.handle(req, res);
+    return;
+  }
+  // 大文件二进制中转：排在 isApiPath 之前，直接流式写盘再由本机 /api/upload 登记成会话文件。
+  if (matchesPath(url, FILE_UPLOAD_PATH)) {
+    await fileUpload.handle(req, res);
     return;
   }
   // 头像缩放：把 1024×1024 的原图（1.4~2.3MB）缩成 WebP（几十 KB）再发。
@@ -746,12 +920,35 @@ async function handleRequest(req, res) {
     if (await avatarCache.handle(req, res)) return;
   }
   if (isApiPath(url)) {
+    let apiAuth = createSessionAuth;
+    if (localAuth) {
+      if (!isAllowedMobileApiRoute(req.method, url)) {
+        createClient?.dispose();
+        req.resume();
+        denyApiRoute(res);
+        return;
+      }
+      if (!apiAuth) {
+        const auth = await checkReadAuth(req);
+        if (!auth.ok) {
+          req.resume();
+          denyRead(res, auth);
+          return;
+        }
+        apiAuth = auth;
+      }
+    }
     // 尾部快照先试一把：命中就不打扰上游（这一步不消耗 owner bearer，也不建连接）。
-    if (tailServe && tailServe.tryServe(req, res)) return;
+    // 命中前会先确认这个身份仍然登录着（见 tail-serve 的鉴权 TTL 缓存）。
+    if (tailServe && (await tailServe.serve(req, res))) return;
+    // 后台活动与定时规则只读代理：仅放行 GET /api/desk/activities、:id/session 与 /api/desk/cron。
+    if (await maybeProxyDeskActivity(req, res, apiAuth?.principal)) return;
+    // 本地有界工作区搜索：避免官方 1.6.2-beta 对海量重目录全树扫描卡死宿主。
+    if (workspaceSearch && (await workspaceSearch.handle(req, res))) return;
     // owner bearer 只用于精确的 POST /api/sessions/new；new-detached 和相似路径
     // 仍按原样带客户端 Cookie 反代，绝不共用 isCreateSessionPath 的宽匹配。
-    if (req.method === 'POST' && isOwnerSessionCreatePath(url) && createSessionAuth?.ok) {
-      const handled = await maybeProxyOwnerSession(req, res, createSessionAuth.principal, createClient);
+    if (req.method === 'POST' && isOwnerSessionCreatePath(url) && apiAuth?.ok) {
+      const handled = await maybeProxyOwnerSession(req, res, apiAuth.principal, createClient);
       if (handled) {
         createClient?.dispose();
         return;
@@ -768,8 +965,11 @@ async function handleRequest(req, res) {
   }
   serveStatic(req, res).catch((err) => {
     res.gatewayError = err;
-    if (!res.headersSent) res.writeHead(500, { 'content-type': 'text/plain; charset=utf-8' });
-    res.end(`gateway error: ${err?.message || err}`);
+    if (res.headersSent) {
+      res.destroy(err);
+      return;
+    }
+    res.writeHead(500, { 'content-type': 'text/plain; charset=utf-8' }).end('gateway error');
   });
 }
 
@@ -837,9 +1037,19 @@ try {
   startupError(`failed to create server: ${err?.message || err}`);
 }
 
+// Node 25 默认 requestTimeout 为 300 秒；公网 100 KB/s 下传 40~50 MiB 需要 7~9 分钟，放宽到 20 分钟。
+server.requestTimeout = 20 * 60 * 1000;
+server.headersTimeout = 60_000;
+
 server.on('upgrade', proxyUpgrade);
+// 监听失败（EADDRINUSE：上一次网关残留、或同时起了两个）时，没有监听者的 'error'
+// 事件会直接抛成未捕获异常，带一大段调用栈退出。这里改成和 createServer 同一条启动错误通道。
+server.on('error', (err) => {
+  startupError(`server error: ${err?.message || err}`);
+});
 
 server.listen(LISTEN.port, LISTEN.host, () => {
+  fileUpload.pruneStale().catch(() => {});
   const host = LISTEN.host.includes(':') && !LISTEN.host.startsWith('[') ? `[${LISTEN.host}]` : LISTEN.host;
   const shown = LISTEN.host === '0.0.0.0' ? '0.0.0.0 (all interfaces)' : host;
   if (logger) {
@@ -868,6 +1078,7 @@ server.listen(LISTEN.port, LISTEN.host, () => {
   console.log(`[hana-mobile] gateway listening on ${GATEWAY_SCHEME}://${shown}:${LISTEN.port}`);
   console.log(`[hana-mobile] static root : ${WEB_ROOT}`);
   console.log(`[hana-mobile] upstream    : http://${UPSTREAM.host}:${UPSTREAM.port}`);
+  console.log(`[hana-mobile] auth mode   : ${AUTH_MODE}`);
   const wsFrameLabel = LOG_WS
     ? `${path.join(LOG_DIR, 'ws-frames-*.jsonl')}${LOG_WS_BODY ? '（含正文）' : ''}`
     : 'off';
@@ -879,13 +1090,50 @@ server.listen(LISTEN.port, LISTEN.host, () => {
   }
 });
 
-process.on('SIGINT', () => {
+/**
+ * 关停：先停收新连接，再等 server.close 的回调。
+ *
+ * 为什么要强制退出的兜底：手机端常态会挂着一条 WS，而 server.close 只等连接自己结束，
+ * 升级过的 socket 更没人替它收尾——不兜底的话 Ctrl+C 之后就再也退不出去（第二次 SIGINT
+ * 也被同一个监听器吃掉），最后几条日志也冲不掉。超时到点直接断开所有连接再退。
+ */
+let shuttingDown = false;
+function shutdown(signal) {
+  if (shuttingDown) return;
+  shuttingDown = true;
+
+  // 到点强制收尾。这个计时器覆盖整个关停过程（包括日志落盘），所以正常路径里也不提前清：
+  // 2.5 秒内没退出去就是有别的东西卡住了，那时候保命比保日志重要。
+  const forceTimer = setTimeout(async () => {
+    if (logger) {
+      logger.log({
+        level: 'warn',
+        kind: 'lifecycle',
+        event: 'stop',
+        detail: `${signal} forced after ${SHUTDOWN_TIMEOUT_MS}ms`,
+      });
+    }
+    if (typeof server.closeAllConnections === 'function') server.closeAllConnections();
+    if (typeof server.closeIdleConnections === 'function') server.closeIdleConnections();
+    // 日志是异步落盘的：最多再等 500ms，写不出去也照退。
+    await Promise.race([
+      Promise.all([logger?.flush(), wsFrameLogger?.flush()].filter(Boolean)).catch(() => {}),
+      new Promise((resolve) => { setTimeout(resolve, 500); }),
+    ]);
+    process.exit(0);
+  }, SHUTDOWN_TIMEOUT_MS);
+
   server.close(async () => {
     if (logger) {
-      logger.log({ level: 'info', kind: 'lifecycle', event: 'stop', detail: 'SIGINT' });
+      logger.log({ level: 'info', kind: 'lifecycle', event: 'stop', detail: signal });
       await logger.flush();
     }
     if (wsFrameLogger) await wsFrameLogger.flush();
+    clearTimeout(forceTimer);
     process.exit(0);
   });
-});
+}
+
+process.on('SIGINT', () => shutdown('SIGINT'));
+// Windows 上 taskkill / 服务停止不走 SIGINT：同一个关停路径都挂上，否则一样退不出去。
+process.on('SIGTERM', () => shutdown('SIGTERM'));

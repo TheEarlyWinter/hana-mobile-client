@@ -1,11 +1,11 @@
-# Hana Mobile —— 不依赖 Gradle 的 APK 构建脚本
+﻿# Hana Mobile —— 不依赖 Gradle 的 APK 构建脚本
 #
 # 用 SDK 自带的 aapt2 / d8 / zipalign / apksigner 手搓，全程离线。
 #
 # 用法：pwsh -File build.ps1
 #       pwsh -File build.ps1 -Debuggable        # 打包可调试版：壳里会开 WebView 调试端口（CDP）
 #       pwsh -File build.ps1 -Release           # 发布构建：必须已有稳定签名 key，且不允许 -Debuggable
-# 产物：dist\hana-mobile-<version>.apk
+# 产物：dist\hana-mobile-<version>.apk（build.ps1 先签成 .apk.partial，验签通过后才原子替换到正式文件名）
 
 param(
   [string]$VersionName = "",
@@ -130,6 +130,23 @@ function Resolve-SdkTool {
   return $null
 }
 
+# [System.IO.File]::Move 的三参重载（第三参 overwrite）是 .NET Core 才有的。Windows PowerShell 5.1
+# 跑在 .NET Framework 上，只有两参版本，且目标已存在时直接抛异常——发布构建在 PS5.1 下会先成功
+# 签名、再在改名这一步倒下（产物其实已经签好了，却拿不到正式文件名）。
+# 发布要的是「原子替换」，所以目标存在时走 File.Replace（Windows 上落到 ReplaceFile，同卷是
+# 一次目录项改名），不存在时才用两参 Move。
+function Move-Replace {
+  param(
+    [string]$Source,
+    [string]$Destination
+  )
+  if (Test-Path -LiteralPath $Destination) {
+    [System.IO.File]::Replace($Source, $Destination, $null)
+  } else {
+    [System.IO.File]::Move($Source, $Destination)
+  }
+}
+
 $buildTools = Select-LatestVersionDirectory -Path (Join-Path $sdk "build-tools") -NamePattern '^(?<v>\d+(?:\.\d+)*)$'
 if (-not $buildTools) { throw "Android SDK 里没有可用的 build-tools：$(Join-Path $sdk 'build-tools')" }
 $bt = $buildTools.FullName
@@ -250,14 +267,63 @@ if (-not (Test-Path -LiteralPath $ks)) {
 }
 
 $outApk = Join-Path $distDir ("hana-mobile-{0}.apk" -f $VersionName)
-& $apksigner sign `
-  --ks $ks --ks-key-alias hana `
-  --ks-pass pass:android --key-pass pass:android `
-  --out $outApk $aligned
-if ($LASTEXITCODE -ne 0) { throw "apksigner 失败" }
+# 签名不直接写正式文件名，先落到同目录的 <name>.apk.partial，验签过了才原子替换过去。
+# 为什么：--out 直接写正式文件，同名旧包会被就地覆盖——签名中途失败、进程被杀、磁盘满，
+# 都会留下半个 APK，连上一次能用的包一起毁掉；发布脚本读到的就是那份半截文件。
+# 临时文件必须和产物同目录（同一卷）：跨卷的「移动」会退化成复制+删除，就不是原子的了。
+$partialApk = "$outApk.partial"
+# apksigner 还会另写一份 v4 签名副产物 <out>.idsig（adb install --incremental 用）。
+# 它跟着临时文件名走，必须一起处理：单改 apk 会在 dist 里留下 .apk.partial.idsig 残片。
+$partialSig = "$partialApk.idsig"
+$outSig = "$outApk.idsig"
 
-& $apksigner verify --print-certs $outApk | Select-Object -First 3
-if ($LASTEXITCODE -ne 0) { throw "apksigner verify 失败：产出的包签不上，别拿它发布" }
+try {
+  # 上一轮被强杀可能留下残留：先清掉，免得后续步骤在别人的残片上演算。
+  foreach ($stale in @($partialApk, $partialSig)) {
+    if (Test-Path -LiteralPath $stale) {
+      Remove-Item -LiteralPath $stale -Force
+    }
+  }
+
+  & $apksigner sign `
+    --ks $ks --ks-key-alias hana `
+    --ks-pass pass:android --key-pass pass:android `
+    --out $partialApk $aligned
+  if ($LASTEXITCODE -ne 0) { throw "apksigner 失败" }
+
+  # verify 只在临时文件上做：走到替换那一步之前，正式文件名上还是旧包（原样、完整）。
+  # 这里把输出收进变量再判退出码：verify 现在是「能不能替换」的闸门，不能因为
+  # Select-Object -First 3 提前截断管道而拿到不可靠的 $LASTEXITCODE。
+  $verifyOutput = & $apksigner verify --print-certs $partialApk 2>&1
+  $verifyExit = $LASTEXITCODE
+  if ($verifyExit -ne 0) {
+    throw "apksigner verify 失败：产出的包签不上，别拿它发布（$(($verifyOutput | Out-String).Trim())）"
+  }
+  $verifyOutput | Select-Object -First 3
+
+  # 0 字节也当失败：签名工具在写盘出问题时仍可能返回 0，那种「空包」绝不能变成正式产物。
+  $partialSize = (Get-Item -LiteralPath $partialApk).Length
+  if ($partialSize -le 0) { throw "签名产物是 0 字节：$partialApk" }
+
+  # 先换 idsig（在场时）再换 apk：apk 那次 Move 是提交点，在它之前失败，正式 APK 仍是旧包。
+  # 两个文件都在同一个目录（同一卷），都是目录项改名，不存在「复制到一半」的中间态。
+  if (Test-Path -LiteralPath $partialSig) {
+    Move-Replace -Source $partialSig -Destination $outSig
+  }
+
+  # 原子替换（提交点）：.NET 在 Windows 上落到 MoveFileEx(MOVEFILE_REPLACE_EXISTING)，同一卷上是
+  # 一次目录项改名——读者要么看到旧包、要么看到新包，看不到半截。源和目标都在 dist 下，
+  # 不会退化成「复制 + 删除」。
+  Move-Replace -Source $partialApk -Destination $outApk
+} catch {
+  # 任何一步失败：自己弄出来的半成品（含 .idsig）清掉，正式文件名一个字节都不碰（旧包原样还在），再抛。
+  foreach ($partial in @($partialApk, $partialSig)) {
+    if (Test-Path -LiteralPath $partial) {
+      Remove-Item -LiteralPath $partial -Force -ErrorAction SilentlyContinue
+    }
+  }
+  throw
+}
 
 Write-Host ""
 Write-Host "完成：$outApk" -ForegroundColor Green

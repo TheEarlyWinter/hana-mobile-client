@@ -1203,6 +1203,39 @@ await test('W9 archive restore 失败迟到：不能改新身份状态栏', asyn
   assert.equal(result.status?.hidden, true, '新身份状态栏应保持隐藏');
 });
 
+await test('W9 archive restore 成功使此前的 refresh 失效，不能让归档行复活', async () => {
+  const row = {
+    path: 'C:/archive/restoring.jsonl',
+    sessionId: 'restoring-session',
+    title: '正在还原',
+    archivedAt: '2026-11-03T09:00:00.000Z',
+  };
+  const staleRefresh = deferred();
+  let archivedCalls = 0;
+  const env = makeArchiveEnv({
+    rows: [row],
+    apiOverride: ({ call }) => {
+      if (call.path === '/api/sessions/archived' && ++archivedCalls === 2) return staleRefresh.promise;
+      return undefined;
+    },
+  });
+  try {
+    await env.feature.open();
+    const refresh = env.feature.reload();
+    await env.h.waitFor(() => archivedCalls === 2, '旧归档列表请求已经在途');
+
+    await env.feature._restore(env.feature.getRows()[0], { disabled: false });
+    assert.equal(env.feature.getRows().length, 0, '还原成功应立即移除归档行');
+
+    staleRefresh.resolve({ sessions: [row] });
+    await refresh;
+    assert.equal(env.feature.getRows().length, 0, '还原前启动的迟到 refresh 不得把该行加回来');
+  } finally {
+    staleRefresh.resolve({ sessions: [row] });
+    env.feature.reset();
+  }
+});
+
 console.log(`\nCASE_COUNTS PASS=${passedCases} SKIP=${skippedCases} FAIL=${failedCases}`);
 if (failedCases > 0) {
   console.log(`${failedCases} TEST CASES FAILED`);

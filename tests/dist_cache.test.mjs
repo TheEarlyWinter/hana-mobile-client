@@ -23,6 +23,7 @@ import fs from 'node:fs/promises';
 import { spawnSync } from 'node:child_process';
 import { createHash } from 'node:crypto';
 import { fileURLToPath } from 'node:url';
+import { brotliDecompressSync, gunzipSync } from 'node:zlib';
 import { serveStatic } from '../gateway/static-files.mjs';
 import { webBundleState, readDistManifest, distDir } from '../gateway/web-build.mjs';
 
@@ -73,10 +74,11 @@ async function distEntries() {
   return (await fs.readdir(dist)).sort();
 }
 
-/** 这一批应该在磁盘上的全部文件（入口 + 样式 + 按需分块 + 清单）。 */
+/** 这一批应该在磁盘上的全部文件（入口 + 样式 + 按需分块 + 预压缩伴生 + 清单）。 */
 function expectedEntries(manifest) {
   const chunks = Array.isArray(manifest.chunks) ? manifest.chunks : [];
-  return [manifest.css, manifest.js, `${manifest.js}.map`, 'manifest.json', ...chunks].sort();
+  const compressed = Array.isArray(manifest.compressed) ? manifest.compressed : [];
+  return [manifest.css, manifest.js, `${manifest.js}.map`, 'manifest.json', ...chunks, ...compressed].sort();
 }
 
 // 产物可能还没建（干净检出），也允许已经是最新的：先对齐到「构建过一次」的状态。
@@ -379,6 +381,63 @@ try {
     const escape = await request(port, '/..%2f..%2fpackage.json');
     assert.equal(escape.status, 403, '解到 web/ 外面必须 403');
     assert.equal(escape.headers['cache-control'], 'no-store');
+  });
+
+  await t('16. 预压缩与编码协商：br > gzip > identity、q=0 拒绝、Vary 与 304/HEAD 一致', async () => {
+    const compressed = manifest.compressed || [];
+    assert.ok(compressed.includes(`${manifest.js}.br`), 'app.js 必须生成 .br 伴生文件');
+    assert.ok(compressed.includes(`${manifest.js}.gz`), 'app.js 必须生成 .gz 伴生文件');
+    assert.ok(compressed.includes(`${manifest.css}.br`), 'app.css 必须生成 .br 伴生文件');
+
+    const rawJs = await fs.readFile(path.join(dist, manifest.js));
+    const brRes = await request(port, `/dist/${manifest.js}`, { headers: { 'accept-encoding': 'gzip, deflate, br' } });
+    assert.equal(brRes.status, 200);
+    assert.equal(brRes.headers['content-encoding'], 'br');
+    assert.equal(brRes.headers.vary, 'accept-encoding');
+    assert.equal(brRes.headers['cache-control'], IMMUTABLE);
+    assert.equal(Number(brRes.headers['content-length']), brRes.body.length);
+    assert.ok(brRes.body.length < rawJs.length, 'br 体积必须小于原文');
+    assert.equal(sha256(brotliDecompressSync(brRes.body)), sha256(rawJs), 'br 解压后必须与原文一致');
+
+    const brHead = await request(port, `/dist/${manifest.js}`, { method: 'HEAD', headers: { 'accept-encoding': 'br' } });
+    assert.equal(brHead.status, 200);
+    assert.equal(brHead.headers['content-encoding'], 'br');
+    assert.equal(Number(brHead.headers['content-length']), brRes.body.length);
+
+    // 同一编码 ETag 命中 304；换另一种编码则不误中 304
+    const br304 = await request(port, `/dist/${manifest.js}`, {
+      headers: { 'accept-encoding': 'br', 'if-none-match': brRes.headers.etag },
+    });
+    assert.equal(br304.status, 304);
+    assert.equal(br304.headers.vary, 'accept-encoding');
+
+    // br;q=0 显式拒绝时退回 gzip；再带有 gzip 应正确返回 gzip 并解压等价
+    const gzRes = await request(port, `/dist/${manifest.js}`, { headers: { 'accept-encoding': 'br;q=0, gzip' } });
+    assert.equal(gzRes.status, 200);
+    assert.equal(gzRes.headers['content-encoding'], 'gzip');
+    assert.equal(sha256(gunzipSync(gzRes.body)), sha256(rawJs), 'gzip 解压后必须与原文一致');
+    assert.notEqual(gzRes.headers.etag, brRes.headers.etag, '不同编码的 ETag 必须区分');
+
+    // gzip 拿 br 的 ETag 不能误判 304
+    const crossMiss = await request(port, `/dist/${manifest.js}`, {
+      headers: { 'accept-encoding': 'br;q=0, gzip', 'if-none-match': brRes.headers.etag },
+    });
+    assert.equal(crossMiss.status, 200);
+    assert.equal(crossMiss.headers['content-encoding'], 'gzip');
+
+    // br;q=0, gzip;q=0 退回原文
+    const rawRes = await request(port, `/dist/${manifest.js}`, { headers: { 'accept-encoding': 'br;q=0, gzip;q=0' } });
+    assert.equal(rawRes.status, 200);
+    assert.equal(rawRes.headers['content-encoding'], undefined);
+    assert.equal(sha256(rawRes.body), sha256(rawJs));
+
+    // 首页压缩与缓存一致性
+    const htmlBr = await request(port, '/', { headers: { 'accept-encoding': 'br, gzip' } });
+    assert.equal(htmlBr.status, 200);
+    assert.equal(htmlBr.headers['content-encoding'], 'br');
+    assert.equal(htmlBr.headers.vary, 'accept-encoding');
+    const decodedHtml = brotliDecompressSync(htmlBr.body).toString('utf8');
+    assert.ok(decodedHtml.includes(`src="/dist/${manifest.js}"`));
   });
 } finally {
   await new Promise((resolve) => server.close(resolve));

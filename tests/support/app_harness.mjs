@@ -402,7 +402,10 @@ export function createHarness({ debug = true } = {}) {
     },
     dispatchEvent(evt) {
       const type = typeof evt === 'string' ? evt : evt?.type;
-      for (const fn of [...(documentListeners.get(type) || [])]) fn({ type, target: doc });
+      // 真 DOM 的事件携带 key/button 等字段；这里把调用方给的字段一并传下去，
+      // 否则 keydown 监听只看得到 { type, target }，Escape 等按键无法被驱动。
+      const extra = typeof evt === 'object' && evt ? evt : {};
+      for (const fn of [...(documentListeners.get(type) || [])]) fn({ ...extra, type, target: doc });
     },
     querySelector(selector) {
       return findDescendant(body, selector);

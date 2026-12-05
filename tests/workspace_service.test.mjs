@@ -5,12 +5,12 @@
  * 1. normalizeSubdir: 拒绝绝对路径、盘符、UNC 与 .. 逃逸
  * 2. validateFileName: 拒绝斜杠、控制字符、. 和 ..
  * 3. list: 默认 root 要求 agentId、HTTP 200 ok:false 报错、超时中断
- * 4. readTextPreview: 有界文本拉取（<=64KiB），返回 truncated 标志，不读全量 8MiB
- * 5. readFullBytes: 严格校验 offset、length、decoded 长度、totalBytes 安全整型与版本一致性
- * 6. upload: 限制校验、零字节拦截、逐文件结果检查
- * 7. downloadUrl: 规范 URL 生成
- * 8. listRoots: GET /api/studio/workspaces 真实根发现与业务错误
- * 9. 宿主限制：content-chunk 无 version、>20MiB 413 不伪造截断成功
+ * 4. readTextPreview: 基于 HTTP Range 的有界文本拉取（<=64KiB），返回 truncated 标志，不读全量 8MiB
+ * 5. readFullBytes: 严格校验 Content-Range、decoded 长度、totalBytes 安全整型与版本头一致性
+ * 6. upload: POST /api/workspace/upload 限制校验、零字节拦截、逐文件结果检查
+ * 7. downloadUrl: /api/mobile/workspace/content 规范 URL 生成（兼容 Android 壳白名单）
+ * 8. listRoots / search / actions: /api/studio/workspaces、/api/workspace/{search,actions}
+ * 9. 协议错误边界：Range / Content-Range 异常、200 超限拒收、413 透传、416 零字节文件
  */
 
 import assert from 'node:assert/strict';
@@ -63,14 +63,72 @@ async function rejectsWithin(promise, ms, pattern) {
   }
 }
 
-function mockResponse(data, { ok = true, status = 200, statusText = 'OK' } = {}) {
+function mockResponse(data, { ok = true, status = 200, statusText = 'OK', headers = {} } = {}) {
   return {
     ok,
     status,
     statusText,
+    headers: new Headers(headers),
     json: async () => data,
     text: async () => (typeof data === 'string' ? data : JSON.stringify(data)),
+    arrayBuffer: async () => new ArrayBuffer(0),
   };
+}
+
+function mockRangeResponse(
+  rawBytes,
+  {
+    status = 206,
+    ok = status >= 200 && status < 300,
+    statusText = status === 206 ? 'Partial Content' : 'OK',
+    start = 0,
+    end = null,
+    totalBytes = null,
+    contentRange = null,
+    etag = '',
+    mtimeMs = '',
+    fileSize = '',
+    headers = {},
+  } = {},
+) {
+  const buf = typeof rawBytes === 'string'
+    ? Buffer.from(rawBytes, 'utf8')
+    : Buffer.from(rawBytes || []);
+  const computedEnd = end !== null ? end : start + buf.length - 1;
+  const computedTotal = totalBytes !== null ? totalBytes : start + buf.length;
+  const headerMap = { ...headers };
+  if (contentRange !== null) {
+    headerMap['content-range'] = contentRange;
+  } else if (status === 206) {
+    headerMap['content-range'] = `bytes ${start}-${computedEnd}/${computedTotal}`;
+  } else if (status === 416) {
+    headerMap['content-range'] = `bytes */${computedTotal}`;
+  }
+  if (status === 200 && headerMap['content-length'] === undefined) {
+    headerMap['content-length'] = String(buf.length);
+  }
+  if (etag) headerMap.etag = etag;
+  if (mtimeMs !== '') headerMap['x-hana-file-mtimems'] = String(mtimeMs);
+  if (fileSize !== '') headerMap['x-hana-file-size'] = String(fileSize);
+
+  return {
+    ok,
+    status,
+    statusText,
+    headers: new Headers(headerMap),
+    arrayBuffer: async () => buf.buffer.slice(buf.byteOffset, buf.byteOffset + buf.byteLength),
+    json: async () => ({}),
+    text: async () => buf.toString('utf8'),
+  };
+}
+
+function parseRangeHeader(init) {
+  const raw = init?.headers?.Range ?? init?.headers?.range ?? '';
+  const m = /^bytes=(\d+)-(\d+)$/.exec(String(raw));
+  if (!m) return null;
+  const start = Number(m[1]);
+  const end = Number(m[2]);
+  return { start, end, maxLength: end - start + 1 };
 }
 
 /* ------------------------------------------------------------------ */
@@ -331,33 +389,29 @@ await t('readTextPreview: 宿主 20MiB 上限的 413 必须原样暴露，不伪
 });
 
 /* ------------------------------------------------------------------ */
-/* 4. readTextPreview: 有界文本读取 (<=64KiB)，不拉取全量 8MiB         */
+/* 4. readTextPreview: 基于 Range 的有界文本读取 (<=64KiB)              */
 /* ------------------------------------------------------------------ */
 
 await t('readTextPreview: 仅读取前 64KiB 并返回 truncated 标志', async () => {
-  // 用满 64KiB 的合法块，服务端一次返回整块、total 仍远大于 cap
   const chunkText = 'x'.repeat(64 * 1024);
-  const chunkBase64 = Buffer.from(chunkText).toString('base64');
   const requestedLengths = [];
+  const requestedUrls = [];
   let requests = 0;
 
-  const fakeFetch = async (url) => {
+  const fakeFetch = async (url, init) => {
     const u = new URL(url, 'http://localhost');
-    const maxLength = Number(u.searchParams.get('maxLength'));
-    const offset = Number(u.searchParams.get('offset'));
-    requestedLengths.push(maxLength);
+    const r = parseRangeHeader(init);
+    requestedUrls.push(u.pathname);
+    requestedLengths.push(r.maxLength);
     requests += 1;
 
-    assert.equal(offset, 0);
-    return mockResponse({
-      ok: true,
-      filename: 'huge_log.txt',
-      offset: 0,
-      length: chunkText.length,
-      totalBytes: 5 * 1024 * 1024, // 5MiB 文件
-      eof: false,
-      data: chunkBase64,
-      version: 'v1',
+    assert.equal(r.start, 0);
+    return mockRangeResponse(chunkText, {
+      status: 206,
+      start: 0,
+      end: chunkText.length - 1,
+      totalBytes: 5 * 1024 * 1024,
+      etag: '"v1"',
     });
   };
 
@@ -371,28 +425,25 @@ await t('readTextPreview: 仅读取前 64KiB 并返回 truncated 标志', async 
   assert.equal(res.text, chunkText);
   assert.equal(res.truncated, true);
   assert.equal(res.totalBytes, 5 * 1024 * 1024);
+  assert.equal(requestedUrls[0], '/api/workspace/content');
   assert.ok(requestedLengths[0] <= 64 * 1024, '单次请求上限不得超过 64KiB');
   assert.equal(requests, 1, '读满硬上限后必须停止，不能继续拉取');
 });
 
-await t('readTextPreview: 多块累计仍硬封顶 64KiB，且每块长度/offset 严格校验', async () => {
+await t('readTextPreview: 多块累计仍硬封顶 64KiB，且每块 Content-Range/长度严格校验', async () => {
   const total = 128 * 1024;
   const piece = 'a'.repeat(32 * 1024);
   const requested = [];
 
-  const fakeFetch = async (url) => {
-    const u = new URL(url, 'http://localhost');
-    const offset = Number(u.searchParams.get('offset'));
-    const maxLength = Number(u.searchParams.get('maxLength'));
-    requested.push({ offset, maxLength });
-    return mockResponse({
-      ok: true,
-      filename: 'long.txt',
-      offset,
-      length: piece.length,
+  const fakeFetch = async (_url, init) => {
+    const r = parseRangeHeader(init);
+    requested.push({ offset: r.start, maxLength: r.maxLength });
+    return mockRangeResponse(piece, {
+      status: 206,
+      start: r.start,
+      end: r.start + piece.length - 1,
       totalBytes: total,
-      eof: offset + piece.length >= total,
-      data: Buffer.from(piece).toString('base64'),
+      mtimeMs: '1700000000000',
     });
   };
 
@@ -410,120 +461,84 @@ await t('readTextPreview: 多块累计仍硬封顶 64KiB，且每块长度/offse
   assert.ok(requested.every((r) => r.maxLength <= 64 * 1024));
 });
 
-await t('readTextPreview: 提前 EOF / 非法 base64 同样拒绝', async () => {
-  const service = createWorkspaceService({
-    fetchImpl: async () => mockResponse({
-      ok: true,
-      filename: 'bad.txt',
-      offset: 0,
-      length: 4,
-      totalBytes: 100,
-      eof: true,
-      data: Buffer.from('abcd').toString('base64'),
+await t('readTextPreview: 缺 Content-Range、200 忽略 Range 超限或长度不符同样拒绝', async () => {
+  const badRange = createWorkspaceService({
+    fetchImpl: async () => mockRangeResponse('abcd', {
+      status: 206,
+      contentRange: '',
     }),
   });
   await assert.rejects(
-    async () => service.readTextPreview(
-      { mountId: 'default', agentId: 'hakimi' },
-      { name: 'bad.txt' }
-    ),
-    /eof_mismatch/
+    async () => badRange.readTextPreview({ mountId: 'default', agentId: 'hakimi' }, { name: 'bad.txt' }),
+    /invalid_content_range/
   );
 
-  const badB64 = createWorkspaceService({
-    fetchImpl: async () => mockResponse({
-      ok: true,
-      filename: 'bad.txt',
-      offset: 0,
-      length: 4,
-      totalBytes: 4,
-      eof: true,
-      data: '!!!!',
+  const ignoredOversized = createWorkspaceService({
+    fetchImpl: async () => mockRangeResponse('', {
+      status: 200,
+      headers: { 'content-length': String(PREVIEW_MAX_BYTES + 1) },
     }),
   });
   await assert.rejects(
-    async () => badB64.readTextPreview(
-      { mountId: 'default', agentId: 'hakimi' },
-      { name: 'bad.txt' }
-    ),
-    /invalid_base64/
+    async () => ignoredOversized.readTextPreview({ mountId: 'default', agentId: 'hakimi' }, { name: 'big.txt' }),
+    /range_not_supported/
+  );
+
+  const shortBody = createWorkspaceService({
+    fetchImpl: async () => mockRangeResponse('abc', {
+      status: 206,
+      start: 0,
+      end: 3,
+      totalBytes: 4,
+      contentRange: 'bytes 0-3/4',
+    }),
+  });
+  await assert.rejects(
+    async () => shortBody.readTextPreview({ mountId: 'default', agentId: 'hakimi' }, { name: 'bad.txt' }),
+    /length_mismatch/
   );
 });
 
 /* ------------------------------------------------------------------ */
-/* 5. readFullBytes: 严格校验 offset, length, totalBytes 与容量计算      */
+/* 5. readFullBytes: 严格校验 Content-Range, totalBytes 与版本一致性     */
 /* ------------------------------------------------------------------ */
 
-await t('readFullBytes: offset 错位或 decoded 长度不符时报错', async () => {
-  const fakeFetch = async () => mockResponse({
-    ok: true,
-    filename: 'corrupt.bin',
-    offset: 100, // 期望从 0 开始，返回了 100
-    length: 10,
-    totalBytes: 200,
-    eof: false,
-    data: Buffer.from('1234567890').toString('base64'),
+await t('readFullBytes: offset 错位时报错', async () => {
+  const service = createWorkspaceService({
+    fetchImpl: async () => mockRangeResponse('1234567890', {
+      status: 206,
+      start: 100,
+      end: 109,
+      totalBytes: 200,
+    }),
   });
-
-  const service = createWorkspaceService({ fetchImpl: fakeFetch });
   await assert.rejects(
     async () => service.readFullBytes({ mountId: 'default', agentId: 'hakimi' }, { name: 'corrupt.bin' }),
     /offset_mismatch/
   );
 });
 
-await t('readFullBytes: totalBytes 非安全整型或缺失时报错', async () => {
-  const fakeFetch = async () => mockResponse({
-    ok: true,
-    filename: 'no_total.bin',
-    offset: 0,
-    length: 5,
-    totalBytes: null, // 缺失
-    eof: false,
-    data: Buffer.from('hello').toString('base64'),
-  });
-
-  const service = createWorkspaceService({ fetchImpl: fakeFetch });
-  await assert.rejects(
-    async () => service.readFullBytes({ mountId: 'default', agentId: 'hakimi' }, { name: 'no_total.bin' }),
-    /invalid_total_bytes/
-  );
-});
-
-await t('readFullBytes: 非法 base64（含非规范填充）拒绝', async () => {
-  for (const data of ['!!!!', 'QR==', 'QQ=', 'QUJD\n']) {
+await t('readFullBytes: Content-Range 缺失或非法时报错', async () => {
+  for (const cr of ['', 'bytes 0-4/*', 'items 0-4/5', 'bytes 5-2/5', 'bytes 0-5/5']) {
     const service = createWorkspaceService({
-      fetchImpl: async () => mockResponse({
-        ok: true,
-        filename: 'bad.bin',
-        offset: 0,
-        length: 4,
-        totalBytes: 4,
-        eof: true,
-        data,
+      fetchImpl: async () => mockRangeResponse('hello', {
+        status: 206,
+        contentRange: cr,
       }),
     });
     await assert.rejects(
-      async () => service.readFullBytes(
-        { mountId: 'default', agentId: 'hakimi' },
-        { name: 'bad.bin' }
-      ),
-      /invalid_base64/,
-      `应拒绝 base64 ${JSON.stringify(data)}`
+      async () => service.readFullBytes({ mountId: 'default', agentId: 'hakimi' }, { name: 'bad.bin' }),
+      /invalid_content_range/,
+      `应拒绝 Content-Range ${JSON.stringify(cr)}`
     );
   }
 });
 
-await t('readFullBytes: length 必须等于 decoded 长度、<= 本轮 maxLength，eof 必须是 bool 且与范围一致', async () => {
+await t('readFullBytes: decoded 长度必须等于 Content-Range 声明且 <= 本轮 maxLength', async () => {
   const lengthMismatch = createWorkspaceService({
-    fetchImpl: async () => mockResponse({
-      ok: true,
-      filename: 'x.bin',
-      offset: 0,
-      length: 5,
-      totalBytes: 5,
-      eof: true,
-      data: Buffer.from('abcd').toString('base64'),
+    fetchImpl: async () => mockRangeResponse('abcd', {
+      status: 206,
+      contentRange: 'bytes 0-4/5',
     }),
   });
   await assert.rejects(
@@ -535,14 +550,9 @@ await t('readFullBytes: length 必须等于 decoded 长度、<= 本轮 maxLength
   );
 
   const exceedsMax = createWorkspaceService({
-    fetchImpl: async () => mockResponse({
-      ok: true,
-      filename: 'x.bin',
-      offset: 0,
-      length: 5,
-      totalBytes: 5,
-      eof: true,
-      data: Buffer.from('abcde').toString('base64'),
+    fetchImpl: async () => mockRangeResponse('abcde', {
+      status: 206,
+      contentRange: 'bytes 0-4/5',
     }),
   });
   await assert.rejects(
@@ -552,60 +562,19 @@ await t('readFullBytes: length 必须等于 decoded 长度、<= 本轮 maxLength
     ),
     /length_exceeds_max/
   );
-
-  const eofType = createWorkspaceService({
-    fetchImpl: async () => mockResponse({
-      ok: true,
-      filename: 'x.bin',
-      offset: 0,
-      length: 4,
-      totalBytes: 4,
-      eof: 'true',
-      data: Buffer.from('abcd').toString('base64'),
-    }),
-  });
-  await assert.rejects(
-    async () => eofType.readFullBytes(
-      { mountId: 'default', agentId: 'hakimi' },
-      { name: 'x.bin' }
-    ),
-    /invalid_eof/
-  );
-
-  const earlyEof = createWorkspaceService({
-    fetchImpl: async () => mockResponse({
-      ok: true,
-      filename: 'x.bin',
-      offset: 0,
-      length: 2,
-      totalBytes: 10,
-      eof: true,
-      data: Buffer.from('ab').toString('base64'),
-    }),
-  });
-  await assert.rejects(
-    async () => earlyEof.readFullBytes(
-      { mountId: 'default', agentId: 'hakimi' },
-      { name: 'x.bin' }
-    ),
-    /eof_mismatch/
-  );
 });
 
-await t('readFullBytes: totalBytes 每块必须相同，零进展非 EOF 拒绝', async () => {
+await t('readFullBytes: totalBytes 每块必须相同，200 小文件回退可用，超限首块短路', async () => {
   let calls = 0;
   const totalChanged = createWorkspaceService({
-    fetchImpl: async (url) => {
-      const offset = Number(new URL(url, 'http://localhost').searchParams.get('offset'));
+    fetchImpl: async (_url, init) => {
+      const r = parseRangeHeader(init);
       calls += 1;
-      return mockResponse({
-        ok: true,
-        filename: 'x.bin',
-        offset,
-        length: 2,
-        totalBytes: offset === 0 ? 4 : 5,
-        eof: false,
-        data: Buffer.from(offset === 0 ? 'ab' : 'cd').toString('base64'),
+      return mockRangeResponse(r.start === 0 ? 'ab' : 'cd', {
+        status: 206,
+        start: r.start,
+        end: r.start + 1,
+        totalBytes: r.start === 0 ? 4 : 5,
       });
     },
   });
@@ -618,62 +587,80 @@ await t('readFullBytes: totalBytes 每块必须相同，零进展非 EOF 拒绝'
   );
   assert.equal(calls, 2);
 
-  const noProgress = createWorkspaceService({
-    fetchImpl: async () => mockResponse({
-      ok: true,
-      filename: 'x.bin',
-      offset: 0,
-      length: 0,
-      totalBytes: 10,
-      eof: false,
-      data: '',
-    }),
+  // 200 整包回退（小文件）
+  const fallback200 = createWorkspaceService({
+    fetchImpl: async () => mockRangeResponse('hello-200', { status: 200 }),
   });
-  await assert.rejects(
-    async () => noProgress.readFullBytes(
-      { mountId: 'default', agentId: 'hakimi' },
-      { name: 'x.bin' }
-    ),
-    /zero_progress/
+  const ok200 = await fallback200.readFullBytes(
+    { mountId: 'default', agentId: 'hakimi' },
+    { name: 'small.bin' }
   );
+  assert.equal(ok200.ok, true);
+  assert.equal(Buffer.from(ok200.bytes).toString('utf8'), 'hello-200');
+
+  // 首块 totalBytes 超过 maxBytes 时直接 oversized 短路
+  let hugeCalls = 0;
+  const oversized = createWorkspaceService({
+    fetchImpl: async () => {
+      hugeCalls += 1;
+      return mockRangeResponse('ab', {
+        status: 206,
+        start: 0,
+        end: 1,
+        totalBytes: PREVIEW_MAX_BYTES + 100,
+      });
+    },
+  });
+  const overRes = await oversized.readFullBytes(
+    { mountId: 'default', agentId: 'hakimi' },
+    { name: 'huge.bin' }
+  );
+  assert.equal(overRes.ok, false);
+  assert.equal(overRes.oversized, true);
+  assert.equal(hugeCalls, 1);
 });
 
-await t('readFullBytes: 0 字节合法读取返回空，不误报', async () => {
-  const service = createWorkspaceService({
-    fetchImpl: async () => mockResponse({
-      ok: true,
-      filename: 'empty.bin',
-      offset: 0,
-      length: 0,
+await t('readFullBytes: 0 字节合法读取（416 bytes */0 与 200 空体）返回空，不误报', async () => {
+  const service416 = createWorkspaceService({
+    fetchImpl: async () => mockRangeResponse('', {
+      status: 416,
+      ok: false,
+      statusText: 'Range Not Satisfiable',
       totalBytes: 0,
-      eof: true,
-      data: '',
     }),
   });
-  const res = await service.readFullBytes(
+  const res416 = await service416.readFullBytes(
     { mountId: 'default', agentId: 'hakimi' },
     { name: 'empty.bin' }
   );
-  assert.equal(res.ok, true);
-  assert.equal(res.bytes.length, 0);
-  assert.equal(res.totalBytes, 0);
+  assert.equal(res416.ok, true);
+  assert.equal(res416.bytes.length, 0);
+  assert.equal(res416.totalBytes, 0);
+
+  const service200 = createWorkspaceService({
+    fetchImpl: async () => mockRangeResponse('', { status: 200 }),
+  });
+  const res200 = await service200.readFullBytes(
+    { mountId: 'default', agentId: 'hakimi' },
+    { name: 'empty2.bin' }
+  );
+  assert.equal(res200.ok, true);
+  assert.equal(res200.bytes.length, 0);
+  assert.equal(res200.totalBytes, 0);
 });
 
-await t('readFullBytes: version 为对象时按内容比较，存在性变化报错', async () => {
+await t('readFullBytes: ETag / mtimeMs 版本头跨块一致性与变化检测', async () => {
   const sameVersion = createWorkspaceService({
-    fetchImpl: async (url) => {
-      const offset = Number(new URL(url, 'http://localhost').searchParams.get('offset'));
-      return mockResponse({
-        ok: true,
-        filename: 'v.bin',
-        offset,
-        length: 2,
+    fetchImpl: async (_url, init) => {
+      const r = parseRangeHeader(init);
+      return mockRangeResponse(r.start === 0 ? 'ab' : 'cd', {
+        status: 206,
+        start: r.start,
+        end: r.start + 1,
         totalBytes: 4,
-        eof: offset + 2 >= 4,
-        data: Buffer.from(offset === 0 ? 'ab' : 'cd').toString('base64'),
-        version: offset === 0
-          ? { rev: 1, meta: { a: 2, b: 3 } }
-          : { meta: { b: 3, a: 2 }, rev: 1 },
+        etag: '"etag-1"',
+        mtimeMs: '1700000001000',
+        fileSize: '4',
       });
     },
   });
@@ -684,24 +671,22 @@ await t('readFullBytes: version 为对象时按内容比较，存在性变化报
   assert.equal(Buffer.from(res.bytes).toString('utf8'), 'abcd');
 
   let calls = 0;
-  const versionDisappears = createWorkspaceService({
-    fetchImpl: async (url) => {
-      const offset = Number(new URL(url, 'http://localhost').searchParams.get('offset'));
+  const versionChanged = createWorkspaceService({
+    fetchImpl: async (_url, init) => {
+      const r = parseRangeHeader(init);
       calls += 1;
-      return mockResponse({
-        ok: true,
-        filename: 'v.bin',
-        offset,
-        length: 2,
+      return mockRangeResponse(r.start === 0 ? 'ab' : 'cd', {
+        status: 206,
+        start: r.start,
+        end: r.start + 1,
         totalBytes: 4,
-        eof: offset + 2 >= 4,
-        data: Buffer.from(offset === 0 ? 'ab' : 'cd').toString('base64'),
-        ...(offset === 0 ? { version: { rev: 1 } } : {}),
+        etag: r.start === 0 ? '"etag-1"' : '"etag-2"',
+        mtimeMs: '1700000001000',
       });
     },
   });
   await assert.rejects(
-    async () => versionDisappears.readFullBytes(
+    async () => versionChanged.readFullBytes(
       { mountId: 'default', agentId: 'hakimi' },
       { name: 'v.bin' }
     ),
@@ -713,25 +698,20 @@ await t('readFullBytes: version 为对象时按内容比较，存在性变化报
 await t('readFullBytes: 真实拉满 8MiB（128 × 64KiB），不是容量公式', async () => {
   const total = PREVIEW_MAX_BYTES;
   const chunkSize = 64 * 1024;
-  const chunkB64 = Buffer.alloc(chunkSize, 0x41).toString('base64');
+  const chunkBuf = Buffer.alloc(chunkSize, 0x41);
   let requests = 0;
 
   const service = createWorkspaceService({
-    fetchImpl: async (url) => {
-      const u = new URL(url, 'http://localhost');
-      const offset = Number(u.searchParams.get('offset'));
-      const maxLength = Number(u.searchParams.get('maxLength'));
+    fetchImpl: async (_url, init) => {
+      const r = parseRangeHeader(init);
       requests += 1;
-      assert.equal(maxLength, chunkSize, '每轮都只能请求 64KiB');
-      const length = Math.min(chunkSize, total - offset);
-      return mockResponse({
-        ok: true,
-        filename: 'big.bin',
-        offset,
-        length,
+      assert.equal(r.maxLength, chunkSize, '每轮都只能请求 64KiB');
+      const length = Math.min(chunkSize, total - r.start);
+      return mockRangeResponse(chunkBuf.subarray(0, length), {
+        status: 206,
+        start: r.start,
+        end: r.start + length - 1,
         totalBytes: total,
-        eof: offset + length >= total,
-        data: chunkB64,
       });
     },
   });
@@ -823,22 +803,37 @@ await t('upload: HTTP 200 部分失败不可吞', async () => {
   assert.equal(res.results[1].error, 'disk_full');
 });
 
-await t('previewChunk: 不发送宿主 dct 不存在的 versioned 字段', async () => {
-  let capturedUrl = null;
+await t('previewChunk: 改走 GET /api/workspace/content + Range，maxLength=0 走 HEAD', async () => {
+  const calls = [];
   const service = createWorkspaceService({
-    fetchImpl: async (url) => {
-      capturedUrl = url;
-      return mockResponse({ ok: true });
+    fetchImpl: async (url, init) => {
+      calls.push({ url, method: init?.method || 'GET', range: init?.headers?.Range || '' });
+      if ((init?.method || 'GET') === 'HEAD') {
+        return mockRangeResponse('', { status: 200, headers: { 'content-length': '16' }, etag: '"h1"' });
+      }
+      return mockRangeResponse('hello', { status: 206, start: 0, end: 4, totalBytes: 16, etag: '"h1"' });
     },
   });
-  await service.previewChunk(
+  const chunk = await service.previewChunk(
     { mountId: 'default', agentId: 'hakimi' },
     { name: 'a.txt', offset: 0, maxLength: 16 }
   );
-  const url = new URL(capturedUrl, 'http://localhost');
-  assert.equal(url.searchParams.has('versioned'), false);
-  assert.equal(url.searchParams.get('offset'), '0');
-  assert.equal(url.searchParams.get('maxLength'), '16');
+  const url = new URL(calls[0].url, 'http://localhost');
+  assert.equal(url.pathname, '/api/workspace/content');
+  assert.equal(calls[0].range, 'bytes=0-15');
+  assert.equal(chunk.offset, 0);
+  assert.equal(chunk.length, 5);
+  assert.equal(chunk.totalBytes, 16);
+  assert.equal(chunk.eof, false);
+  assert.equal(Buffer.from(chunk.data, 'base64').toString('utf8'), 'hello');
+
+  const headRes = await service.previewChunk(
+    { mountId: 'default', agentId: 'hakimi' },
+    { name: 'a.txt', offset: 0, maxLength: 0 }
+  );
+  assert.equal(calls[1].method, 'HEAD');
+  assert.equal(headRes.totalBytes, 16);
+  assert.equal(headRes.data, '');
 });
 
 /* ------------------------------------------------------------------ */
@@ -854,6 +849,328 @@ await t('downloadUrl: 规范同源 URL 生成并正确转义', () => {
   assert.equal(
     url,
     '/api/mobile/workspace/content?mountId=default&agentId=hakimi&subdir=my%20docs&name=photo%201.png'
+  );
+});
+
+/* ------------------------------------------------------------------ */
+/* 8. search: 工作区关键字搜索                                         */
+/* ------------------------------------------------------------------ */
+
+await t('search: 默认 root 必须显式要求 agentId', async () => {
+  let called = false;
+  const service = createWorkspaceService({
+    fetchImpl: async () => { called = true; return mockResponse({}); },
+  });
+  await assert.rejects(
+    async () => service.search({ mountId: 'default' }, 'notes'),
+    (err) => err.code === 'agent_id_required'
+  );
+  await assert.rejects(
+    async () => service.search({ mountId: 'default' }, ''),
+    (err) => err.code === 'agent_id_required'
+  );
+  assert.equal(called, false);
+});
+
+await t('search: 空查询或纯空白直接返回空结果且不发起网络请求', async () => {
+  let called = false;
+  const service = createWorkspaceService({
+    fetchImpl: async () => { called = true; return mockResponse({}); },
+  });
+
+  for (const q of ['', '   ', '\t\n', undefined]) {
+    const res = await service.search({ mountId: 'mount-alpha' }, q);
+    assert.deepEqual(res, {
+      ok: true,
+      rootId: 'mount-alpha',
+      mountId: 'mount-alpha',
+      agentId: '',
+      query: '',
+      results: [],
+    });
+  }
+
+  const defaultRes = await service.search({ mountId: 'default', agentId: 'hakimi' }, '  ');
+  assert.deepEqual(defaultRes, {
+    ok: true,
+    rootId: 'default',
+    mountId: 'default',
+    agentId: 'hakimi',
+    query: '',
+    results: [],
+  });
+  assert.equal(called, false);
+});
+
+await t('search: 发送规范 GET 请求（含空格 %20 转义与可选 agentId）并返回规范结果', async () => {
+  const urls = [];
+  const sampleResults = [
+    {
+      name: 'hello world.md',
+      relativePath: 'docs/hello world.md',
+      parentSubdir: 'docs',
+      isDir: false,
+      size: 128,
+      mtime: 1700000000000,
+    },
+  ];
+  const service = createWorkspaceService({
+    fetchImpl: async (url) => {
+      urls.push(url);
+      return mockResponse({
+        rootId: 'default',
+        mountId: 'default',
+        mount: 'default',
+        query: 'hello world',
+        results: sampleResults,
+      });
+    },
+  });
+
+  const res1 = await service.search({ mountId: 'default', agentId: 'hakimi' }, '  hello world  ');
+  assert.equal(
+    urls[0],
+    '/api/workspace/search?mountId=default&agentId=hakimi&q=hello%20world'
+  );
+  assert.deepEqual(res1, {
+    ok: true,
+    rootId: 'default',
+    mountId: 'default',
+    agentId: 'hakimi',
+    query: 'hello world',
+    results: sampleResults,
+  });
+
+  await service.search({ mountId: 'mount-alpha' }, 'report');
+  assert.equal(
+    urls[1],
+    '/api/workspace/search?mountId=mount-alpha&q=report'
+  );
+});
+
+await t('search: HTTP 200 返回 ok: false 时抛出带 code 的异常', async () => {
+  const service = createWorkspaceService({
+    fetchImpl: async () => mockResponse({ ok: false, error: 'search_disabled' }),
+  });
+
+  await assert.rejects(
+    async () => service.search({ mountId: 'default', agentId: 'hakimi' }, 'todo'),
+    (err) => err.code === 'search_disabled'
+  );
+});
+
+/* ------------------------------------------------------------------ */
+/* 9. actions: mkdir / writeText / rename / move / safeDelete          */
+/* ------------------------------------------------------------------ */
+
+await t('mkdir: 参数校验与 POST /api/workspace/actions 契约', async () => {
+  const calls = [];
+  const service = createWorkspaceService({
+    fetchImpl: async (url, init) => {
+      calls.push({ url, method: init?.method, body: JSON.parse(String(init?.body || '{}')) });
+      return mockResponse({ ok: true, subdir: 'docs', name: 'notes' });
+    },
+  });
+
+  await assert.rejects(
+    async () => service.mkdir({ mountId: 'default' }, { name: 'notes' }),
+    (err) => err.code === 'agent_id_required'
+  );
+  await assert.rejects(
+    async () => service.mkdir({ mountId: 'default', agentId: 'hakimi' }, { subdir: '../bad', name: 'notes' }),
+    (err) => err.code === 'path_traversal'
+  );
+  await assert.rejects(
+    async () => service.mkdir({ mountId: 'default', agentId: 'hakimi' }, { subdir: 'docs', name: 'bad/name' }),
+    (err) => err.code === 'invalid_file_name'
+  );
+  assert.equal(calls.length, 0);
+
+  const res1 = await service.mkdir(
+    { mountId: 'default', agentId: 'hakimi' },
+    { subdir: 'docs/', name: 'notes' }
+  );
+  assert.equal(res1.ok, true);
+  assert.equal(calls[0].url, '/api/workspace/actions');
+  assert.equal(calls[0].method, 'POST');
+  assert.deepEqual(calls[0].body, {
+    action: 'mkdir',
+    mountId: 'default',
+    agentId: 'hakimi',
+    subdir: 'docs',
+    name: 'notes',
+  });
+
+  await service.mkdir({ mountId: 'mount-alpha' }, { name: 'root-dir' });
+  assert.deepEqual(calls[1].body, {
+    action: 'mkdir',
+    mountId: 'mount-alpha',
+    subdir: '',
+    name: 'root-dir',
+  });
+});
+
+await t('writeText: 允许空字符串，拒绝非字符串，按需携带 expectedVersion', async () => {
+  const calls = [];
+  const service = createWorkspaceService({
+    fetchImpl: async (url, init) => {
+      calls.push({ url, method: init?.method, body: JSON.parse(String(init?.body || '{}')) });
+      return mockResponse({ ok: true, version: 'v2' });
+    },
+  });
+
+  for (const badContent of [null, 123, {}, []]) {
+    await assert.rejects(
+      async () => service.writeText(
+        { mountId: 'default', agentId: 'hakimi' },
+        { name: 'a.txt', content: badContent }
+      ),
+      (err) => err.code === 'invalid_content'
+    );
+  }
+  assert.equal(calls.length, 0);
+
+  await service.writeText(
+    { mountId: 'default', agentId: 'hakimi' },
+    { subdir: 'notes', name: 'empty.txt', content: '' }
+  );
+  assert.deepEqual(calls[0].body, {
+    action: 'writeText',
+    mountId: 'default',
+    agentId: 'hakimi',
+    subdir: 'notes',
+    name: 'empty.txt',
+    content: '',
+  });
+  assert.equal('expectedVersion' in calls[0].body, false);
+
+  await service.writeText(
+    { mountId: 'mount-alpha' },
+    { name: 'config.json', content: '{}', expectedVersion: 'v1' }
+  );
+  assert.deepEqual(calls[1].body, {
+    action: 'writeText',
+    mountId: 'mount-alpha',
+    subdir: '',
+    name: 'config.json',
+    content: '{}',
+    expectedVersion: 'v1',
+  });
+});
+
+await t('rename: 同名拒绝且不发请求，正常发送 rename 请求', async () => {
+  const calls = [];
+  const service = createWorkspaceService({
+    fetchImpl: async (url, init) => {
+      calls.push(JSON.parse(String(init?.body || '{}')));
+      return mockResponse({ ok: true });
+    },
+  });
+
+  await assert.rejects(
+    async () => service.rename(
+      { mountId: 'default', agentId: 'hakimi' },
+      { subdir: 'docs', oldName: 'a.txt', newName: 'a.txt' }
+    ),
+    (err) => err.code === 'same_name'
+  );
+  assert.equal(calls.length, 0);
+
+  await service.rename(
+    { mountId: 'default', agentId: 'hakimi' },
+    { subdir: 'docs', oldName: 'a.txt', newName: 'b.txt' }
+  );
+  assert.deepEqual(calls[0], {
+    action: 'rename',
+    mountId: 'default',
+    agentId: 'hakimi',
+    subdir: 'docs',
+    oldName: 'a.txt',
+    newName: 'b.txt',
+  });
+});
+
+await t('move: 拒绝同目录与自身/后代目录移动，合法目标正常发送 move 请求', async () => {
+  const calls = [];
+  const service = createWorkspaceService({
+    fetchImpl: async (url, init) => {
+      calls.push(JSON.parse(String(init?.body || '{}')));
+      return mockResponse({ ok: true });
+    },
+  });
+
+  // 同目录拒绝
+  await assert.rejects(
+    async () => service.move(
+      { mountId: 'default', agentId: 'hakimi' },
+      { subdir: 'docs/', name: 'a.txt', destSubdir: 'docs' }
+    ),
+    (err) => err.code === 'same_destination'
+  );
+
+  // 移动到自身或后代目录拒绝
+  for (const [subdir, name, destSubdir] of [
+    ['', 'folder', 'folder'],
+    ['', 'folder', 'folder/sub'],
+    ['a', 'b', 'a/b'],
+    ['a', 'b', 'a/b/c'],
+  ]) {
+    await assert.rejects(
+      async () => service.move(
+        { mountId: 'default', agentId: 'hakimi' },
+        { subdir, name, destSubdir }
+      ),
+      (err) => err.code === 'invalid_destination',
+      `应拒绝 ${subdir}/${name} -> ${destSubdir}`
+    );
+  }
+  assert.equal(calls.length, 0);
+
+  // 名称前缀相近但非自身/后代应允许
+  await service.move(
+    { mountId: 'default', agentId: 'hakimi' },
+    { subdir: '', name: 'b', destSubdir: 'b2' }
+  );
+  assert.deepEqual(calls[0], {
+    action: 'move',
+    mountId: 'default',
+    agentId: 'hakimi',
+    subdir: '',
+    name: 'b',
+    destSubdir: 'b2',
+  });
+});
+
+await t('safeDelete: 参数校验、POST 请求及 HTTP 200 ok: false 错误抛出', async () => {
+  const calls = [];
+  const service = createWorkspaceService({
+    fetchImpl: async (url, init) => {
+      const body = JSON.parse(String(init?.body || '{}'));
+      calls.push({ url, body });
+      if (body.name === 'missing.txt') {
+        return mockResponse({ ok: false, error: 'not_found' });
+      }
+      return mockResponse({ ok: true, deleted: true });
+    },
+  });
+
+  const okRes = await service.safeDelete(
+    { mountId: 'default', agentId: 'hakimi' },
+    { subdir: 'tmp', name: 'old.log' }
+  );
+  assert.equal(okRes.ok, true);
+  assert.equal(calls[0].url, '/api/workspace/actions');
+  assert.deepEqual(calls[0].body, {
+    action: 'safeDelete',
+    mountId: 'default',
+    agentId: 'hakimi',
+    subdir: 'tmp',
+    name: 'old.log',
+  });
+
+  await assert.rejects(
+    async () => service.safeDelete({ mountId: 'mount-alpha' }, { name: 'missing.txt' }),
+    (err) => err.code === 'not_found'
   );
 });
 

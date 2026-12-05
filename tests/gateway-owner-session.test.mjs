@@ -274,6 +274,7 @@ async function setup() {
     HANA_UPSTREAM_PORT: String(upstreamPort),
     HANA_GW_HOST: '127.0.0.1',
     HANA_GW_PORT: String(gatewayPort),
+    HANA_GW_AUTH_MODE: 'upstream',
     HANA_GW_LOG_WS: '',
   };
   for (const key of [
@@ -770,6 +771,32 @@ t('owner 代办：thinkingLevel 原样放行，非法形状 400', async () => {
     assert.equal(res.status, 400, `thinkingLevel=${JSON.stringify(bad)} 应被拒`);
     assert.deepEqual(JSON.parse(res.body), { error: 'invalid_request' });
     assert.equal(ownerHits.length, 0, '非法档位不应转给宿主');
+  }
+});
+
+t('owner 代办：memoryEnabled 仅放行严格布尔值，非布尔值 400 且不调上游', async () => {
+  for (const flag of [true, false]) {
+    resetState();
+    const res = await postOwner('/api/sessions/new', {
+      body: JSON.stringify({ agentId: 'agent-a', namespace: 'home', memoryEnabled: flag }),
+    });
+    assert.equal(res.status, 200, `memoryEnabled=${flag} 应放行，实际：${res.status} ${res.body}`);
+    assert.equal(ownerHits.length, 1);
+    assert.deepEqual(JSON.parse(ownerHits[0].body), {
+      agentId: 'agent-a',
+      namespace: 'home',
+      memoryEnabled: flag,
+    });
+  }
+
+  for (const bad of ['true', 'false', 1, 0, null, {}, []]) {
+    resetState();
+    const res = await postOwner('/api/sessions/new', {
+      body: JSON.stringify({ agentId: 'agent-a', memoryEnabled: bad }),
+    });
+    assert.equal(res.status, 400, `memoryEnabled=${JSON.stringify(bad)} 应被拒`);
+    assert.deepEqual(JSON.parse(res.body), { error: 'invalid_request' });
+    assert.equal(ownerHits.length, 0, '非法 memoryEnabled 不应转给宿主');
   }
 });
 

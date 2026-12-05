@@ -26,25 +26,15 @@
  *    控制器写在 <html> 上（theme.js 是纯模块，这里只借用它的值归一化，不碰存储与 DOM 根）。
  */
 
-import { FONT_SIZE_OPTIONS, DEFAULT_FONT_SIZE } from './settings-controller.js';
+import {
+  FONT_SIZE_OPTIONS,
+  DEFAULT_FONT_SIZE,
+  formatThinkingLevel,
+  isModelFavorite,
+  sortModelsWithFavorites,
+} from './settings-controller.js';
 import { DEFAULT_THEME_MODE, normalizeTheme } from './theme.js';
-
-/**
- * 思考级别中文友好映射（展示用，不硬编码集合枚举）
- */
-const THINKING_LEVEL_LABELS = {
-  off: '关闭',
-  low: '低',
-  medium: '中',
-  high: '高',
-  xhigh: '极高',
-  max: '最大',
-};
-
-function formatThinkingLevel(level) {
-  if (!level) return '';
-  return THINKING_LEVEL_LABELS[level] || level;
-}
+import { blurFocusWithin } from './dom-focus.js';
 
 /**
  * 聊天视图模式：只是宿主桌面端两种聊天视图的开关值，与模型、思考级别完全无关。
@@ -81,23 +71,40 @@ const THEME_HINT = '跟随系统时，随手机的深浅设置自动切换。';
  * @param {HTMLElement} [options.container] 外部传入的挂载容器（必选）
  * @param {Document} [options.document] Document 实例（单测可注入）
  * @param {Function} [options.onClose] 关闭面板回调
+ * @param {Function} [options.onAfterClose] 面板实际收起后的收尾回调
+ * @param {((bodyEl: HTMLElement) => void) | null} [options.onRenderExtraSections] 追加渲染额外设置分区的回调
+ * @param {() => boolean} [options.canCloseOnEscape] 按 Escape 前询问宿主是否允许关（例如上层盖着诊断面板时不关设置）
  * @param {Function} [options.onSelectModel] 选择模型回调 (modelId, provider) => void
+ * @param {Function} [options.onToggleFavorite] 切换模型收藏回调 (modelId, provider) => any
+ * @param {Function} [options.onRefreshModels] 刷新模型目录回调 () => any
+ * @param {Function} [options.onLoadProviders] 按需加载供应商汇总回调 () => any
+ * @param {Function} [options.onTestProvider] 测试供应商连通性回调 (name) => any
  * @param {Function} [options.onSelectThinkingLevel] 选择思考级别回调 (level) => void
+ * @param {Function} [options.onRetryThinking] 重试加载思考级别回调 () => void
  * @param {Function} [options.onSelectFontSize] 选择字号回调 (fontSize) => void
  * @param {Function} [options.onSelectTheme] 选择外观三档回调 (mode: 'auto' | 'light' | 'dark') => void
  * @param {'auto'|'light'|'dark'} [options.themeMode] 当前外观档位，用来标记选中项
  * @param {Function} [options.onSelectViewMode] 选择聊天视图回调 (mode: 'serene' | 'classic') => void，可为 async
  * @param {'serene'|'classic'} [options.viewMode] 当前聊天视图模式，用来标记选中项
  * @param {Function} [options.onRetry] 点击重新加载回调 () => void
+ * @param {Function} [options.onNotice] 提示回调 (msg) => void
  * @param {Function} [options.onServerMode] 点击「切换接入方式」回调 () => void
  * @param {Function} [options.onLogout] 点击「退出登录」回调 () => void
+ * @param {Function} [options.onOpenDiagnostics] 点击「诊断信息」回调 () => void
  * @param {boolean} [options.applyFontSizeToRoot=true] 是否自动将字号更新到 documentElement
  */
 export function createSettingsView({
   container,
   document: customDoc,
   onClose = () => {},
+  onAfterClose = null,
+  onRenderExtraSections = null,
+  canCloseOnEscape = () => true,
   onSelectModel = () => {},
+  onToggleFavorite = () => {},
+  onRefreshModels = () => {},
+  onLoadProviders = () => {},
+  onTestProvider = () => {},
   onSelectThinkingLevel = () => {},
   onRetryThinking = () => {},
   onSelectFontSize = () => {},
@@ -109,6 +116,7 @@ export function createSettingsView({
   onNotice = () => {},
   onServerMode = () => {},
   onLogout = () => {},
+  onOpenDiagnostics = () => {},
   applyFontSizeToRoot = true,
 } = {}) {
   if (!container) {
@@ -121,6 +129,9 @@ export function createSettingsView({
   }
 
   let isOpenState = false;
+  let modelListExpanded = false;
+  let providersExpanded = false;
+  let refreshInFlight = false;
   let currentState = null;
   let prevOverflow = '';
   let isLockedScroll = false;
@@ -152,13 +163,30 @@ export function createSettingsView({
 
   // 键盘 ESC 监听
   function handleKeyDown(e) {
-    if (e.key === 'Escape' && isOpenState) {
+    if (e.key === 'Escape' && isOpenState && canCloseOnEscape()) {
       close();
       onClose();
     }
   }
 
   // 构建外层框架
+  /**
+   * 「关着」不能只靠 translateX：节点仍在焦点与读屏序列里。
+   * inert + aria-hidden 不碰 display / transform，所以滑入滑出动画照旧。
+   * 极简夹具（app_harness 的 makeNode）不一定实现 removeAttribute，按能力降级。
+   * 关之前先把仍在抽屉里的焦点退掉，避免 Chromium/WebView 报 Blocked aria-hidden。
+   */
+  function setDrawerHidden(hidden) {
+    if (!drawerEl || typeof drawerEl.setAttribute !== 'function') return;
+    if (hidden) blurFocusWithin(doc, drawerEl, container);
+    drawerEl.setAttribute('aria-hidden', hidden ? 'true' : 'false');
+    if (hidden) {
+      drawerEl.setAttribute('inert', '');
+      return;
+    }
+    if (typeof drawerEl.removeAttribute === 'function') drawerEl.removeAttribute('inert');
+  }
+
   function buildShell() {
     container.innerHTML = '';
 
@@ -201,6 +229,8 @@ export function createSettingsView({
     drawerEl.appendChild(bodyEl);
 
     container.appendChild(drawerEl);
+    // 初始就是关着的
+    setDrawerHidden(true);
 
     if (doc.addEventListener) {
       doc.addEventListener('keydown', handleKeyDown);
@@ -225,6 +255,7 @@ export function createSettingsView({
 
   // 右箭头图标：与头部关闭按钮同一套 stroke 风格，避免引入图标库
   const CHEVRON_SVG = '<svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M9 18l6-6-6-6"/></svg>';
+const CHEVRON_DOWN_SVG = '<svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M6 9l6 6 6-6"/></svg>';
 
   /**
    * 把选中态就地画到两个按钮上。
@@ -242,23 +273,37 @@ export function createSettingsView({
 
   /**
    * 点选聊天视图。
-   * 回调可能是 async（父层要写宿主 /api/preferences/chat-ui），只发意图不 await：
-   * 选中态先本地迁移，写入结果与失败提示都由父层负责，不阻塞一次点击。
+   * 回调可能是 async（父层要写宿主 /api/preferences/chat-ui），不阻塞一次点击：
+   * 选中态先本地迁移，失败再退回去。
+   *
+   * 两条失败通道都得回落：父层的 chat-view-mode.set() 写失败时**不 reject**，
+   * 它只把真实状态回滚并 resolve(false)。只在 rejection 上做处理等于没处理，
+   * 面板会一直停在一个没生效的选项上（而且宿主偏好早就是旧值了）。
    */
   function selectViewMode(mode) {
     const next = normalizeViewMode(mode);
     if (!next || next === localViewMode) return;
+    const previous = localViewMode;
     localViewMode = next;
     paintViewModeSelection();
+
+    const rollback = (err) => {
+      if (err) console.warn('[SettingsView] 切换聊天视图失败', err);
+      // 期间又点了别的：那一次才是用户的最新意图，不能拿旧值盖新值
+      if (localViewMode !== next) return;
+      localViewMode = previous;
+      paintViewModeSelection();
+    };
+
     try {
       const ret = onSelectViewMode(next);
       if (ret && typeof ret.then === 'function') {
-        ret.then(null, (err) => {
-          console.warn('[SettingsView] 切换聊天视图失败', err);
-        });
+        ret.then((ok) => {
+          if (ok === false) rollback(null);
+        }, rollback);
       }
     } catch (err) {
-      console.warn('[SettingsView] 切换聊天视图失败', err);
+      rollback(err);
     }
   }
 
@@ -384,6 +429,29 @@ export function createSettingsView({
     return sec;
   }
 
+  /** 排障（C2）：入口放账号之前——低频，但出问题时要能想起来在哪。 */
+  function buildDiagnosticsSection() {
+    const sec = el('div', 'settings-section settings-section-diagnostics');
+    const head = el('div', 'settings-section-head');
+    head.appendChild(el('div', 'settings-section-title', '排障'));
+    head.appendChild(el('div', 'settings-section-desc', '给技术支持看的一份快照'));
+    sec.appendChild(head);
+
+    const row = el('button', 'settings-link-row');
+    row.setAttribute('type', 'button');
+    const textBox = el('div', 'settings-link-text');
+    textBox.appendChild(el('div', 'settings-link-title', '诊断信息'));
+    textBox.appendChild(el('div', 'settings-link-desc', '事件类型、连接状态、失败请求；不含消息内容'));
+    row.appendChild(textBox);
+    const arrow = el('span', 'settings-link-arrow');
+    arrow.innerHTML = CHEVRON_SVG;
+    row.appendChild(arrow);
+    // 只发意图：面板怎么建、数据从哪取都在 app。
+    row.addEventListener('click', () => onOpenDiagnostics());
+    sec.appendChild(row);
+    return sec;
+  }
+
   /** 账号：破坏性操作，固定放内容区最底部，用弱危险态与常规配置区分。 */
   function buildAccountSection() {
     const sec = el('div', 'settings-section settings-section-account');
@@ -418,7 +486,11 @@ export function createSettingsView({
     // 外观置顶：模型拉失败时，用户第一件想干的事就是先把眼睛救回来
     bodyEl.appendChild(buildThemeSection());
     bodyEl.appendChild(buildChatViewSection());
+    if (typeof onRenderExtraSections === 'function') {
+      onRenderExtraSections(bodyEl);
+    }
     bodyEl.appendChild(buildConnectionSection());
+    bodyEl.appendChild(buildDiagnosticsSection());
     bodyEl.appendChild(buildAccountSection());
   }
 
@@ -430,6 +502,7 @@ export function createSettingsView({
     isOpenState = true;
     if (maskEl) maskEl.hidden = false;
     if (drawerEl) drawerEl.classList.add('open');
+    setDrawerHidden(false);
 
     // 锁定 body 滚动
     if (doc.body && doc.body.style) {
@@ -440,18 +513,63 @@ export function createSettingsView({
   }
 
   /**
+   * 同步手风琴区块的折叠/展开态；折叠前先清焦点，避免隐藏容器残留焦点。
+   */
+  function applyAccordionState({ sectionEl, summaryBtn, listEl, expanded }) {
+    const openState = Boolean(expanded);
+    if (!openState) blurFocusWithin(doc, listEl);
+    if (sectionEl && sectionEl.classList && typeof sectionEl.classList.toggle === 'function') {
+      sectionEl.classList.toggle('is-expanded', openState);
+    }
+    if (summaryBtn) {
+      if (summaryBtn.classList && typeof summaryBtn.classList.toggle === 'function') {
+        summaryBtn.classList.toggle('is-expanded', openState);
+      }
+      if (typeof summaryBtn.setAttribute === 'function') {
+        summaryBtn.setAttribute('aria-expanded', openState ? 'true' : 'false');
+      }
+    }
+    if (listEl) {
+      listEl.hidden = !openState;
+      if (listEl.classList && typeof listEl.classList.toggle === 'function') {
+        listEl.classList.toggle('is-collapsed', !openState);
+      }
+    }
+  }
+
+  /**
    * 关闭面板
    */
   function close() {
     if (!isOpenState) return;
     isOpenState = false;
+    modelListExpanded = false;
+    providersExpanded = false;
+    if (bodyEl && typeof bodyEl.querySelector === 'function') {
+      applyAccordionState({
+        sectionEl: bodyEl.querySelector('.settings-section-models'),
+        summaryBtn: bodyEl.querySelector('.settings-model-summary'),
+        listEl: bodyEl.querySelector('.settings-model-list'),
+        expanded: false,
+      });
+      applyAccordionState({
+        sectionEl: bodyEl.querySelector('.settings-section-providers'),
+        summaryBtn: bodyEl.querySelector('.settings-providers-summary'),
+        listEl: bodyEl.querySelector('.settings-providers-body'),
+        expanded: false,
+      });
+    }
     if (maskEl) maskEl.hidden = true;
     if (drawerEl) drawerEl.classList.remove('open');
+    setDrawerHidden(true);
 
     // 恢复 body 滚动
     if (isLockedScroll && doc.body && doc.body.style) {
       doc.body.style.overflow = prevOverflow;
       isLockedScroll = false;
+    }
+    if (typeof onAfterClose === 'function') {
+      onAfterClose();
     }
   }
 
@@ -482,7 +600,9 @@ export function createSettingsView({
     bodyEl.innerHTML = '';
 
     // 1. 加载中态
-    if (state.status === 'loading') {
+    // idle = 还没请求过：冷启动与登出复位都会先到这里，不能当成「已加载但零模型」
+    // 把「未检测到可用模型配置」甩给用户。
+    if (state.status === 'loading' || state.status === 'idle') {
       const loadingBox = el('div', 'settings-loading');
       const spinner = el('div', 'settings-spinner');
       const text = el('span', 'settings-loading-text', '正在加载中...');
@@ -515,31 +635,103 @@ export function createSettingsView({
     // 3. 正常状态
 
     // ================== A. 模型选择区块 ==================
+    /** @type {Array<{ id: string, name?: string, provider?: string }>} */
+    const rawModels = Array.isArray(state.models) ? state.models : [];
+    const sortedModels = sortModelsWithFavorites(rawModels, state.favorites);
     const modelSec = el('div', 'settings-section settings-section-models');
     const modelSecHead = el('div', 'settings-section-head');
     const modelTitle = el('div', 'settings-section-title', '语言模型');
     const isStreaming = state.streaming === true;
     const isSaving = state.savingModel === true;
-    const modelBadgeText = isSaving ? '正在切换' : isStreaming ? '正在生成' : `${state.models.length} 可用`;
+    const isRefreshingModels = state.refreshingModels === true;
+    const modelBadgeText = isSaving ? '正在切换' : isStreaming ? '正在生成' : `${rawModels.length} 可用`;
     const modelCount = el('div', `settings-section-badge${(isStreaming || isSaving) ? ' warning' : ''}`, modelBadgeText);
+
+    const modelActions = el('div', 'settings-section-head-actions');
+    const refreshModelsBtn = el(
+      'button',
+      `settings-refresh-models-btn${isRefreshingModels ? ' is-refreshing' : ''}`,
+      isRefreshingModels ? '刷新中…' : '刷新模型',
+    );
+    refreshModelsBtn.setAttribute('type', 'button');
+    refreshModelsBtn.setAttribute('aria-label', '刷新模型');
+    if (isRefreshingModels) {
+      refreshModelsBtn.disabled = true;
+    }
+    refreshModelsBtn.addEventListener('click', () => {
+      if (state.refreshingModels === true || refreshInFlight) return;
+      refreshInFlight = true;
+      try {
+        const ret = onRefreshModels();
+        Promise.resolve(ret)
+          .catch(() => {})
+          .finally(() => {
+            refreshInFlight = false;
+          });
+      } catch {
+        refreshInFlight = false;
+      }
+    });
+
+    modelActions.appendChild(refreshModelsBtn);
+    modelActions.appendChild(modelCount);
     modelSecHead.appendChild(modelTitle);
-    modelSecHead.appendChild(modelCount);
+    modelSecHead.appendChild(modelActions);
     modelSec.appendChild(modelSecHead);
 
-    if (state.models.length === 0) {
+    if (rawModels.length === 0) {
       const emptyBox = el('div', 'settings-empty-tip', '未检测到可用模型配置');
       modelSec.appendChild(emptyBox);
     } else {
+      const activeModel = state.currentProvider
+        ? rawModels.find((m) => m.id === state.currentModelId && m.provider === state.currentProvider) || null
+        : null;
+      const summaryName = activeModel
+        ? (activeModel.name || activeModel.id)
+        : (state.currentModelId || '未选择模型');
+      const summaryProviderKey = activeModel
+        ? activeModel.provider
+        : (state.currentProvider || '');
+      const summaryProvider = summaryProviderKey
+        ? ((state.providerDisplayNames && state.providerDisplayNames[summaryProviderKey]) || summaryProviderKey)
+        : '';
+
+      const summaryBtn = el('button', 'settings-model-summary');
+      summaryBtn.setAttribute('type', 'button');
+      summaryBtn.setAttribute(
+        'aria-label',
+        `当前模型：${summaryName}${summaryProvider ? `（${summaryProvider}）` : ''}，${rawModels.length} 可用`,
+      );
+
+      const summaryInfo = el('div', 'settings-model-summary-info');
+      summaryInfo.appendChild(el('div', 'settings-model-summary-label', '当前模型'));
+      summaryInfo.appendChild(el('div', 'settings-model-summary-name', summaryName));
+      if (summaryProvider) {
+        summaryInfo.appendChild(el('div', 'settings-model-summary-provider', summaryProvider));
+      }
+
+      const summaryMeta = el('div', 'settings-model-summary-meta');
+      summaryMeta.appendChild(el('span', 'settings-model-summary-count', `${rawModels.length} 可用`));
+      const summaryChevron = el('span', 'settings-model-summary-chevron');
+      summaryChevron.setAttribute('aria-hidden', 'true');
+      summaryChevron.innerHTML = CHEVRON_DOWN_SVG;
+      summaryMeta.appendChild(summaryChevron);
+
+      summaryBtn.appendChild(summaryInfo);
+      summaryBtn.appendChild(summaryMeta);
+
       const modelList = el('div', 'settings-model-list');
-      for (const m of state.models) {
+      for (const m of sortedModels) {
         // 模型身份必须按 provider + id 组合明确匹配，防止不同厂商同名 id 同时高亮；provider 未知时绝不假认选中
         const isCurrent = Boolean(state.currentProvider) && (
           m.id === state.currentModelId && m.provider === state.currentProvider
         );
+        const isFav = isModelFavorite(m, state.favorites);
         const isDisabled = (!isCurrent && isStreaming) || isSaving;
-        const itemCls = `settings-model-item${isCurrent ? ' active' : ''}${isDisabled ? ' disabled' : ''}`;
-        const item = el('button', itemCls);
-        item.setAttribute('type', 'button');
+        const itemCls = `settings-model-item${isCurrent ? ' active' : ''}${isDisabled ? ' disabled' : ''}${isFav ? ' is-favorite' : ''}`;
+        const item = el('div', itemCls);
+        item.setAttribute('role', 'button');
+        item.setAttribute('tabindex', isDisabled ? '-1' : '0');
         item.setAttribute('data-model-id', m.id);
         item.setAttribute('data-provider', m.provider);
         item.setAttribute('data-model-key', `${m.provider}/${m.id}`);
@@ -557,10 +749,25 @@ export function createSettingsView({
         const checkEl = el('div', 'settings-model-check');
         checkEl.innerHTML = '<svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.5" stroke-linecap="round"><polyline points="20 6 9 17 4 12"/></svg>';
 
+        const favBtn = el('button', `settings-model-fav${isFav ? ' is-favorite' : ''}`, isFav ? '★' : '☆');
+        favBtn.setAttribute('type', 'button');
+        favBtn.setAttribute('aria-label', '收藏模型');
+        favBtn.setAttribute('aria-pressed', isFav ? 'true' : 'false');
+        favBtn.addEventListener('click', (/** @type {MouseEvent} */ e) => {
+          e?.stopPropagation?.();
+          onToggleFavorite(m.id, m.provider || '');
+        });
+        favBtn.addEventListener('keydown', (/** @type {KeyboardEvent} */ e) => {
+          if (e.key === 'Enter' || e.key === ' ') {
+            e.stopPropagation?.();
+          }
+        });
+
         item.appendChild(infoBox);
         item.appendChild(checkEl);
+        item.appendChild(favBtn);
 
-        item.addEventListener('click', () => {
+        const activateItem = () => {
           if (isCurrent) return;
           if (state.savingModel) return;
           if (state.streaming) {
@@ -568,11 +775,45 @@ export function createSettingsView({
             return;
           }
           onSelectModel(m.id, m.provider);
+        };
+
+        item.addEventListener('click', (/** @type {MouseEvent} */ e) => {
+          if (e?.target && typeof (/** @type {any} */ (e.target)).closest === 'function'
+            && (/** @type {Element} */ (e.target)).closest('.settings-model-fav')) {
+            return;
+          }
+          activateItem();
+        });
+
+        item.addEventListener('keydown', (/** @type {KeyboardEvent} */ e) => {
+          if (e.target !== item) return;
+          if (e.key === 'Enter' || e.key === ' ') {
+            e.preventDefault();
+            activateItem();
+          }
         });
 
         modelList.appendChild(item);
       }
+
+      summaryBtn.addEventListener('click', () => {
+        modelListExpanded = !modelListExpanded;
+        applyAccordionState({
+          sectionEl: modelSec,
+          summaryBtn,
+          listEl: modelList,
+          expanded: modelListExpanded,
+        });
+      });
+
+      modelSec.appendChild(summaryBtn);
       modelSec.appendChild(modelList);
+      applyAccordionState({
+        sectionEl: modelSec,
+        summaryBtn,
+        listEl: modelList,
+        expanded: modelListExpanded,
+      });
     }
     bodyEl.appendChild(modelSec);
 
@@ -621,16 +862,21 @@ export function createSettingsView({
       thinkSec.appendChild(retryBtn);
     } else if (thinkStatus === 'ready' && levels.length > 0) {
       const segGroup = el('div', 'settings-segmented-control settings-level-group');
+      // 写进行中把格子禁掉：controller 的思考写是单飞，第二次点击只会拿到 null 被静默丢弃。
+      const isSavingLevel = state.savingThinkingLevel === true;
       for (const lvl of levels) {
         const isCurrentLvl = lvl === state.thinkingLevel;
         const btn = el('button', `settings-segment-btn settings-level-btn${isCurrentLvl ? ' active' : ''}`);
         btn.setAttribute('type', 'button');
         btn.setAttribute('data-level', lvl);
+        if (isSavingLevel) btn.disabled = true;
 
         const labelText = formatThinkingLevel(lvl);
         btn.textContent = labelText;
 
         btn.addEventListener('click', () => {
+          // disabled 已挡住真实点击；这里是合成点击 / 老宿主的第二道闸
+          if (isSavingLevel) return;
           if (!isCurrentLvl) {
             onSelectThinkingLevel(lvl);
           }
@@ -643,6 +889,154 @@ export function createSettingsView({
       thinkSec.appendChild(unsupported);
     }
     bodyEl.appendChild(thinkSec);
+
+    // ================== B2. 模型供应商与测速（默认折叠，展开才加载） ==================
+    const provSec = el('div', 'settings-section settings-section-providers');
+    const provSecHead = el('div', 'settings-section-head');
+    provSecHead.appendChild(el('div', 'settings-section-title', '模型供应商与测速'));
+    provSecHead.appendChild(el('div', 'settings-section-desc', '连接摘要与测试'));
+    provSec.appendChild(provSecHead);
+
+    const providersList = Array.isArray(state.providers) ? state.providers : [];
+    const provStatus = state.providersStatus || 'idle';
+    const provSummaryBtn = el('button', 'settings-providers-summary');
+    provSummaryBtn.setAttribute('type', 'button');
+    const provSummarySubText = provStatus === 'loading'
+      ? '正在读取供应商…'
+      : provStatus === 'error'
+        ? '读取失败，点击重试'
+        : provStatus === 'ready'
+          ? `${providersList.length} 个已配置供应商`
+          : '点击展开配置摘要与连通性测速';
+    provSummaryBtn.setAttribute('aria-label', `模型供应商与测速，${provSummarySubText}`);
+
+    const provSummaryInfo = el('div', 'settings-providers-summary-info');
+    provSummaryInfo.appendChild(el('div', 'settings-providers-summary-title', '供应商连接状态'));
+    provSummaryInfo.appendChild(el('div', 'settings-providers-summary-sub', provSummarySubText));
+
+    const provSummaryMeta = el('div', 'settings-providers-summary-meta');
+    if (provStatus === 'ready') {
+      provSummaryMeta.appendChild(el('span', 'settings-providers-summary-count', `${providersList.length}`));
+    }
+    const provChevron = el('span', 'settings-providers-summary-chevron');
+    provChevron.setAttribute('aria-hidden', 'true');
+    provChevron.innerHTML = CHEVRON_DOWN_SVG;
+    provSummaryMeta.appendChild(provChevron);
+
+    provSummaryBtn.appendChild(provSummaryInfo);
+    provSummaryBtn.appendChild(provSummaryMeta);
+
+    const provBody = el('div', 'settings-providers-body');
+    if (provStatus === 'loading' && providersList.length === 0) {
+      provBody.appendChild(el('div', 'settings-unsupported-tip', '正在读取供应商配置…'));
+    } else if (provStatus === 'error') {
+      provBody.appendChild(el('div', 'settings-unsupported-tip', state.providersError || '供应商信息读取失败'));
+      const retryProvBtn = el('button', 'settings-btn settings-providers-retry-btn', '重试');
+      retryProvBtn.setAttribute('type', 'button');
+      retryProvBtn.addEventListener('click', () => onLoadProviders());
+      provBody.appendChild(retryProvBtn);
+    } else if (provStatus === 'ready' && providersList.length === 0) {
+      provBody.appendChild(el('div', 'settings-empty-tip', '未检测到已配置供应商'));
+    } else if (providersList.length > 0) {
+      const listEl = el('div', 'settings-providers-list');
+      const resultsMap = state.providerTestResults && typeof state.providerTestResults === 'object'
+        ? state.providerTestResults
+        : {};
+      const activeTesting = typeof state.testingProvider === 'string' && state.testingProvider
+        ? state.testingProvider
+        : null;
+
+      for (const p of providersList) {
+        const card = el('div', 'settings-provider-card');
+        card.setAttribute('data-provider-name', p.name);
+
+        const cardHead = el('div', 'settings-provider-head');
+        const displayName = (state.providerDisplayNames && state.providerDisplayNames[p.name]) || p.displayName || p.name;
+        const nameWrap = el('div', 'settings-provider-name-wrap');
+        nameWrap.appendChild(el('div', 'settings-provider-name', displayName));
+        if (displayName !== p.name) {
+          nameWrap.appendChild(el('div', 'settings-provider-code', p.name));
+        }
+
+        const isTestingThis = activeTesting === p.name;
+        const testBtn = el(
+          'button',
+          `settings-provider-test-btn${isTestingThis ? ' is-testing' : ''}`,
+          isTestingThis ? '测试中…' : '测试',
+        );
+        testBtn.setAttribute('type', 'button');
+        testBtn.setAttribute('data-provider-name', p.name);
+        if (activeTesting) {
+          testBtn.disabled = true;
+        }
+        testBtn.addEventListener('click', () => {
+          if (state.testingProvider) return;
+          onTestProvider(p.name);
+        });
+
+        cardHead.appendChild(nameWrap);
+        cardHead.appendChild(testBtn);
+        card.appendChild(cardHead);
+
+        const metaRow = el('div', 'settings-provider-meta');
+        metaRow.appendChild(el('span', 'settings-provider-tag', p.api || '默认协议'));
+        metaRow.appendChild(el('span', 'settings-provider-tag', p.host || '未配置地址'));
+        metaRow.appendChild(el('span', 'settings-provider-tag', `${Number(p.modelsCount) || 0} 模型`));
+        if (p.enabled === false) {
+          metaRow.appendChild(el('span', 'settings-provider-tag', '已停用'));
+        }
+        card.appendChild(metaRow);
+
+        if (p.configError) {
+          card.appendChild(el('div', 'settings-provider-config-error', p.configError));
+        }
+
+        const testRes = resultsMap[p.name];
+        if (testRes) {
+          const resultText = testRes.ok
+            ? [
+              '可用',
+              testRes.latencyMs != null ? `${testRes.latencyMs}ms` : null,
+              testRes.modelsCount != null ? `${testRes.modelsCount} 模型` : null,
+            ].filter(Boolean).join(' · ')
+            : `失败：${testRes.error || (testRes.status != null ? `HTTP ${testRes.status}` : '连接失败')}`;
+          const resultEl = el(
+            'div',
+            `settings-provider-result ${testRes.ok ? 'is-ok' : 'is-error'}`,
+            resultText,
+          );
+          card.appendChild(resultEl);
+        }
+
+        listEl.appendChild(card);
+      }
+      provBody.appendChild(listEl);
+    } else {
+      provBody.appendChild(el('div', 'settings-unsupported-tip', '展开以读取供应商配置与测速'));
+    }
+
+    provSummaryBtn.addEventListener('click', () => {
+      providersExpanded = !providersExpanded;
+      applyAccordionState({
+        sectionEl: provSec,
+        summaryBtn: provSummaryBtn,
+        listEl: provBody,
+        expanded: providersExpanded,
+      });
+      if (providersExpanded) {
+        onLoadProviders();
+      }
+    });
+
+    provSec.appendChild(provSummaryBtn);
+    provSec.appendChild(provBody);
+    applyAccordionState({
+      sectionEl: provSec,
+      summaryBtn: provSummaryBtn,
+      listEl: provBody,
+      expanded: providersExpanded,
+    });
+    bodyEl.appendChild(provSec);
 
     // ================== C. 外观区块（正文字号） ==================
     const appearSec = el('div', 'settings-section settings-section-appearance');
@@ -696,6 +1090,9 @@ export function createSettingsView({
     titleBoxEl = null;
     closeBtnEl = null;
     bodyEl = null;
+    modelListExpanded = false;
+    providersExpanded = false;
+    refreshInFlight = false;
     currentState = null;
     localViewMode = initialViewMode;
     localThemeMode = normalizeTheme(themeMode);

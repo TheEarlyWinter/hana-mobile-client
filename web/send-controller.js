@@ -39,6 +39,9 @@ export function createSendController({
     let stillWorking;
     let session;
     let problem;
+    // 技能与正文/附件同一 tick 冻结：上传或等 WS 期间改选不影响本条。
+    let skillSnapshot = null;
+    let skillNames = [];
     try {
       draft = prepared ? preparedDraft || {} : (readDraft() || {});
       rawText = typeof draft.rawText === 'string' ? draft.rawText : '';
@@ -47,6 +50,8 @@ export function createSendController({
       const outgoingText = typeof draft.outgoingText === 'string' ? draft.outgoingText : rawText;
       text = outgoingText.trim();
       attachments = Array.isArray(draft.attachments) ? [...draft.attachments] : [];
+      skillSnapshot = draft.skillSnapshot || null;
+      skillNames = (draft.skills ?? []).slice();
       ready = attachments.filter((attachment) => attachment && attachment.base64);
       shown = ready.map((attachment) => ({
         src: attachment.previewUrl,
@@ -132,6 +137,7 @@ export function createSendController({
         text,
         attachments: ready,
         inputId,
+        skills: skillNames,
         // steer：本轮还在跑的时候把这段话“插”进去，而不是开新的一轮。
         type: delivery,
         ...(prepared && draft.feed ? {
@@ -146,7 +152,20 @@ export function createSendController({
 
       // sendFrame 成功就是对外不可逆边界；必须先记账，再进入任何本地结算。
       if (result) result.frameWritten = true;
-      await commitSent({ rawText, text, attachments: ready, inputId, shown, delivery, prepared });
+      await commitSent({
+        rawText,
+        // 本地气泡、去重记账用帧里的正文（只有文档没正文时是补上的那句）。
+        // rawText 不动：它才是「输入框原文」，清草稿的判定只能靠它。
+        text: frame.text,
+        attachments: ready,
+        inputId,
+        shown,
+        delivery,
+        prepared,
+        // 没选技能就不加字段：既有提交契约保持不变，也少一份无用令牌。
+        ...(skillNames.length ? { skills: skillNames } : {}),
+        ...(skillSnapshot ? { skillSnapshot } : {}),
+      });
       if (result) result.committed = true;
     } catch (error) {
       if (prepared) {

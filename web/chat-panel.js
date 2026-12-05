@@ -25,13 +25,15 @@
  *
  * 依赖注入：模块自己不读全局状态、不 import app、不认识 S。document / getElement / 两个状态
  * 袋子 / 复制实现全部由装配层传；单测缝只有 createRenderer（装配层测试用它换成假渲染器，
- * 验证 setViewMode 真的转发出去），生产装配不传。提示与滚动不开放注入：模块内就有确定的默认实现
- * （提示转给 flash 的 info 层，滚动带老 WebView 降级），多开两个口子只会让契约变长。
+ * 验证 setViewMode 真的转发出去），生产装配不传。提示与滚动不开放样式注入：模块内就有确定的默认实现
+ * （提示转给 flash 的 info 层，滚动带老 WebView 降级）。唯一多出来的口子是 dismissFlash：
+ * 定位的「进行中」状态条必须能按 id 收掉，而 flash 本身只返回快照、不带 dismiss。
  */
 
 import { createChatRenderer, findTurnByText } from './chat-renderer.js';
 import { createSearchJump } from './search-jump.js';
 import { installCodeCopy } from './code-copy.js';
+import { hydrateMath } from './math-hydrator.js';
 
 /** 等首屏的子节点：最多 20 轮，每轮 100ms（合计 2 秒）。原样搬自 app.js。 */
 const TRANSCRIPT_WAIT_ROUNDS = 20;
@@ -63,6 +65,8 @@ function defaultScrollIntoView(el) {
  * @param {{paint?: Function, agentUrlById?: Function, userUrl?: Function}} [options.avatars]
  *   三个头像钩子：画头像、按 id 取 Agent 头像、当前用户头像
  * @param {Function} [options.flash] 提示条（定位失败的提示转给它），可缺
+ * @param {(id: any) => void} [options.dismissFlash] 按 show 返回的 id 关掉一条提示（app 传 toaster.dismiss），
+ *        可缺；缺了定位的「进行中」状态就只能等用户自己点 ✕
  * @param {(busy: boolean) => void} [options.onBusyChange] 一轮开始/结束/重置时回报给宿主
  * @param {Function} [options.formatSereneSummary] 沉静摘要文案（turn-summary 的 sereneSummary）
  * @param {Function} [options.renderSubagent] 历史里的子代理条目交给宿主视图画
@@ -72,6 +76,7 @@ function defaultScrollIntoView(el) {
  * @param {Function} [options.getHistoryView] 历史容器（app 传 `() => conv.historyView`）
  * @param {Function} [options.onBlocksRendered] 宿主附加的「渲染后」钩子，排在代码块复制之后
  * @param {Function} [options.showHint] 定位结束时的用户可见提示；默认 `flash(text, { level: 'info' })`
+ * @param {(text: string|null) => void} [options.onProgress] 定位进行中的状态；默认挂一条 sticky info 到 flash
  * @param {((el: Element) => void)|null} [options.scrollIntoView] 滚动实现；默认带老 WebView 降级
  * @param {Function} [options.createRenderer] 单测缝：默认 createChatRenderer
  * @returns {{
@@ -91,6 +96,7 @@ export function createChatPanel({
   fileUrls = null,
   avatars = {},
   flash = null,
+  dismissFlash = null,
   onBusyChange = () => {},
   formatSereneSummary = null,
   renderSubagent = null,
@@ -115,6 +121,41 @@ export function createChatPanel({
   } = avatars || {};
 
   const notify = typeof flash === 'function' ? flash : () => {};
+
+  /*
+   * 定位进行中的状态条。
+   *
+   * 真机上点开一条搜索结果后，宿主拉一页历史要 7.5–8.4 秒，整次定位经常沉默 10–45 秒；
+   * 以前这段时间屏幕上什么都没发生，用户只会当成「搜索没生效」。这里挂一条 sticky 的 info：
+   * 从定位开始一直留到它自己结束（找到 / 超时 / 预算用完 / 取消 / 出错都有 null 回来）。
+   *
+   * 只开一条、记下 id：翻页期间重复 show 会闪、还会被并成 ×2。进度文案不报页数——
+   * 页数对我们自己也是估算，写死一句「正在往前翻历史」已经足够表明「还活着」。
+   */
+  let progressId = null;
+
+  /** 收掉状态条。拿不到 dismiss（没注入 / 提示已被用户关掉）时它已经不在屏幕上，无需处理。 */
+  function dropProgress() {
+    const id = progressId;
+    progressId = null;
+    if (id == null || typeof dismissFlash !== 'function') return;
+    try {
+      dismissFlash(id);
+    } catch {
+      // 提示只是增强：关不掉也不能影响定位的结论
+    }
+  }
+
+  /** search-jump 的 onProgress：text 非空 = 挂上（已挂着就不重开），null = 清除。 */
+  function showProgress(text) {
+    if (text == null) {
+      dropProgress();
+      return;
+    }
+    if (progressId != null) return;
+    const snapshot = notify(text, { level: 'info', sticky: true });
+    progressId = snapshot && snapshot.id != null ? snapshot.id : null;
+  }
 
   /* 代码块复制先装：渲染器的 onBlocksRendered 要引用它，建渲染器之前就得有实例。
    * root 固定是消息区（事件委托挂点）；复制实现由宿主注入，模块自己不碰剪贴板。 */
@@ -141,6 +182,12 @@ export function createChatPanel({
     // `innerHTML = renderMarkdown(...)` 重画出来的，只在挂载时同步一次不够。
     onBlocksRendered: (node) => {
       codeCopy.sync(node);
+      const hydrated = hydrateMath(node, { doc });
+      if (hydrated && typeof /** @type {any} */ (hydrated).then === 'function') {
+        /** @type {Promise<number>} */ (hydrated).then((count) => {
+          if (count > 0) renderer.scrollToBottom();
+        }).catch(() => {});
+      }
       if (typeof onBlocksRendered === 'function') onBlocksRendered(node);
     },
     // 全屏看图交给宿主注入的 lightbox；渲染器只算「哪几张图、点的是第几张」。
@@ -175,6 +222,7 @@ export function createChatPanel({
     // 标题命中、正文里实在没有锚点时，模块会滚回会话开头并调这里说一句——没这句话用户只会
     // 以为搜索没生效（真机反馈）。
     showHint: (text) => notify(text, { level: 'info' }),
+    onProgress: showProgress,
     scrollIntoView: defaultScrollIntoView,
   });
 

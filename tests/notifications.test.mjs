@@ -8,7 +8,11 @@
  * 3. truncated（stopReason:"length" 转过来的）另有文案；
  * 4. 权限状态机：granted / denied / unsupported 之后都不再请求；
  * 5. 没有桥（桌面浏览器）时安静降级，绝不抛错——event-router 是同步调用，
- *    这里漏一个 rejection 就变成页面顶上的未捕获异常横幅。
+ *    这里漏一个 rejection 就变成页面顶上的未捕获异常横幅；
+ * 6. 壳侧兜底：arm / disarm 把这一轮交给原生壳（WebView 被冻结时它来报），
+ *    壳报过的轮次页面不再重发（不能双发）。
+ * 7. 先判后撤：onTurnEnd 只有在页面确实接手（发出 / 明确轮不到它发）时才撤壳；
+ *    没发成（权限 / 桥 / 出错）时盯梢留给壳兜底——真机「两边都没发」事故的回归。
  */
 
 import assert from 'node:assert/strict';
@@ -35,9 +39,11 @@ function setup({
   notifyImpl = null,
   requestImpl = null,
   agentName = 'Hana',
+  armImpl = null,
+  stopImpl = null,
 } = {}) {
   const sent = [];
-  const calls = { permission: 0 };
+  const calls = { permission: 0, arm: [], stop: 0 };
   let clock = 1_000_000;
   const notifications = createNotifications({
     notify: notifyImpl || ((title, body) => {
@@ -51,6 +57,13 @@ function setup({
     isForeground: () => foreground,
     agentName,
     now: () => clock,
+    armTimer: armImpl || ((info) => {
+      calls.arm.push(info);
+      return true;
+    }),
+    stopTimer: stopImpl || (() => {
+      calls.stop += 1;
+    }),
   });
   return {
     notifications,
@@ -311,7 +324,202 @@ await t('reset() 清干净：同样的 streamId 可以重新判定', async () =>
 });
 
 /* ------------------------------------------------------------------ */
-/* 6. 和 event-router 的注入口接上（真模块，边界是桩）                    */
+/* 6. 壳侧兜底：arm / disarm / 壳自己报过了                             */
+/* ------------------------------------------------------------------ */
+
+await t('arm：把两个会话坐标与助手名交给壳（不直接摸 DOM，也不再向页面发通知）', async () => {
+  const { notifications, sent, calls } = setup();
+  assert.equal(await notifications.arm(turn()), true);
+  // 两个坐标都给：真机整轮终态帧常常只带 sessionPath，只递 sessionId 就会有一边对不上
+  assert.deepEqual(calls.arm, [{ session: 's-1', path: 'C:/sessions/one', title: 'Hana' }]);
+  assert.equal(notifications.armedSession(), 's-1');
+  assert.equal(sent.length, 0, 'arm 本身不该弹任何东西');
+});
+
+await t('arm：没有会话坐标就不交（没 id 的查询在壳那边只会白跑）', async () => {
+  const { notifications, calls } = setup();
+  assert.equal(await notifications.arm({}), false);
+  assert.equal(await notifications.arm(null), false);
+  assert.equal(await notifications.arm({ sessionId: '   ' }), false);
+  assert.equal(calls.arm.length, 0);
+  assert.equal(notifications.armedSession(), '');
+});
+
+await t('arm：只有会话路径也能交给壳（不重复两份同一字符串）', async () => {
+  const { notifications, calls } = setup();
+  assert.equal(await notifications.arm({ sessionPath: 'C:/sessions/one' }), true);
+  assert.deepEqual(calls.arm, [{ session: 'C:/sessions/one', path: '', title: 'Hana' }]);
+});
+
+await t('disarm：叫壳停，并清掉武装状态；重复调无害', () => {
+  const { notifications, calls } = setup();
+  notifications.disarm();
+  assert.equal(calls.stop, 1, '没武装过也应该叫停：壳可能还记着上一轮的');
+  notifications.disarm();
+  assert.equal(calls.stop, 2);
+  assert.equal(notifications.armedSession(), '');
+});
+
+await t('arm 失败（桥断 / 没有壳）不抛错，也不留武装状态', async () => {
+  const warn = console.warn;
+  console.warn = () => {};
+  try {
+    const { notifications } = setup({ armImpl: () => { throw new Error('端口死了'); } });
+    assert.equal(await notifications.arm(turn()), false);
+    // 默认 armTimer 返回 false（桌面浏览器确实没壳）
+    const bare = createNotifications({ isForeground: () => false });
+    assert.equal(await bare.arm(turn()), false);
+  } finally {
+    console.warn = warn;
+  }
+});
+
+await t('sent：页面自己发成了，撤掉壳的盯梢', async () => {
+  const { notifications, sent, calls } = setup();
+  await notifications.arm(turn());
+  assert.equal(await notifications.onTurnEnd(turn()), 'sent');
+  assert.equal(calls.stop, 1, '页面接手了这一轮，壳不必再盯');
+  assert.equal(notifications.armedSession(), '');
+  assert.equal(sent.length, 1);
+});
+
+/* 先判后撤：页面没能发出通知的几种结果，盯梢必须留给壳兜底。
+ * 这是真机事故的回归测试：以前 onTurnEnd 一进来就 disarm，权限没批 / 桥断的
+ * 那一轮两边都没发。 */
+await t('skipped-permission：页面没发成，不撤壳', async () => {
+  const { notifications, calls } = setup({ permission: 'denied' });
+  await notifications.arm(turn());
+  assert.equal(await notifications.onTurnEnd(turn()), 'skipped-permission');
+  assert.equal(calls.stop, 0, '壳还得继续盯，这一轮由它兜底');
+  assert.equal(notifications.armedSession(), 's-1', '武装状态也保留');
+});
+
+await t('unsupported：页面没发成，不撤壳', async () => {
+  const { notifications, calls } = setup({ permission: 'unsupported' });
+  await notifications.arm(turn());
+  assert.equal(await notifications.onTurnEnd(turn()), 'unsupported');
+  assert.equal(calls.stop, 0);
+  assert.equal(notifications.armedSession(), 's-1');
+});
+
+await t('skipped-bridge：notify 没发出去，不撤壳', async () => {
+  const { notifications, calls } = setup({ notifyImpl: () => false });
+  await notifications.arm(turn());
+  assert.equal(await notifications.onTurnEnd(turn()), 'skipped-bridge');
+  assert.equal(calls.stop, 0);
+  assert.equal(notifications.armedSession(), 's-1');
+});
+
+await t('error：判定本身出错，不撤壳', async () => {
+  const originalWarn = console.warn;
+  console.warn = () => {};   // 这条用例故意让它报错，测试里不刷屏
+  const stopCalls = [];
+  try {
+    const notifications = createNotifications({
+      notify: () => true,
+      requestPermission: async () => 'granted',
+      isForeground: () => { throw new Error('判定炸了'); },
+      stopTimer: () => { stopCalls.push(1); },
+    });
+    await notifications.arm(turn());
+    assert.equal(await notifications.onTurnEnd(turn()), 'error');
+    assert.equal(stopCalls.length, 0, '出了错更要把兜底留给壳');
+    assert.equal(notifications.armedSession(), 's-1');
+  } finally {
+    console.warn = originalWarn;
+  }
+});
+
+await t('skipped-foreground：人在看，本就不该发，撤壳', async () => {
+  const { notifications, calls } = setup({ foreground: true });
+  await notifications.arm(turn());
+  assert.equal(await notifications.onTurnEnd(turn()), 'skipped-foreground');
+  assert.equal(calls.stop, 1);
+  assert.equal(notifications.armedSession(), '');
+});
+
+await t('skipped-aborted：用户自己停的，撤壳（壳不知道这是停，不能让它报「完成」）', async () => {
+  const { notifications, calls } = setup();
+  await notifications.arm(turn());
+  assert.equal(await notifications.onTurnEnd(turn({ aborted: true })), 'skipped-aborted');
+  assert.equal(calls.stop, 1);
+  assert.equal(notifications.armedSession(), '');
+});
+
+await t('skipped-shell：壳已经报过，撤壳', async () => {
+  const { notifications, calls } = setup();
+  await notifications.arm(turn());
+  notifications.noteShellAnnounced({ sessionId: 's-1' });
+  assert.equal(await notifications.onTurnEnd(turn()), 'skipped-shell');
+  assert.equal(calls.stop, 1);
+  assert.equal(notifications.armedSession(), '');
+});
+
+await t('skipped-duplicate：重复帧，撤壳', async () => {
+  const { notifications, calls } = setup();
+  await notifications.arm(turn());
+  assert.equal(await notifications.onTurnEnd(turn()), 'sent');
+  assert.equal(await notifications.onTurnEnd(turn()), 'skipped-duplicate');
+  assert.equal(calls.stop, 2, '两次都撤（disarm 幂等，重复帧再撤一次无害）');
+});
+
+await t('ignored：无效事件，撤壳', async () => {
+  const { notifications, calls } = setup();
+  await notifications.arm(turn());
+  assert.equal(await notifications.onTurnEnd(null), 'ignored');
+  assert.equal(calls.stop, 1);
+});
+
+await t('壳已经弹过了：同一轮不再重发（skipped-shell），但下一轮照旧', async () => {
+  const { notifications, sent } = setup();
+  await notifications.arm(turn());
+  notifications.noteShellAnnounced({ sessionId: 's-1' });
+  assert.equal(await notifications.onTurnEnd(turn()), 'skipped-shell');
+  assert.equal(sent.length, 0, '壳那条就够了，不能双发');
+
+  // 下一轮：arm 会把「壳报过」的记录清掉
+  await notifications.arm(turn({ streamId: 'stream-2' }));
+  assert.equal(await notifications.onTurnEnd(turn({ streamId: 'stream-2' })), 'sent');
+  assert.equal(sent.length, 1);
+});
+
+await t('壳报的是别的会话：本会话照常发', async () => {
+  const { notifications, sent } = setup();
+  await notifications.arm(turn());
+  notifications.noteShellAnnounced({ sessionId: 's-other' });
+  assert.equal(await notifications.onTurnEnd(turn()), 'sent');
+  assert.equal(sent.length, 1);
+});
+
+await t('壳的播报会过期：过了窗口就不再压掉页面自己的通知', async () => {
+  const { notifications, sent, advance } = setup();
+  await notifications.arm(turn());
+  notifications.noteShellAnnounced({ sessionId: 's-1' });
+  advance(10 * 60 * 1000);
+  // 同一 streamId 已被记住，换一段流验「播报过期后页面会自己发」
+  assert.equal(await notifications.onTurnEnd(turn({ streamId: 'stream-late' })), 'sent');
+  assert.equal(sent.length, 1);
+});
+
+await t('aborted 仍然优先：壳报过的轮次被用户停掉时也不发', async () => {
+  const { notifications, sent } = setup();
+  await notifications.arm(turn());
+  notifications.noteShellAnnounced({ sessionId: 's-1' });
+  assert.equal(await notifications.onTurnEnd(turn({ aborted: true })), 'skipped-aborted');
+  assert.equal(sent.length, 0);
+});
+
+await t('reset() 把武装状态与壳的播报一起清干净', async () => {
+  const { notifications } = setup();
+  await notifications.arm(turn());
+  notifications.noteShellAnnounced({ sessionId: 's-1' });
+  notifications.reset();
+  assert.equal(notifications.armedSession(), '');
+  assert.equal(await notifications.onTurnEnd(turn()), 'sent', '壳的播报不该跨过 reset 还在生效');
+});
+
+/* ------------------------------------------------------------------ */
+/* 7. 和 event-router 的注入口接上（真模块，边界是桩）                    */
 /* ------------------------------------------------------------------ */
 
 const { createEventRouter } = await import('../web/event-router.js');

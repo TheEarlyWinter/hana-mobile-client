@@ -1,0 +1,10 @@
+<?xml version="1.0" encoding="utf-8"?>
+<network-security-config>
+    <!-- 本机 / USB、Tailscale 与局域网等明文 HTTP 接入放行；
+         默认 HTTPS 仅信任系统 CA，不放宽全局信任面。 -->
+    <base-config cleartextTrafficPermitted="true">
+        <trust-anchors>
+            <certificates src="system" />
+        </trust-anchors>
+    </base-config>
+</network-security-config>

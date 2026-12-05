@@ -43,6 +43,15 @@ const BLOCK_RE = new RegExp(
 const OPEN_RE = new RegExp(`^\\[(?:${BLOCK_TAGS.join('|')})\\]\\s*$`);
 
 /**
+ * 判定用的不带 g 的副本。
+ *
+ * BLOCK_RE 带 g，`test()` 会把 lastIndex 推到匹配末尾：同一段文本连调两次
+ * hasReferenceBlocks，第二次会从那之后开始搜、假报 false。判定走这份副本，
+ * 不去动 BLOCK_RE 的共享状态（parseReferenceBlocks 的 replace 会自己重置 lastIndex）。
+ */
+const BLOCK_TEST_RE = new RegExp(BLOCK_RE.source);
+
+/**
  * 拆一行引用块的内部内容。
  * 约定形状：第一行非条目行当作标签（可能带「（n）」），其余以「- 」开头的行是条目。
  * 不符合约定时（比如整块只有一段话）退化成：label 为空、items 只有这一段。
@@ -102,9 +111,9 @@ export function parseReferenceBlocks(text) {
   return { text: cleaned, references };
 }
 
-/** 一段文本里是否含有引用块（给调用方做快速判断用）。 */
+/** 一段文本里是否含有引用块（给调用方做快速判断用）。幂等：同一输入反复调结果一致。 */
 export function hasReferenceBlocks(text) {
-  return typeof text === 'string' && text.includes('[hana_') && BLOCK_RE.test(text);
+  return typeof text === 'string' && text.includes('[hana_') && BLOCK_TEST_RE.test(text);
 }
 
 /**

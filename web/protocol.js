@@ -178,3 +178,307 @@ export function unwrapReplayEvent(item, envelope) {
 
   return { event, seq };
 }
+
+const SUBAGENT_TOOL_NAMES = new Set(['subagent', 'subagent_reply']);
+
+/** 非空字符串取值，保持 null/缺失原义以便后续字段合并。 */
+function nonEmptyString(value) {
+  return typeof value === 'string' && value.trim() ? value.trim() : '';
+}
+
+/**
+ * 将单个 subagent / subagent_reply 工具的 details 归一成 `{ type: 'subagent', ... }`。
+ * 形状对齐上游 `EH.subagent`，缺 `taskId` 时返回 null（绝不产出空卡片）。
+ */
+function normalizeSubagentDetail(details, { failed = false, errorText = '' } = {}) {
+  if (!details || typeof details !== 'object' || Array.isArray(details)) return null;
+  const taskId = nonEmptyString(details.taskId);
+  if (!taskId) return null;
+  const requestedAgentId = nonEmptyString(details.requestedAgentId) || nonEmptyString(details.agentId) || null;
+  const requestedAgentName = nonEmptyString(details.requestedAgentName)
+    || nonEmptyString(details.requestedAgentNameSnapshot)
+    || nonEmptyString(details.agentName)
+    || requestedAgentId
+    || null;
+  const executorAgentId = nonEmptyString(details.executorAgentId) || nonEmptyString(details.agentId) || null;
+  const executorAgentName = nonEmptyString(details.executorAgentNameSnapshot)
+    || nonEmptyString(details.agentName)
+    || null;
+  const sessionId = nonEmptyString(details.sessionId) || nonEmptyString(details.childSessionId) || null;
+  const streamKey = nonEmptyString(details.streamKey)
+    || nonEmptyString(details.sessionPath)
+    || nonEmptyString(details.childSessionPath)
+    || '';
+  const summary = nonEmptyString(details.summary) || (failed && errorText ? errorText : '') || null;
+  const errMsg = nonEmptyString(details.error) || (failed && errorText ? errorText : '') || null;
+  const streamStatus = nonEmptyString(details.streamStatus) || (failed ? 'failed' : 'running');
+
+  return {
+    type: 'subagent',
+    taskId,
+    task: typeof details.task === 'string' ? details.task : '',
+    taskTitle: typeof details.taskTitle === 'string' ? details.taskTitle : '',
+    agentId: nonEmptyString(details.agentId) || executorAgentId || null,
+    agentName: nonEmptyString(details.agentName) || executorAgentName || null,
+    requestedAgentId,
+    requestedAgentName,
+    executorAgentId,
+    executorAgentNameSnapshot: executorAgentName,
+    sessionId,
+    streamKey,
+    streamStatus,
+    summary,
+    ...(errMsg ? { error: errMsg } : {}),
+    label: nonEmptyString(details.label) || nonEmptyString(details.title) || nonEmptyString(details.reuseInstance) || null,
+    ...(nonEmptyString(details.model) ? { model: nonEmptyString(details.model) } : {}),
+    ...(nonEmptyString(details.executorModel) ? { executorModel: nonEmptyString(details.executorModel) } : {}),
+    ...(nonEmptyString(details.threadId) ? { threadId: nonEmptyString(details.threadId) } : {}),
+    ...(nonEmptyString(details.threadKind) ? { threadKind: nonEmptyString(details.threadKind) } : {}),
+  };
+}
+
+/**
+ * 从实时 `tool_end` / `tool_result` 事件抽取被上游流式层省略的 subagent 块。
+ *
+ * 覆盖三路真实缺口：
+ *  1. `subagent_reply`：上游 `EH` 块提取表未登记，实时流只推 `tool_end` + `block_update`；
+ *  2. `codemode` 嵌套调用：上游 `tool_execution_end` 传 `includeCodemodeNestedCalls: false`，
+ *     脚本内调起的 `subagent` / `subagent_reply` 在实时流里不会额外发 `content_block`；
+ *  3. `subagent` 自身在流内仅凭 `tool_end` 携带完整 `details` 的兜底。
+ *
+ * @param {any} ev
+ * @returns {Array<Record<string, any>>}
+ */
+export function subagentBlocksFromToolEnd(ev) {
+  if (!ev || typeof ev !== 'object' || Array.isArray(ev)) return [];
+  if (ev.type !== 'tool_end' && ev.type !== 'tool_result') return [];
+
+  const details = ev.details && typeof ev.details === 'object'
+    ? ev.details
+    : (ev.result?.details && typeof ev.result.details === 'object' ? ev.result.details : null);
+  if (!details) return [];
+
+  const rawName = nonEmptyString(ev.name || ev.toolName);
+  const bridgedName = nonEmptyString(details.bridgedTool?.name);
+  const toolName = bridgedName || rawName;
+  const failed = ev.success === false || ev.isError === true || ev.status === 'failed' || ev.status === 'error';
+  const errorText = nonEmptyString(ev.error);
+
+  const blocks = [];
+  if (SUBAGENT_TOOL_NAMES.has(toolName)) {
+    const block = normalizeSubagentDetail(details, { failed, errorText });
+    if (block) blocks.push(block);
+  }
+
+  const nestedCalls = details.codemode && Array.isArray(details.codemode.nestedCalls)
+    ? details.codemode.nestedCalls
+    : [];
+  for (const nested of nestedCalls) {
+    if (!nested || typeof nested !== 'object') continue;
+    if (nested.status === 'cancelled') continue;
+    const nestedName = nonEmptyString(nested.toolName || nested.name);
+    if (!SUBAGENT_TOOL_NAMES.has(nestedName)) continue;
+    const nestedFailed = nested.isError === true || nested.status === 'failed';
+    const block = normalizeSubagentDetail(nested.details, { failed: nestedFailed });
+    if (block) blocks.push(block);
+  }
+
+  return blocks;
+}
+
+const TERMINAL_ACTIVITY_STATUSES = new Set([
+  'done', 'success', 'succeeded', 'complete', 'completed', 'resolved',
+  'failed', 'failure', 'error',
+  'aborted', 'abort', 'cancelled', 'canceled',
+  'interrupted',
+]);
+
+const ACTIVITY_STATUS_CANON = Object.freeze({
+  running: 'running',
+  pending: 'running',
+  queued: 'running',
+  dispatched: 'running',
+  preparing: 'running',
+  thinking: 'running',
+  callingtool: 'running',
+  executing: 'running',
+  paused: 'running',
+  blocked: 'running',
+  recovering: 'running',
+  stopping: 'running',
+  done: 'done',
+  success: 'done',
+  succeeded: 'done',
+  complete: 'done',
+  completed: 'done',
+  resolved: 'done',
+  failed: 'failed',
+  failure: 'failed',
+  error: 'failed',
+  aborted: 'aborted',
+  abort: 'aborted',
+  cancelled: 'aborted',
+  canceled: 'aborted',
+  interrupted: 'interrupted',
+});
+
+function activityText(value) {
+  return typeof value === 'string' ? value.trim() : '';
+}
+
+function finiteTimestampMs(value) {
+  if (typeof value === 'number' && Number.isFinite(value) && value >= 0) return value;
+  if (typeof value === 'string') {
+    const trimmed = value.trim();
+    if (/^\d{4}-\d{2}-\d{2}/.test(trimmed)) {
+      const parsed = Date.parse(trimmed);
+      if (Number.isFinite(parsed) && parsed >= 0) return parsed;
+    }
+  }
+  return undefined;
+}
+
+function normalizeActivityStatus(status) {
+  const key = activityText(status).toLowerCase();
+  if (!key) return 'running';
+  return ACTIVITY_STATUS_CANON[key] || 'running';
+}
+
+function assignIfPresent(target, key, value) {
+  if (value !== undefined && value !== '') target[key] = value;
+}
+
+/**
+ * Normalize one `agent_activity` WS envelope or HTTP entry (`GET /api/sessions/agent-activities`)
+ * into a unified subagent `block_update` event, filtering strictly for `kind === 'subagent'`.
+ *
+ * Host detail: `hana-server` writes the initial truncated task prompt into `entry.summary`
+ * on dispatch and leaves it untouched on completion, so `entry.summary` maps to `taskTitle`/`task`
+ * and never overwrites a real completion `summary`.
+ *
+ * @param {any} raw
+ * @returns {Record<string, any>|null}
+ */
+export function subagentEventFromAgentActivity(raw) {
+  if (!raw || typeof raw !== 'object') return null;
+  const entry = raw.entry && typeof raw.entry === 'object' ? raw.entry : raw;
+  if (!entry || typeof entry !== 'object') return null;
+  if (entry.kind !== 'subagent') return null;
+
+  const taskId = activityText(entry.id || entry.taskId);
+  if (!taskId) return null;
+
+  const rawStatus = activityText(entry.status).toLowerCase();
+  const isTerminal = TERMINAL_ACTIVITY_STATUSES.has(rawStatus);
+  const patch = {
+    streamStatus: normalizeActivityStatus(rawStatus),
+  };
+
+  const agentName = activityText(entry.agentName);
+  const agentId = activityText(entry.agentId);
+  const label = activityText(entry.label);
+  const childPath = activityText(entry.childSessionPath);
+  const childId = activityText(entry.childSessionId);
+  const promptSummary = activityText(entry.summary);
+  const phaseLabel = activityText(entry.phaseLabel);
+
+  assignIfPresent(patch, 'agentName', agentName);
+  assignIfPresent(patch, 'executorAgentNameSnapshot', agentName);
+  assignIfPresent(patch, 'agentId', agentId);
+  assignIfPresent(patch, 'executorAgentId', agentId);
+  assignIfPresent(patch, 'label', label);
+  assignIfPresent(patch, 'streamKey', childPath);
+  assignIfPresent(patch, 'childSessionPath', childPath);
+  assignIfPresent(patch, 'sessionId', childId);
+  assignIfPresent(patch, 'childSessionId', childId);
+  assignIfPresent(patch, 'taskTitle', promptSummary || phaseLabel);
+  assignIfPresent(patch, 'task', promptSummary);
+  assignIfPresent(patch, 'startedAt', finiteTimestampMs(entry.startedAt));
+  assignIfPresent(patch, 'finishedAt', finiteTimestampMs(entry.finishedAt));
+  if (typeof entry.tokens === 'number' && Number.isFinite(entry.tokens) && entry.tokens >= 0) {
+    patch.tokens = entry.tokens;
+  }
+
+  const parentSessionId = activityText(raw.sessionId) || activityText(entry.sessionId);
+  const parentSessionPath = activityText(raw.sessionPath) || activityText(entry.sessionPath);
+
+  return {
+    type: 'block_update',
+    taskId,
+    source: 'subagent',
+    createIfMissing: !isTerminal,
+    ...(parentSessionId ? { sessionId: parentSessionId } : {}),
+    ...(parentSessionPath ? { sessionPath: parentSessionPath } : {}),
+    patch,
+  };
+}
+
+/**
+ * Normalize a `session_background_task` WS frame or HTTP entry (`GET /api/sessions/background-tasks`).
+ * Returns `{ kind: 'remove', taskId, ... }` on `action === 'remove'`,
+ * `{ kind: 'upsert', event }` when `task.source === 'subagent'`, or `null` for non-subagent sources.
+ *
+ * @param {any} raw
+ * @returns {{ kind: 'remove', taskId: string, sessionId?: string, sessionPath?: string } | { kind: 'upsert', event: Record<string, any>, fallbackSummary?: string } | null}
+ */
+export function subagentEventFromBackgroundTask(raw) {
+  if (!raw || typeof raw !== 'object') return null;
+
+  const action = activityText(raw.action).toLowerCase();
+  const parentSessionId = activityText(raw.sessionId) || activityText(raw.task?.sessionId);
+  const parentSessionPath = activityText(raw.sessionPath) || activityText(raw.task?.sessionPath);
+
+  if (action === 'remove') {
+    const taskId = activityText(raw.taskId || raw.task?.taskId);
+    if (!taskId) return null;
+    return {
+      kind: 'remove',
+      taskId,
+      ...(parentSessionId ? { sessionId: parentSessionId } : {}),
+      ...(parentSessionPath ? { sessionPath: parentSessionPath } : {}),
+    };
+  }
+
+  const task = raw.task && typeof raw.task === 'object' ? raw.task : raw;
+  if (!task || typeof task !== 'object' || task.source !== 'subagent') return null;
+
+  const taskId = activityText(task.taskId || raw.taskId);
+  if (!taskId) return null;
+
+  const rawStatus = activityText(task.status).toLowerCase();
+  const runtimePhase = activityText(task.runtimePhase).toLowerCase();
+  const isStopping = runtimePhase === 'stopping';
+  const isTerminal = !isStopping && TERMINAL_ACTIVITY_STATUSES.has(rawStatus);
+  const streamStatus = isStopping && TERMINAL_ACTIVITY_STATUSES.has(rawStatus)
+    ? 'running'
+    : normalizeActivityStatus(rawStatus);
+
+  const label = activityText(task.label);
+  const errorText = activityText(task.error);
+  const taskSummary = activityText(task.summary);
+  const fallbackSummary = errorText || (isTerminal ? taskSummary : '');
+
+  const patch = { streamStatus };
+  assignIfPresent(patch, 'label', label);
+  assignIfPresent(patch, 'taskTitle', !errorText ? taskSummary : '');
+  assignIfPresent(patch, 'error', errorText);
+  assignIfPresent(patch, 'startedAt', finiteTimestampMs(task.createdAt));
+  assignIfPresent(patch, 'finishedAt', finiteTimestampMs(task.completedAt));
+
+  const event = {
+    type: 'block_update',
+    taskId,
+    source: 'subagent',
+    createIfMissing: !isTerminal,
+    ...(fallbackSummary ? { fallbackSummary } : {}),
+    ...(parentSessionId ? { sessionId: parentSessionId } : {}),
+    ...(parentSessionPath ? { sessionPath: parentSessionPath } : {}),
+    patch,
+  };
+
+  return {
+    kind: 'upsert',
+    ...(fallbackSummary ? { fallbackSummary } : {}),
+    event,
+  };
+}

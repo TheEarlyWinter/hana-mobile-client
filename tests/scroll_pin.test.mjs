@@ -46,6 +46,53 @@ function makeBox({ scrollHeight = 2000, clientHeight = 600, scrollTop = 0 } = {}
   return box;
 }
 
+/**
+ * 会 clamp 的假容器：真浏览器不允许 scrollTop 越过 [0, scrollHeight - clientHeight]。
+ * 旧夹具能直接摆一个越界位置，于是「布局收缩后浏览器把位置夹回新的底」这一类
+ * 不带任何手势的变化根本模拟不出来——而这正是手机上误判的来源。
+ */
+function makeClampedBox({ scrollHeight = 2000, clientHeight = 600, scrollTop = 0 } = {}) {
+  const listeners = [];
+  const geom = { scrollHeight, clientHeight };
+  let top = 0;
+  const maxScroll = () => Math.max(0, geom.scrollHeight - geom.clientHeight);
+  const clamp = (value) => Math.min(Math.max(0, Number(value) || 0), maxScroll());
+
+  const box = {
+    listeners,
+    addEventListener(type, fn) { listeners.push({ type, fn }); },
+    removeEventListener(type, fn) {
+      const i = listeners.findIndex((l) => l.type === type && l.fn === fn);
+      if (i >= 0) listeners.splice(i, 1);
+    },
+    get scrollHeight() { return geom.scrollHeight; },
+    get clientHeight() { return geom.clientHeight; },
+    get scrollTop() { return top; },
+    set scrollTop(value) { top = clamp(value); },
+    get maxScroll() { return maxScroll(); },
+    /** 浏览器抛出的 scroll 事件。 */
+    emit() { for (const l of [...listeners]) l.fn({ type: 'scroll' }); },
+    /** 用户手势：写位置（越界会被 clamp）再抛事件。 */
+    userScrollTo(value) { box.scrollTop = value; box.emit(); },
+    /**
+     * 布局变化：内容或视口高度变了，浏览器先把 scrollTop 夹回新范围，
+     * 位置真的变了才抛 scroll——这条路径上没有任何用户手势。
+     * @returns {{before: number, after: number, dropped: number}}
+     */
+    layoutTo({ scrollHeight: height, clientHeight: view } = {}) {
+      const before = top;
+      if (Number.isFinite(height)) geom.scrollHeight = height;
+      if (Number.isFinite(view)) geom.clientHeight = view;
+      const after = clamp(before);
+      top = after;
+      if (after !== before) box.emit();
+      return { before, after, dropped: before - after };
+    },
+  };
+  box.scrollTop = scrollTop;
+  return box;
+}
+
 /** 可手动驱动的帧调度器。 */
 function makeRaf() {
   const queue = [];
@@ -226,6 +273,196 @@ await t('容器被替换（getElement 每次现取）：跟着新容器走', () 
   current = second;
   pin.pin();
   assert.equal(second.scrollTop, 3000, '应当滚新的容器');
+});
+
+/* ---- 布局收缩下的浏览器 clamp：不是用户意图 ---- */
+
+await t('布局收缩把位置夹回新的底：仍然贴底（2400/600/1800 → 2100/600/1500）', () => {
+  const box = makeClampedBox({ scrollHeight: 2400, clientHeight: 600 });
+  const raf = makeRaf();
+  const pin = createScrollPin({ element: box, threshold: 160, raf: raf.raf });
+  pin.attach();
+
+  pin.pin();
+  raf.flush();
+  assert.equal(box.scrollTop, 1800, '夹具：贴底之后停在 1800');
+
+  const moved = box.layoutTo({ scrollHeight: 2100 });
+  assert.deepEqual(moved, { before: 1800, after: 1500, dropped: 300 }, '夹具：浏览器把位置夹到新的最大可滚位置');
+
+  assert.equal(pin.isPinned(), true, '没有任何手势，只是滚动范围变小了');
+  assert.equal(pin.nearBottom(), true, '夹完之后本来就还在底部');
+
+  box.layoutTo({ scrollHeight: 2400 });
+  assert.equal(pin.follow(), true, '内容恢复高度后仍然跟着');
+  assert.equal(box.scrollTop, 1800);
+});
+
+await t('可视高度变大同样触发 clamp，不掉跟随（clientHeight 600 → 900）', () => {
+  const box = makeClampedBox({ scrollHeight: 2400, clientHeight: 600 });
+  const pin = createScrollPin({ element: box, threshold: 160, raf: () => {} });
+  pin.attach();
+  pin.pin();
+  assert.equal(box.scrollTop, 1800);
+
+  const moved = box.layoutTo({ clientHeight: 900 });
+  assert.equal(moved.after, 1500, '夹具：可视区变高，最大可滚位置降到 1500');
+  assert.equal(pin.isPinned(), true, '视口高度变化也不是用户意图');
+  assert.equal(pin.follow(), true);
+  assert.equal(box.scrollTop, 1500);
+});
+
+await t('内容高度没变时，用户上滑 50px 仍旧立刻脱钩（clamp 规则不能吞掉手势）', () => {
+  const box = makeClampedBox({ scrollHeight: 2400, clientHeight: 600 });
+  const pin = createScrollPin({ element: box, threshold: 160, raf: () => {} });
+  pin.attach();
+  pin.pin();
+
+  box.userScrollTo(1750);
+  assert.equal(box.scrollTop, 1750, '夹具：没越过范围，不会被夹');
+  assert.equal(pin.isPinned(), false, '方向优先，哪怕离底只有 50px');
+
+  box.layoutTo({ scrollHeight: 3000 });
+  assert.equal(pin.follow(), false, '脱钩以后新内容不拽人');
+  assert.equal(box.scrollTop, 1750);
+});
+
+await t('已经脱钩时布局收缩不回底，也不被重新挂钩', () => {
+  const box = makeClampedBox({ scrollHeight: 2400, clientHeight: 600 });
+  const pin = createScrollPin({ element: box, threshold: 160, raf: () => {} });
+  pin.attach();
+  pin.pin();
+
+  box.userScrollTo(1200);
+  assert.equal(pin.isPinned(), false);
+
+  const moved = box.layoutTo({ scrollHeight: 1400 });
+  assert.equal(moved.after, 800, '夹具：位置被夹到 800');
+  assert.equal(pin.isPinned(), false, 'clamp 只是几何变化，不能把翻历史的用户挂回去');
+
+  box.layoutTo({ scrollHeight: 2400 });
+  assert.equal(pin.follow(), false);
+  assert.equal(box.scrollTop, 800, '不能被拽到底');
+});
+
+await t('clamp 之后用户再上滑：仍然脱钩', () => {
+  const box = makeClampedBox({ scrollHeight: 2400, clientHeight: 600 });
+  const pin = createScrollPin({ element: box, threshold: 160, raf: () => {} });
+  pin.attach();
+  pin.pin();
+
+  box.layoutTo({ scrollHeight: 2100 });
+  assert.equal(pin.isPinned(), true, '前一步只是 clamp');
+
+  box.userScrollTo(1450);
+  assert.equal(pin.isPinned(), false, '夹下来之后再真上滑，照样脱钩');
+});
+
+await t('clamp 不能取消 pin() 已排队的补帧（收缩→恢复→补帧仍落到新的底）', () => {
+  const box = makeClampedBox({ scrollHeight: 2400, clientHeight: 600 });
+  const raf = makeRaf();
+  const pin = createScrollPin({ element: box, threshold: 160, raf: raf.raf });
+  pin.attach();
+
+  pin.pin(); // 2400/600 → 停在 1800，并排一帧补偿（图片 / 字体还会推高）
+  assert.equal(box.scrollTop, 1800, '夹具：贴底到 1800');
+  assert.equal(raf.size, 1, '夹具：补帧已排队');
+
+  // 中间夹一次布局收缩：浏览器把位置夹到 1500，零手势。
+  // 这一下不是用户滚的，不能占掉「用户动过没有」的序号。
+  box.layoutTo({ scrollHeight: 2100 });
+  assert.equal(box.scrollTop, 1500, '夹具：被夹到新的底');
+  assert.equal(pin.isPinned(), true, '夹完仍是贴底意图');
+
+  // 高度又恢复（变高不会产生 scroll 事件），此时补帧该落地了
+  box.layoutTo({ scrollHeight: 2400 });
+  raf.flush();
+
+  assert.equal(box.scrollTop, 1800, '用户没动过，补帧不能被 clamp 作废');
+  assert.equal(pin.isPinned(), true);
+});
+
+await t('用户的真上翻仍然作废补帧（clamp 例外不能放过手势）', () => {
+  const box = makeClampedBox({ scrollHeight: 2400, clientHeight: 600 });
+  const raf = makeRaf();
+  const pin = createScrollPin({ element: box, threshold: 160, raf: raf.raf });
+  pin.attach();
+
+  pin.pin();
+  box.userScrollTo(1600); // 同一帧里用户往上拖了 200px
+  raf.flush();
+
+  assert.equal(box.scrollTop, 1600, '用户翻走之后补帧不能把人拽回去');
+  assert.equal(pin.isPinned(), false);
+});
+
+await t('异步 scroll 到达前内容快速撑高超阈值：只要还在 pinTarget 处就保持贴底，手势上滑仍脱钩', () => {
+  const box = makeClampedBox({ scrollHeight: 1600, clientHeight: 600 });
+  const pin = createScrollPin({ element: box, threshold: 160, raf: () => {} });
+  pin.attach();
+
+  pin.pin();
+  assert.equal(box.scrollTop, 1000, '夹具：pinNow() 落在 1000');
+
+  // 下一批流式 token 先把 scrollHeight 撑高 +300（大于 threshold=160），随后上一拍 pinNow 的异步 scroll 才到
+  box.layoutTo({ scrollHeight: 1900 });
+  box.emit();
+  assert.equal(pin.isPinned(), true, 'pinTarget 处的异步 scroll 绝不可误判脱钩');
+  assert.equal(pin.follow(), true, '保持贴底后 follow() 应继续跟到底');
+  assert.equal(box.scrollTop, 1300);
+
+  // 真上滑 50px（top=1250 != pinTarget=1300）必须立刻脱钩
+  box.userScrollTo(1250);
+  assert.equal(pin.isPinned(), false, '用户手势上滑仍立刻脱钩');
+});
+
+await t('键盘收起与内容并发增长：clientHeight 变大带来的回退保持贴底，follow 正常跟底', () => {
+  const box = makeClampedBox({ scrollHeight: 1460, clientHeight: 1050 });
+  const pin = createScrollPin({ element: box, threshold: 160, raf: () => {} });
+  pin.attach();
+
+  pin.pin();
+  assert.equal(box.scrollTop, 410, '夹具：键盘弹起时停在 410');
+
+  // 键盘收起 clientHeight 1050 -> 1823，同时 showPending 将 scrollHeight 推高 1460 -> 1840 (maxScroll=17)
+  // 浏览器将 scrollTop 夹回 0（若先变高后或并发触发 scroll），drop=410 <= viewGrew=773
+  box.layoutTo({ scrollHeight: 1840, clientHeight: 1823 });
+  assert.equal(pin.isPinned(), true, '可视高度扩大额度内的回退不得误判脱钩');
+
+  // 随后正文继续增长，follow() 必须继续贴底
+  box.layoutTo({ scrollHeight: 2100, clientHeight: 1823 });
+  assert.equal(pin.follow(), true);
+  assert.equal(box.scrollTop, 277);
+});
+
+await t('follow() 合并下一帧补齐重排增长，并在用户上滑时作废', () => {
+  const box = makeClampedBox({ scrollHeight: 2000, clientHeight: 600 });
+  const raf = makeRaf();
+  const pin = createScrollPin({ element: box, threshold: 160, raf: raf.raf });
+  pin.attach();
+  pin.pin();
+  raf.flush();
+  assert.equal(box.scrollTop, 1400);
+
+  // 多次连续 follow 只合并为 1 个 rAF
+  box.layoutTo({ scrollHeight: 2100 });
+  assert.equal(pin.follow(), true);
+  assert.equal(pin.follow(), true);
+  assert.equal(raf.size, 1, '连续 follow 应合并下一帧补帧');
+
+  // rAF 落地前公式/字体二次撑高 +120px
+  box.layoutTo({ scrollHeight: 2220 });
+  raf.flush();
+  assert.equal(box.scrollTop, 1620, '下一帧补帧应追到新底部');
+
+  // 若补帧前用户明确往上翻走，补帧必须作废
+  box.layoutTo({ scrollHeight: 2300 });
+  assert.equal(pin.follow(), true);
+  box.userScrollTo(1200);
+  box.layoutTo({ scrollHeight: 2450 });
+  raf.flush();
+  assert.equal(box.scrollTop, 1200, '用户上翻后 follow 排队的补帧绝不能拽回');
+  assert.equal(pin.isPinned(), false);
 });
 
 if (bad > 0) {

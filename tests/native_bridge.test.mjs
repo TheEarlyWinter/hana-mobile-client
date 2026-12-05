@@ -21,6 +21,7 @@ import {
   normalizeOrigin,
   NOTIFY_BODY_MAX,
   NOTIFY_TITLE_MAX,
+  TURN_SESSION_MAX,
 } from '../web/native-bridge.js';
 
 const ORIGIN = 'https://app.example';
@@ -370,6 +371,275 @@ await t('dispose 会关端口、摘监听，并把在途的权限请求收成 un
   assert.equal(win.listenerCount(), 0);
   assert.equal(bridge.available, false);
   assert.equal(await bridge.notify('Hana', 'x'), false);
+});
+
+/* ------------------------------------------------------------------ */
+/* 8. 回合盯梢：arm / disarm / turnDone                                 */
+/* ------------------------------------------------------------------ */
+
+await t('armTurn 递会话坐标与标题；disarmTurn 只说一句「别盯了」', async () => {
+  const { port, bridge } = await readyBridge();
+  assert.equal(await bridge.armTurn({ session: 'sess_0123456789', title: 'Hana' }), true);
+  assert.deepEqual(JSON.parse(port.sent.at(-1)), {
+    v: 1,
+    action: 'arm',
+    session: 'sess_0123456789',
+    title: 'Hana',
+  });
+  // 两个坐标都给时才带 path（会话路径里有反斜杠与冒号，原样进 JSON）
+  assert.equal(await bridge.armTurn({
+    session: 'sess_1',
+    path: 'C:\\Users\\x\\.hana\\sessions\\a.jsonl',
+    title: 'Hana',
+  }), true);
+  assert.deepEqual(JSON.parse(port.sent.at(-1)), {
+    v: 1,
+    action: 'arm',
+    session: 'sess_1',
+    path: 'C:\\Users\\x\\.hana\\sessions\\a.jsonl',
+    title: 'Hana',
+  });
+  assert.equal(await bridge.disarmTurn(), true);
+  assert.deepEqual(JSON.parse(port.sent.at(-1)), { v: 1, action: 'disarm' });
+  bridge.dispose();
+});
+
+await t('armTurn：没有会话坐标就不发；超长会话与标题照样被截断', async () => {
+  const { port, bridge } = await readyBridge();
+  const before = port.sent.length;
+  assert.equal(await bridge.armTurn({ session: '', title: 'Hana' }), false);
+  assert.equal(await bridge.armTurn({ session: '   ', title: 'Hana' }), false);
+  assert.equal(port.sent.length, before, '空会话不该发报文');
+
+  assert.equal(await bridge.armTurn({ session: 'C:\\x\\' + '会'.repeat(600), title: '助'.repeat(200) }), true);
+  const msg = JSON.parse(port.sent.at(-1));
+  assert.equal(msg.session.length, TURN_SESSION_MAX, '会话标识要截到上限（整条报文不能因它超限被原生丢）');
+  assert.equal(msg.title.length, NOTIFY_TITLE_MAX);
+  assert.ok(!/[\r\n\t]/.test(msg.session), '换行 / 制表符不能进报文');
+  bridge.dispose();
+});
+
+await t('没有原生壳时 arm/disarm 安静返回 false，不抛错', async () => {
+  const win = fakeWindow();
+  const bridge = createNativeBridge({ window: win, expectedOrigin: ORIGIN, handshakeTimeoutMs: 20 });
+  assert.equal(await bridge.armTurn({ session: 'sess_1', title: 'Hana' }), false);
+  assert.equal(await bridge.disarmTurn(), false);
+  bridge.dispose();
+});
+
+await t('下行 turnDone 交给订阅者（页面据此不重复发）；未订阅时安静丢掉', async () => {
+  const { port, bridge } = await readyBridge();
+  const got = [];
+  const off = bridge.onTurnAnnounced((info) => got.push(info));
+  port.emit(JSON.stringify({ v: 1, action: 'turnDone', session: 'sess_1' }));
+  assert.deepEqual(got, [{ session: 'sess_1' }]);
+  // 取消订阅后不再回调
+  off();
+  port.emit(JSON.stringify({ v: 1, action: 'turnDone', session: 'sess_2' }));
+  assert.equal(got.length, 1);
+  // 版本不符 / 非字符串 session 不应把桥弄坏
+  bridge.onTurnAnnounced(() => { throw new Error('订阅者自己的错'); });
+  const warn = console.warn;
+  console.warn = () => {};
+  try {
+    port.emit(JSON.stringify({ v: 1, action: 'turnDone', session: 42 }));
+  } finally {
+    console.warn = warn;
+  }
+  bridge.dispose();
+});
+
+await t('下行 insets 校验非负并钳制到 [0, 120]；先到后订阅也能回放一次', async () => {
+  const { port, bridge } = await readyBridge();
+  port.emit(JSON.stringify({ v: 1, action: 'insets', top: 36.6667, bottom: -5 }));
+  const got = [];
+  const off = bridge.onInsets((info) => got.push(info));
+  assert.deepEqual(got, [{ top: 36.67, bottom: 0 }]);
+
+  port.emit(JSON.stringify({ v: 1, action: 'insets', top: 999, bottom: 24.5 }));
+  assert.deepEqual(got.at(-1), { top: 120, bottom: 24.5 });
+
+  off();
+  port.emit(JSON.stringify({ v: 1, action: 'insets', top: 10, bottom: 10 }));
+  assert.equal(got.length, 2);
+  bridge.dispose();
+});
+
+await t('haptic / shareText / saveTextFile 协议校验与回执处理', async () => {
+  const { port, bridge } = await readyBridge();
+
+  assert.equal(bridge.haptic('longPress'), true);
+  assert.deepEqual(JSON.parse(port.sent.at(-1)), { v: 1, action: 'haptic', kind: 'longPress' });
+  assert.equal(bridge.haptic('weird'), true);
+  assert.deepEqual(JSON.parse(port.sent.at(-1)), { v: 1, action: 'haptic', kind: 'tap' });
+
+  assert.equal(await bridge.shareText({ text: '  ', title: 'x' }), false, '空文本不外发');
+  assert.equal(await bridge.shareText({ text: '你好世界', title: 'Hana' }), true);
+  assert.deepEqual(JSON.parse(port.sent.at(-1)), { v: 1, action: 'shareText', title: 'Hana', text: '你好世界' });
+
+  const savePromise = bridge.saveTextFile('# 标题\n正文', 'note.md');
+  await new Promise((r) => setTimeout(r, 0));
+  const req = JSON.parse(port.sent.at(-1));
+  assert.equal(req.action, 'saveTextFile');
+  assert.equal(req.filename, 'note.md');
+  port.emit(JSON.stringify({ v: 1, reply: 'saveTextFile', id: req.id, ok: true, uri: 'note.md' }));
+  assert.deepEqual(await savePromise, { ok: true, uri: 'note.md' });
+
+  bridge.dispose();
+  assert.equal(bridge.haptic('tap'), false, 'dispose 后 haptic 返回 false');
+});
+
+await t('沙盒卡片的 card:connect 带端口消息静默跳过，不刷 console.warn', async () => {
+  const origWarn = console.warn;
+  const warns = [];
+  console.warn = (...args) => warns.push(args.join(' '));
+  try {
+    const win = fakeWindow('https://app.test');
+    const bridge = createNativeBridge({ window: win, timeoutMs: 200 });
+    win.dispatchMessage({
+      origin: 'null',
+      data: { type: 'card:connect', nonce: 'a'.repeat(64) },
+      ports: [fakePort()],
+    });
+    assert.equal(warns.length, 0, `card:connect 不应触发警告，实际: ${warns.join('; ')}`);
+    bridge.dispose();
+  } finally {
+    console.warn = origWarn;
+  }
+});
+
+/* ------------------------------------------------------------------ */
+/* 9. 麦克风权限与语音通话（0.9.19）                                      */
+/* ------------------------------------------------------------------ */
+
+await t('没有原生壳时麦克风 / 通话四个方法都安静降级', async () => {
+  const win = fakeWindow();
+  const bridge = createNativeBridge({ window: win, expectedOrigin: ORIGIN, handshakeTimeoutMs: 20 });
+  assert.equal(await bridge.requestMicPermission(), 'unsupported');
+  assert.equal(await bridge.startVoiceCall({ agentName: 'Hana' }), false);
+  assert.equal(await bridge.stopVoiceCall(), false);
+  assert.equal(await bridge.setVoiceCallRoute('speaker'), false);
+  // 订阅/取消在无壳时也必须安全
+  const off = bridge.onVoiceCallHangup(() => {});
+  assert.equal(typeof off, 'function');
+  off();
+  bridge.dispose();
+});
+
+await t('requestMicPermission 发闭环报文，回执只认 micPermission', async () => {
+  const { port, bridge } = await readyBridge();
+  const pending = bridge.requestMicPermission();
+  await tick(5);
+  const outbound = JSON.parse(port.sent.at(-1));
+  assert.equal(outbound.action, 'requestMicPermission');
+  assert.equal(outbound.v, 1);
+  assert.ok(outbound.id.startsWith('n'), `麦克风请求 id 要用自己的前缀：${outbound.id}`);
+  port.emit(JSON.stringify({ v: 1, reply: 'micPermission', id: outbound.id, status: 'granted' }));
+  assert.equal(await pending, 'granted');
+  bridge.dispose();
+});
+
+await t('麦克风与通知权限的回执不会串用（各自只认自己的 id / reply）', async () => {
+  const { port, bridge } = await readyBridge({ permissionReplyTimeoutMs: 40 });
+  const notif = bridge.requestPermission();
+  const mic = bridge.requestMicPermission();
+  await tick(5);
+  const ids = port.sent.slice(-2).map((text) => JSON.parse(text));
+  const micReq = ids.find((msg) => msg.action === 'requestMicPermission');
+  assert.ok(micReq, '缺 requestMicPermission 报文');
+  // 只回麦克风那条：通知权限那条必须仍然等到超时（unknown），不能被喂成 granted
+  port.emit(JSON.stringify({ v: 1, reply: 'micPermission', id: micReq.id, status: 'denied' }));
+  assert.equal(await mic, 'denied');
+  assert.equal(await notif, 'unknown');
+  bridge.dispose();
+});
+
+await t('麦克风权限的未知状态也收敛成 unknown（旧壳 / 异物回执）', async () => {
+  const { port, bridge } = await readyBridge({ permissionReplyTimeoutMs: 40 });
+  const pending = bridge.requestMicPermission();
+  await tick(5);
+  const id = JSON.parse(port.sent.at(-1)).id;
+  port.emit(JSON.stringify({ v: 1, reply: 'micPermission', id, status: 'whatever' }));
+  assert.equal(await pending, 'unknown');
+  bridge.dispose();
+});
+
+await t('startVoiceCall / stopVoiceCall / setVoiceCallRoute 的报文形状固定', async () => {
+  const { port, bridge } = await readyBridge();
+
+  assert.equal(await bridge.startVoiceCall({ agentName: 'Hana', route: 'earpiece' }), true);
+  assert.deepEqual(JSON.parse(port.sent.at(-1)), {
+    v: 1,
+    action: 'voiceCallStart',
+    agentName: 'Hana',
+    route: 'earpiece',
+  });
+
+  // 没给的键不带：空串会覆盖壳手上的助手名 / 路由，缺省才是「保持原样」
+  assert.equal(await bridge.startVoiceCall({ agentName: '  ', route: 'nonsense' }), true);
+  assert.deepEqual(JSON.parse(port.sent.at(-1)), { v: 1, action: 'voiceCallStart' });
+
+  // 助手名过长时截断，不能让整条报文因它超限被原生丢掉
+  assert.equal(await bridge.startVoiceCall({ agentName: '助'.repeat(200) }), true);
+  assert.equal(JSON.parse(port.sent.at(-1)).agentName.length, NOTIFY_TITLE_MAX);
+
+  assert.equal(await bridge.setVoiceCallRoute('speaker'), true);
+  assert.deepEqual(JSON.parse(port.sent.at(-1)), { v: 1, action: 'voiceCallRoute', route: 'speaker' });
+
+  const before = port.sent.length;
+  assert.equal(await bridge.setVoiceCallRoute('bluetooth'), false, '拼错的路由不发报文');
+  assert.equal(await bridge.setVoiceCallRoute(''), false);
+  assert.equal(port.sent.length, before, '非法路由不应产生任何上行报文');
+
+  assert.equal(await bridge.stopVoiceCall(), true);
+  assert.deepEqual(JSON.parse(port.sent.at(-1)), { v: 1, action: 'voiceCallStop' });
+  bridge.dispose();
+});
+
+await t('下行 voiceCallHangup 交给订阅者；取消订阅后不再回调', async () => {
+  const { port, bridge } = await readyBridge();
+  const hits = [];
+  const off = bridge.onVoiceCallHangup(() => hits.push('hangup'));
+  port.emit(JSON.stringify({ v: 1, action: 'voiceCallHangup' }));
+  assert.deepEqual(hits, ['hangup']);
+  off();
+  port.emit(JSON.stringify({ v: 1, action: 'voiceCallHangup' }));
+  assert.equal(hits.length, 1);
+  // 未订阅时安静丢掉，不把桥弄坏
+  port.emit(JSON.stringify({ v: 1, action: 'voiceCallHangup' }));
+  assert.equal(await bridge.notify('Hana', 'x'), true);
+  bridge.dispose();
+});
+
+await t('下行 voiceCallAudioFocusLost 的 permanent 只认 true', async () => {
+  const { port, bridge } = await readyBridge();
+  const got = [];
+  const off = bridge.onVoiceCallAudioFocusLost((info) => got.push(info));
+  port.emit(JSON.stringify({ v: 1, action: 'voiceCallAudioFocusLost', permanent: true }));
+  port.emit(JSON.stringify({ v: 1, action: 'voiceCallAudioFocusLost', permanent: false }));
+  port.emit(JSON.stringify({ v: 1, action: 'voiceCallAudioFocusLost', permanent: 1 }));
+  assert.deepEqual(got, [{ permanent: true }, { permanent: false }, { permanent: false }]);
+  off();
+  port.emit(JSON.stringify({ v: 1, action: 'voiceCallAudioFocusLost', permanent: true }));
+  assert.equal(got.length, 3);
+  bridge.dispose();
+});
+
+await t('订阅者抛错不会把桥弄坏，dispose 后也不再回放', async () => {
+  const { port, bridge } = await readyBridge();
+  const warn = console.warn;
+  console.warn = () => {};
+  try {
+    bridge.onVoiceCallHangup(() => { throw new Error('订阅者自己的错'); });
+    bridge.onVoiceCallAudioFocusLost(() => { throw new Error('订阅者自己的错'); });
+    port.emit(JSON.stringify({ v: 1, action: 'voiceCallHangup' }));
+    port.emit(JSON.stringify({ v: 1, action: 'voiceCallAudioFocusLost', permanent: true }));
+    assert.equal(await bridge.notify('Hana', 'x'), true);
+  } finally {
+    console.warn = warn;
+  }
+  bridge.dispose();
+  assert.equal(await bridge.startVoiceCall({ agentName: 'Hana' }), false, 'dispose 后 startVoiceCall 返回 false');
 });
 
 if (bad > 0) {

@@ -108,6 +108,16 @@ function createMockDocument() {
       },
       setAttribute(k, v) { this.attributes.set(k, String(v)); },
       getAttribute(k) { return this.attributes.get(k) || null; },
+      focus() { doc.activeElement = this; },
+      blur() { if (doc.activeElement === this) doc.activeElement = null; },
+      click() {
+        this.dispatchEvent({
+          type: 'click',
+          target: this,
+          preventDefault() {},
+          stopPropagation() {},
+        });
+      },
       querySelector(sel) {
         return findFirst(this, sel);
       },
@@ -145,6 +155,7 @@ function createMockDocument() {
   }
 
   const doc = {
+    activeElement: null,
     createElement: (tag) => createMockElement(tag),
     body: {
       tagName: 'BODY',
@@ -216,7 +227,7 @@ function installFakeFileReader({ events, gates = new Map() }) {
 }
 
 function triggerFileInput(doc, files) {
-  const input = doc.body.querySelector('input');
+  const input = doc.body.querySelectorAll('input').find((el) => el.type === 'file');
   assert.ok(input, '应存在隐藏 file input');
   input.files = files;
   input.value = 'C:\\fakepath\\selected';
@@ -287,8 +298,18 @@ await t('根选择器: 直传 listRoots() 的 {workspaces} 结果必须展开具
 
   await view.open({ mountId: 'default', agentId: 'agent-1', label: 'Agent 默认工作区' });
 
+  const toolbar = doc.body.querySelector('.workspace-toolbar');
+  const pill = doc.body.querySelector('.workspace-root-pill');
   const select = doc.body.querySelector('.workspace-root-select');
+  const chevron = doc.body.querySelector('.workspace-root-chevron');
+  assert.ok(pill, '应创建根选择器胶囊容器');
   assert.ok(select, '应创建根选择器');
+  assert.ok(chevron, '应创建下拉指示箭头');
+  assert.equal(pill.parentNode, toolbar, '根选择器胶囊应位于工具栏内');
+  assert.equal(select.parentNode, pill, 'select 应嵌套在 .workspace-root-pill 内');
+  assert.equal(chevron.parentNode, pill, '下拉箭头应嵌套在 .workspace-root-pill 内');
+  assert.equal(chevron.getAttribute('aria-hidden'), 'true', '下拉箭头应标记 aria-hidden');
+  assert.equal(pill.hidden, false, '有根时胶囊容器必须显示');
   assert.equal(select.hidden, false, '有根时必须显示选择器');
   const options = select.children.filter((c) => c.tagName === 'OPTION').map((o) => o.textContent);
   assert.deepEqual(
@@ -296,6 +317,10 @@ await t('根选择器: 直传 listRoots() 的 {workspaces} 结果必须展开具
     ['Agent 默认工作区', '项目 Alpha'],
     `具名根被静默丢弃：${JSON.stringify(options)}`
   );
+
+  view.setRoots([]);
+  assert.equal(pill.hidden, true, '无根时胶囊容器应同步隐藏');
+  assert.equal(select.hidden, true, '无根时选择器应隐藏');
 });
 
 await t('根选择器: 入参形状不认识时明确提示，不静默当空成功', async () => {
@@ -466,6 +491,9 @@ await t('根选择器: setRoots 刷新 options 但不隐式切 root/发请求', 
   await delay(20);
   assert.equal(calls.length, before, '仍然不得隐式 open');
   const select = doc.body.querySelector('.workspace-root-select');
+  const pill = doc.body.querySelector('.workspace-root-pill');
+  assert.equal(pill.hidden, false);
+  assert.equal(select.hidden, false);
   assert.equal(select.value, '');
   assert.equal(select.children[0].textContent, '选择工作区根');
   assert.equal(doc.body.querySelector('.workspace-title').textContent, 'Agent默认工作区');
@@ -1394,6 +1422,547 @@ await t('back 关预览不影响在途目录请求落地（不废弃 currentSnap
   await navigating;
   assert.equal(doc.body.querySelectorAll('.workspace-item').length, 1, '在途目录结果必须仍能落地');
   assert.equal(doc.body.querySelector('.workspace-item-name').textContent, 'doc.txt');
+});
+
+await t('目录渲染自己抛错：落到错误态而不是一片空白（快照赋值顺序回归）', async () => {
+  const doc = createMockDocument();
+  const { service } = makeNavigableService({
+    async list(ctx, subdir) {
+      if (subdir === 'docs') {
+        return { ok: true, files: [{ name: 'doc.txt', isDir: false, size: 1 }] };
+      }
+      return {
+        ok: true,
+        files: [
+          { name: 'ok.txt', isDir: false, size: 1 },
+          { name: 'bad name.txt', isDir: false, size: 1 },
+        ],
+      };
+    },
+    // 第二个文件过不了 downloadUrl 的校验：renderFileList 会中途抛错
+    downloadUrl(ctx, { name } = {}) {
+      if (name === 'bad name.txt') {
+        const err = new Error('invalid_file_name: file name cannot have leading or trailing whitespace');
+        err.code = 'invalid_file_name';
+        throw err;
+      }
+      return '/download';
+    },
+  });
+  const view = createWorkspaceView({ service, document: doc });
+  view.setRoots([{ mountId: 'default', agentId: 'agent-1', label: 'Agent默认工作区' }]);
+
+  await view.open({ mountId: 'default', agentId: 'agent-1', label: 'Agent默认工作区' });
+
+  const errBox = doc.body.querySelector('.workspace-error');
+  assert.ok(errBox, '渲染抛错必须落到错误态');
+  assert.ok(errBox.textContent.includes('invalid_file_name'));
+  assert.equal(doc.body.querySelectorAll('.workspace-item').length, 0, '空白列表不得冒充成功');
+
+  // 快照仍属当前目录：还能继续导航，不需要退回重开
+  await view.navigateTo('docs');
+  assert.equal(doc.body.querySelectorAll('.workspace-item').length, 1, '错误后仍可正常导航');
+});
+
+/* ------------------------------------------------------------------ */
+/* 11. 工作区搜索 (service.search)                                      */
+/* ------------------------------------------------------------------ */
+
+await t('搜索: 渲染搜索栏、防抖/回车搜索、结果预览保留 parentSubdir、目录跳转并清空搜索', async () => {
+  const doc = createMockDocument();
+  const listCalls = [];
+  const searchCalls = [];
+  const previewCalls = [];
+  const downloadUrls = [];
+
+  const service = {
+    async list(ctx, subdir) {
+      listCalls.push(subdir);
+      if (subdir === 'docs/sub') {
+        return { ok: true, files: [{ name: 'nested.md', isDir: false, size: 18 }] };
+      }
+      return {
+        ok: true,
+        files: [{ name: 'root.txt', isDir: false, size: 10 }],
+      };
+    },
+    async search(ctx, query) {
+      searchCalls.push({ mountId: ctx.mountId, query });
+      return {
+        ok: true,
+        results: [
+          { name: 'sub', relativePath: 'docs/sub', parentSubdir: 'docs', isDir: true, size: 0 },
+          { name: 'nested.md', relativePath: 'docs/sub/nested.md', parentSubdir: 'docs/sub', isDir: false, size: 2048 },
+        ],
+      };
+    },
+    async readTextPreview(ctx, opts) {
+      previewCalls.push(opts);
+      return { ok: true, text: '# Nested', truncated: false };
+    },
+    downloadUrl(ctx, opts) {
+      downloadUrls.push(opts);
+      return `/download?subdir=${encodeURIComponent(opts.subdir || '')}&name=${encodeURIComponent(opts.name)}`;
+    },
+  };
+
+  const view = createWorkspaceView({ service, document: doc });
+  await view.open({ mountId: 'default', agentId: 'a1' });
+
+  const searchInput = doc.body.querySelector('.workspace-search-input');
+  const clearBtn = doc.body.querySelector('.workspace-search-clear');
+  assert.ok(searchInput, '应存在搜索输入框');
+  assert.equal(searchInput.placeholder, '搜索当前工作区文件…');
+  assert.equal(clearBtn.hidden, true, '空查询时清除按钮应隐藏');
+
+  // 输入触发防抖显示清除按钮，按 Enter 立即搜索
+  searchInput.value = 'nested';
+  searchInput.dispatchEvent({ type: 'input', target: searchInput });
+  assert.equal(clearBtn.hidden, false, '有查询时显示清除按钮');
+  searchInput.dispatchEvent({ type: 'keydown', key: 'Enter', preventDefault() {} });
+
+  await waitFor(() => doc.body.querySelectorAll('.workspace-search-item').length === 2, { label: '渲染搜索结果' });
+  assert.equal(searchCalls.length, 1);
+  assert.equal(searchCalls[0].query, 'nested');
+
+  const items = doc.body.querySelectorAll('.workspace-search-item');
+  assert.equal(items[0].querySelector('.workspace-item-path').textContent, 'docs/sub');
+  assert.equal(items[0].querySelector('.workspace-item-meta').textContent, '文件夹');
+  assert.equal(items[1].querySelector('.workspace-item-path').textContent, 'docs/sub/nested.md');
+  assert.equal(items[1].querySelector('.workspace-item-meta').textContent, '2.0 KB');
+  assert.ok(items[1].querySelector('.workspace-download-link'), '文件结果应带下载按钮');
+  assert.ok(items[0].querySelector('.workspace-more-btn'), '目录结果应带 ⋯ 按钮');
+  assert.ok(items[1].querySelector('.workspace-more-btn'), '文件结果应带 ⋯ 按钮');
+  assert.ok(downloadUrls.some((u) => u.subdir === 'docs/sub' && u.name === 'nested.md'));
+
+  // 点击文件搜索结果：必须用真实 parentSubdir ('docs/sub') 预览，而非 ''
+  items[1].click();
+  await waitFor(() => previewCalls.length === 1, { label: '文件搜索结果预览' });
+  assert.equal(previewCalls[0].subdir, 'docs/sub');
+  assert.equal(previewCalls[0].name, 'nested.md');
+  view.closePreview();
+
+  // 点击清除按钮退出搜索，恢复当前目录列表且不重拉
+  const listBeforeClear = listCalls.length;
+  clearBtn.click();
+  assert.equal(searchInput.value, '');
+  assert.equal(clearBtn.hidden, true);
+  assert.equal(doc.body.querySelectorAll('.workspace-search-item').length, 0);
+  assert.equal(doc.body.querySelector('.workspace-item-name').textContent, 'root.txt');
+  assert.equal(listCalls.length, listBeforeClear);
+
+  // 再次搜索并点击目录结果：跳转至 docs/sub 并清空搜索
+  searchInput.value = 'sub';
+  searchInput.dispatchEvent({ type: 'keydown', key: 'Enter', preventDefault() {} });
+  await waitFor(() => doc.body.querySelectorAll('.workspace-search-item').length === 2, { label: '二次搜索结果' });
+  doc.body.querySelectorAll('.workspace-search-item')[0].click();
+  await waitFor(() => listCalls.includes('docs/sub'), { label: '目录结果跳转' });
+  assert.equal(searchInput.value, '');
+  assert.equal(clearBtn.hidden, true);
+  assert.equal(doc.body.querySelector('.workspace-item-name').textContent, 'nested.md');
+});
+
+await t('搜索竞态: 慢搜索响应被新搜索/切目录/关闭彻底丢弃', async () => {
+  const doc = createMockDocument();
+  let resolveSlow;
+  const slowGate = new Promise((r) => { resolveSlow = r; });
+
+  const service = {
+    async list(ctx, subdir) {
+      return { ok: true, files: [{ name: subdir ? `${subdir}.txt` : 'root.txt', isDir: false, size: 1 }] };
+    },
+    async search(ctx, q) {
+      if (q === 'slow') {
+        await slowGate;
+        return { ok: true, results: [{ name: 'stale.txt', relativePath: 'stale.txt', parentSubdir: '', isDir: false, size: 1 }] };
+      }
+      return { ok: true, results: [{ name: 'fresh.txt', relativePath: 'fresh.txt', parentSubdir: '', isDir: false, size: 1 }] };
+    },
+    downloadUrl: () => '/download',
+  };
+
+  const view = createWorkspaceView({ service, document: doc });
+  await view.open({ mountId: 'default', agentId: 'a1' });
+
+  const searchInput = doc.body.querySelector('.workspace-search-input');
+  searchInput.value = 'slow';
+  searchInput.dispatchEvent({ type: 'keydown', key: 'Enter', preventDefault() {} });
+  searchInput.value = 'fast';
+  searchInput.dispatchEvent({ type: 'keydown', key: 'Enter', preventDefault() {} });
+
+  await waitFor(() => doc.body.querySelector('.workspace-item-name')?.textContent === 'fresh.txt', { label: '快搜索落地' });
+  resolveSlow();
+  await delay(20);
+  assert.equal(doc.body.querySelector('.workspace-item-name').textContent, 'fresh.txt', '慢搜索不得覆盖快搜索');
+
+  // 切目录后迟到的搜索亦不得覆盖目录
+  let resolveSlow2;
+  const slowGate2 = new Promise((r) => { resolveSlow2 = r; });
+  service.search = async () => {
+    await slowGate2;
+    return { ok: true, results: [{ name: 'ghost.txt', relativePath: 'ghost.txt', parentSubdir: '', isDir: false, size: 1 }] };
+  };
+  searchInput.value = 'slow2';
+  searchInput.dispatchEvent({ type: 'keydown', key: 'Enter', preventDefault() {} });
+  await view.navigateTo('docs');
+  resolveSlow2();
+  await delay(20);
+  assert.equal(doc.body.querySelector('.workspace-item-name').textContent, 'docs.txt');
+});
+
+/* ------------------------------------------------------------------ */
+/* 12. 新建文件夹 / 新建文本文件 (mkdir / writeText)                      */
+/* ------------------------------------------------------------------ */
+
+await t('新建文件夹与新建文本文件: 校验重名、confirm fail-closed、审批通过后调用 service 并刷新', async () => {
+  const doc = createMockDocument();
+  let files = [{ name: 'existing.txt', isDir: false, size: 5 }];
+  const mkdirCalls = [];
+  const writeCalls = [];
+  let confirmResult = false;
+  let confirmCount = 0;
+
+  const service = {
+    async list() { return { ok: true, files }; },
+    async mkdir(ctx, opts) {
+      mkdirCalls.push(opts);
+      files = [...files, { name: opts.name, isDir: true, size: 0 }];
+      return { ok: true };
+    },
+    async writeText(ctx, opts) {
+      writeCalls.push(opts);
+      files = [...files, { name: opts.name, isDir: false, size: opts.content.length }];
+      return { ok: true };
+    },
+    downloadUrl: () => '/download',
+  };
+
+  const view = createWorkspaceView({
+    service,
+    document: doc,
+    confirmAction: async () => { confirmCount += 1; return confirmResult; },
+  });
+  await view.open({ mountId: 'default', agentId: 'a1' });
+
+  // 1. + 新建 -> 新建文件夹：重名拦截
+  doc.body.querySelector('.workspace-new-btn').click();
+  const sheet = doc.body.querySelector('.workspace-action-sheet');
+  assert.equal(sheet.hidden, false);
+  sheet.querySelectorAll('.workspace-sheet-btn').find((b) => b.getAttribute('data-action') === 'mkdir').click();
+
+  const modal = doc.body.querySelector('.workspace-input-modal');
+  assert.equal(modal.hidden, false);
+  const nameInput = modal.querySelector('.workspace-input-field');
+  const submitBtn = modal.querySelector('.workspace-btn-primary');
+
+  nameInput.value = 'EXISTING.TXT';
+  submitBtn.click();
+  await delay(10);
+  assert.equal(confirmCount, 0, '重名不得进入确认');
+  assert.equal(mkdirCalls.length, 0);
+  assert.equal(modal.hidden, false, '出错时保留输入弹窗');
+
+  // 2. 确认拒绝 -> 不调用 service.mkdir
+  nameInput.value = 'notes';
+  confirmResult = false;
+  submitBtn.click();
+  await waitFor(() => confirmCount === 1, { label: 'mkdir 确认被调用' });
+  await delay(10);
+  assert.equal(mkdirCalls.length, 0, 'confirm=false 不得调用 mkdir');
+
+  // 3. 确认通过 -> 调用 service.mkdir 并刷新列表
+  doc.body.querySelector('.workspace-new-btn').click();
+  sheet.querySelectorAll('.workspace-sheet-btn').find((b) => b.getAttribute('data-action') === 'mkdir').click();
+  modal.querySelector('.workspace-input-field').value = 'notes';
+  confirmResult = true;
+  modal.querySelector('.workspace-btn-primary').click();
+  await waitFor(() => mkdirCalls.length === 1, { label: 'mkdir 执行' });
+  assert.deepEqual(mkdirCalls[0], { subdir: '', name: 'notes' });
+  await waitFor(() => doc.body.querySelectorAll('.workspace-item').length === 2, { label: '列表刷新' });
+
+  // 4. 新建文本文件：带初始内容，confirm=false 拦截，confirm=true 写入并刷新
+  doc.body.querySelector('.workspace-new-btn').click();
+  sheet.querySelectorAll('.workspace-sheet-btn').find((b) => b.getAttribute('data-action') === 'newFile').click();
+  const fileNameInput = modal.querySelector('.workspace-input-field');
+  const fileContentInput = modal.querySelector('.workspace-input-textarea');
+  assert.equal(fileNameInput.placeholder, 'notes.md');
+
+  confirmResult = false;
+  fileNameInput.value = 'todo.md';
+  fileContentInput.value = '# Todo';
+  modal.querySelector('.workspace-btn-primary').click();
+  await waitFor(() => confirmCount === 3, { label: 'writeText 确认拒绝' });
+  await delay(10);
+  assert.equal(writeCalls.length, 0);
+
+  doc.body.querySelector('.workspace-new-btn').click();
+  sheet.querySelectorAll('.workspace-sheet-btn').find((b) => b.getAttribute('data-action') === 'newFile').click();
+  modal.querySelector('.workspace-input-field').value = 'todo.md';
+  modal.querySelector('.workspace-input-textarea').value = '# Todo';
+  confirmResult = true;
+  modal.querySelector('.workspace-btn-primary').click();
+  await waitFor(() => writeCalls.length === 1, { label: 'writeText 创建执行' });
+  assert.deepEqual(writeCalls[0], { subdir: '', name: 'todo.md', content: '# Todo' });
+  await waitFor(() => doc.body.querySelectorAll('.workspace-item').length === 3, { label: '新建文件后列表刷新' });
+});
+
+/* ------------------------------------------------------------------ */
+/* 13. 行操作菜单 (⋯): 重命名 / 移动 / 移入回收站                        */
+/* ------------------------------------------------------------------ */
+
+await t('行操作菜单: 重命名/移动/移入回收站、阻止冒泡、fail-closed 与上下文竞态拦截', async () => {
+  const doc = createMockDocument();
+  let files = [
+    { name: 'docs', isDir: true, size: 0 },
+    { name: 'a.txt', isDir: false, size: 4 },
+  ];
+  const ops = [];
+  let previewCalled = 0;
+  let confirmGate = null;
+
+  const service = {
+    async list(ctx, subdir) {
+      if (subdir === 'docs/sub') {
+        return { ok: true, files: [{ name: 'deep.txt', isDir: false, size: 3 }] };
+      }
+      return { ok: true, files };
+    },
+    async rename(ctx, opts) {
+      ops.push({ type: 'rename', ...opts });
+      files = files.map((f) => (f.name === opts.oldName ? { ...f, name: opts.newName } : f));
+      return { ok: true };
+    },
+    async move(ctx, opts) {
+      ops.push({ type: 'move', ...opts });
+      files = files.filter((f) => f.name !== opts.name);
+      return { ok: true };
+    },
+    async safeDelete(ctx, opts) {
+      ops.push({ type: 'safeDelete', ...opts });
+      files = files.filter((f) => f.name !== opts.name);
+      return { ok: true };
+    },
+    async readTextPreview() { previewCalled += 1; return { ok: true, text: 'x', truncated: false }; },
+    downloadUrl: () => '/download',
+  };
+
+  const view = createWorkspaceView({
+    service,
+    document: doc,
+    confirmAction: async () => (confirmGate ? confirmGate() : true),
+  });
+  await view.open({ mountId: 'default', agentId: 'a1' });
+
+  // 点击 a.txt 的 ⋯ 按钮不能触发预览
+  const rows = doc.body.querySelectorAll('.workspace-item');
+  const fileRow = rows[1];
+  const moreBtn = fileRow.querySelector('.workspace-more-btn');
+  moreBtn.click();
+  assert.equal(previewCalled, 0, '⋯ 按钮必须阻止事件冒泡，不触发预览');
+
+  const sheet = doc.body.querySelector('.workspace-action-sheet');
+  assert.equal(sheet.hidden, false);
+
+  // 1. 重命名
+  sheet.querySelectorAll('.workspace-sheet-btn').find((b) => b.getAttribute('data-action') === 'rename').click();
+  const modal = doc.body.querySelector('.workspace-input-modal');
+  const input = modal.querySelector('.workspace-input-field');
+  assert.equal(input.value, 'a.txt', '重命名应预填原文件名');
+  input.value = 'b.txt';
+  modal.querySelector('.workspace-btn-primary').click();
+  await waitFor(() => ops.length === 1, { label: 'rename 执行' });
+  assert.deepEqual(ops[0], { type: 'rename', subdir: '', oldName: 'a.txt', newName: 'b.txt' });
+  await waitFor(() => doc.body.querySelectorAll('.workspace-item-name').some((n) => n.textContent === 'b.txt'));
+
+  // 2. 移动到…：校验快捷目标与自包含保护
+  doc.body.querySelectorAll('.workspace-item')[0].querySelector('.workspace-more-btn').click();
+  sheet.querySelectorAll('.workspace-sheet-btn').find((b) => b.getAttribute('data-action') === 'move').click();
+  const quickDests = modal.querySelectorAll('.workspace-quick-dest-btn').map((b) => b.getAttribute('data-dest'));
+  assert.equal(quickDests.includes('docs'), false, '移动文件夹时不得把自身列入快捷目标');
+  modal.querySelector('.workspace-input-field').value = 'docs/child';
+  modal.querySelector('.workspace-btn-primary').click();
+  await delay(10);
+  assert.equal(ops.length, 1, '不得将文件夹移动到自身子目录下');
+  modal.querySelector('.workspace-btn-secondary').click();
+
+  // 移动文件 b.txt 到 docs
+  doc.body.querySelectorAll('.workspace-item')[1].querySelector('.workspace-more-btn').click();
+  sheet.querySelectorAll('.workspace-sheet-btn').find((b) => b.getAttribute('data-action') === 'move').click();
+  const destBtn = modal.querySelectorAll('.workspace-quick-dest-btn').find((b) => b.getAttribute('data-dest') === 'docs');
+  assert.ok(destBtn, '当前目录文件夹应作为快捷移动目标出现');
+  destBtn.click();
+  assert.equal(modal.querySelector('.workspace-input-field').value, 'docs');
+  modal.querySelector('.workspace-btn-primary').click();
+  await waitFor(() => ops.length === 2, { label: 'move 执行' });
+  assert.deepEqual(ops[1], { type: 'move', subdir: '', name: 'b.txt', destSubdir: 'docs' });
+
+  // 3. confirm 挂起期间切目录 -> isTargetCurrent 拦截 safeDelete
+  let resolvePendingConfirm;
+  confirmGate = () => new Promise((r) => { resolvePendingConfirm = r; });
+  doc.body.querySelectorAll('.workspace-item')[0].querySelector('.workspace-more-btn').click();
+  sheet.querySelectorAll('.workspace-sheet-btn').find((b) => b.getAttribute('data-action') === 'safeDelete').click();
+  await waitFor(() => typeof resolvePendingConfirm === 'function', { label: 'safeDelete 确认挂起' });
+  await view.navigateTo('docs/sub');
+  resolvePendingConfirm(true);
+  await delay(20);
+  assert.equal(ops.length, 2, '上下文切换后不得再发送 safeDelete');
+
+  // 4. 在深层子目录正常移入回收站
+  confirmGate = null;
+  doc.body.querySelector('.workspace-item').querySelector('.workspace-more-btn').click();
+  sheet.querySelectorAll('.workspace-sheet-btn').find((b) => b.getAttribute('data-action') === 'safeDelete').click();
+  await waitFor(() => ops.length === 3, { label: 'safeDelete 执行' });
+  assert.deepEqual(ops[2], { type: 'safeDelete', subdir: 'docs/sub', name: 'deep.txt' });
+});
+
+/* ------------------------------------------------------------------ */
+/* 14. 预览内联编辑 (writeText)                                         */
+/* ------------------------------------------------------------------ */
+
+await t('预览编辑: 未截断文本可编辑保存并保留真实 subdir；超 64KiB 截断文本禁止编辑', async () => {
+  const doc = createMockDocument();
+  const saved = [];
+  let listCount = 0;
+  let currentContent = 'hello v1';
+
+  const service = {
+    async list(ctx, subdir) {
+      listCount += 1;
+      if (subdir === '') {
+        return {
+          ok: true,
+          files: [
+            { name: 'small.md', isDir: false, size: 8 },
+            { name: 'large.txt', isDir: false, size: 90000 },
+          ],
+        };
+      }
+      return { ok: true, files: [] };
+    },
+    async search() {
+      return {
+        ok: true,
+        results: [
+          { name: 'deep.txt', relativePath: 'notes/deep.txt', parentSubdir: 'notes', isDir: false, size: 12 },
+        ],
+      };
+    },
+    async readTextPreview(ctx, { name }) {
+      if (name === 'large.txt') {
+        return { ok: true, text: 'x'.repeat(100), truncated: true, totalBytes: 90000 };
+      }
+      return { ok: true, text: currentContent, truncated: false, totalBytes: currentContent.length };
+    },
+    async writeText(ctx, opts) {
+      saved.push(opts);
+      currentContent = opts.content;
+      return { ok: true };
+    },
+    downloadUrl: () => '/download',
+  };
+
+  const view = createWorkspaceView({
+    service,
+    document: doc,
+    confirmAction: async () => true,
+  });
+  await view.open({ mountId: 'default', agentId: 'a1' });
+
+  // 1. 截断文件禁止编辑
+  await view.previewFile('large.txt');
+  const editBtn = doc.body.querySelector('.workspace-preview-edit-btn');
+  assert.equal(editBtn.hidden, true, '截断文件必须隐藏编辑按钮');
+  assert.ok(doc.body.querySelector('.workspace-preview-truncated').textContent.includes('只读'));
+
+  // 2. 未截断 Markdown 可编辑、取消、保存并二次保存
+  await view.previewFile('small.md');
+  assert.equal(editBtn.hidden, false, '未截断文本应显示编辑按钮');
+  editBtn.click();
+  assert.equal(editBtn.hidden, true, '进入编辑态时隐藏头部编辑按钮');
+
+  const editor = doc.body.querySelector('.workspace-preview-editor');
+  assert.ok(editor, '应渲染 textarea 编辑器');
+  assert.equal(editor.value, 'hello v1');
+
+  // 取消编辑回到预览
+  doc.body.querySelector('.workspace-preview-cancel-btn').click();
+  assert.equal(doc.body.querySelector('.workspace-preview-editor'), null);
+  assert.equal(editBtn.hidden, false);
+
+  // 编辑并保存
+  editBtn.click();
+  doc.body.querySelector('.workspace-preview-editor').value = '# Updated v2';
+  const listsBeforeSave = listCount;
+  doc.body.querySelector('.workspace-preview-save-btn').click();
+  await waitFor(() => saved.length === 1, { label: '保存文本修改' });
+  assert.deepEqual(saved[0], { subdir: '', name: 'small.md', content: '# Updated v2' });
+  await waitFor(() => listCount > listsBeforeSave, { label: '保存后刷新当前目录列表' });
+  assert.equal(doc.body.querySelector('.workspace-preview-editor'), null, '保存后退出编辑态');
+  assert.match(doc.body.querySelector('.workspace-preview-md').innerHTML, /Updated v2/);
+
+  // 刷新列表后再次编辑保存依然有效
+  doc.body.querySelector('.workspace-preview-edit-btn').click();
+  doc.body.querySelector('.workspace-preview-editor').value = '# Updated v3';
+  doc.body.querySelector('.workspace-preview-save-btn').click();
+  await waitFor(() => saved.length === 2, { label: '二次保存文本修改' });
+  assert.deepEqual(saved[1], { subdir: '', name: 'small.md', content: '# Updated v3' });
+  view.closePreview();
+
+  // 3. 从搜索结果预览 notes/deep.txt 并保存，必须传真实 parentSubdir ('notes')
+  const searchInput = doc.body.querySelector('.workspace-search-input');
+  searchInput.value = 'deep';
+  searchInput.dispatchEvent({ type: 'keydown', key: 'Enter', preventDefault() {} });
+  await waitFor(() => doc.body.querySelectorAll('.workspace-search-item').length === 1, { label: '搜索结果出现' });
+  doc.body.querySelector('.workspace-search-item').click();
+  await waitFor(() => doc.body.querySelector('.workspace-preview-edit-btn')?.hidden === false, { label: '搜索结果进入预览' });
+  doc.body.querySelector('.workspace-preview-edit-btn').click();
+  doc.body.querySelector('.workspace-preview-editor').value = 'saved in notes';
+  doc.body.querySelector('.workspace-preview-save-btn').click();
+  await waitFor(() => saved.length === 3, { label: '搜索结果保存' });
+  assert.deepEqual(saved[2], { subdir: 'notes', name: 'deep.txt', content: 'saved in notes' });
+});
+
+/* ------------------------------------------------------------------ */
+/* 15. back() 分层退回与 close() 全清理 + 退焦                          */
+/* ------------------------------------------------------------------ */
+
+await t('back/close: 分层退回（输入弹窗 -> 动作菜单 -> 预览 -> 抽屉）与隐藏前退焦', async () => {
+  const doc = createMockDocument();
+  const { service } = makeNavigableService();
+  const view = createWorkspaceView({ service, document: doc });
+  await view.open({ mountId: 'default', agentId: 'a1' });
+
+  const drawer = doc.body.querySelector('.workspace-drawer');
+  const sheet = doc.body.querySelector('.workspace-action-sheet');
+  const modal = doc.body.querySelector('.workspace-input-modal');
+
+  // 打开输入弹窗时，back() 先关闭输入弹窗，抽屉保持打开
+  doc.body.querySelector('.workspace-new-btn').click();
+  assert.equal(sheet.hidden, false);
+  assert.equal(view.back(), true, '第一次 back 关闭动作菜单');
+  assert.equal(sheet.hidden, true);
+  assert.equal(drawer.hidden, false);
+
+  doc.body.querySelector('.workspace-new-btn').click();
+  sheet.querySelectorAll('.workspace-sheet-btn').find((b) => b.getAttribute('data-action') === 'mkdir').click();
+  assert.equal(modal.hidden, false);
+  const inputField = modal.querySelector('.workspace-input-field');
+  assert.equal(doc.activeElement, inputField, '输入弹窗打开时焦点在输入框内');
+  assert.equal(view.back(), true, 'back 关闭输入弹窗');
+  assert.equal(modal.hidden, true);
+  assert.notEqual(doc.activeElement, inputField, '隐藏前必须清除输入弹窗内焦点');
+  assert.equal(drawer.hidden, false);
+
+  // 搜索框持有焦点时 close()，必须先退焦再 aria-hidden="true"
+  const searchInput = doc.body.querySelector('.workspace-search-input');
+  searchInput.value = 'abc';
+  searchInput.focus();
+  view.close();
+  assert.equal(drawer.hidden, true);
+  assert.equal(drawer.getAttribute('aria-hidden'), 'true');
+  assert.notEqual(doc.activeElement, searchInput, '抽屉隐藏前必须退掉内部焦点');
+  assert.equal(searchInput.value, '', 'close 必须清理搜索查询');
+  assert.equal(view.back(), false);
 });
 
 if (bad > 0) {

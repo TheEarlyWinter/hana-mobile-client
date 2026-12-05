@@ -6,9 +6,11 @@
 import { createToaster } from './toast.js';
 import { createConnectionBanner } from './connection-banner.js';
 import { createDraftStore } from './draft-store.js';
+import { createDraftWiring } from './draft-wiring.js';
+import { createHomeSend } from './home-send.js';
 import { createLightbox } from './lightbox.js';
-import { createCodeFolderPicker } from './code-folder-picker.js';
-import { createCodePanel } from './code-panel.js';
+// 存图那一半（地址 → dataURL → 原生桥 → 提示）不挤在 lightbox 里，见模块头注释。
+import { createImageSaver } from './image-save.js';
 import { installCardHeightBridge } from './card.js';
 import { closeFilePreview } from './file-preview.js';
 import { createSessionFileUrls } from './file-urls.js';
@@ -29,16 +31,19 @@ import { createActionConfirmation } from './action-confirmation.js';
 import { createCardBridge } from './card-bridge.js';
 import { createCardController } from './card-controller.js';
 import { createWorkspaceService } from './workspace-service.js';
-import { createWorkspaceView } from './workspace-view.js';
 import { createWebsocketClient } from './websocket-client.js';
 import { createChatPanel } from './chat-panel.js';
 import { createRendererState } from './renderer-state.js';
 import { createFinishedNotice, formatNotice } from './finished-notice.js';
 import { createEventRouter } from './event-router.js';
 import { createComposer } from './composer-controller.js';
+import { createSkillPicker } from './skill-picker.js';
 import { createConversationController } from './conversation-controller.js';
 import { createMobileLifecycle } from './mobile-lifecycle.js';
 import { createSettingsPanel } from './settings-panel.js';
+import { formatThinkingLevel } from './settings-controller.js';
+import { createModelPicker, formatModelDisplayName } from './model-picker.js';
+import { createThinkingPopover } from './thinking-popover.js';
 import { createChatViewMode } from './chat-view-mode.js';
 import { createThemeController, THEME_META_COLORS } from './theme.js';
 import { sereneSummary } from './turn-summary.js';
@@ -49,14 +54,27 @@ import { createNativeBridge } from './native-bridge.js';
 import { createNotifications } from './notifications.js';
 import { createCasualFeature } from './features/casual.js';
 import { createFeedFeature } from './features/feed.js';
+import { createHomeWidgetsFeature } from './features/home-widgets.js';
 import { createFeatureRegistry } from './features/registry.js';
-import { createMessageActionsMenu, runMessageAction, copyTextToClipboard } from './message-actions.js';
+import { copyTextToClipboard } from './message-actions.js';
+import { createMessageMenuWiring } from './message-menu-wiring.js';
+import { createShellBridgeWiring } from './shell-bridge-wiring.js';
 import { createQuoteBar } from './quote-bar.js';
 import { createSubagentBar } from './subagent-bar.js';
-import { createSubagentSheet } from './subagent-sheet.js';
-import { toTimeline } from './subagent-transcript.js';
 import { renderMarkdown } from './md.js';
-import { resolveAgentLabel } from './agent-label.js';
+import { createDiagnostics } from './diagnostics.js';
+import { createDiagnosticsPanel } from './diagnostics-panel.js';
+import { createSessionReadState, sessionKeyOf } from './session-read-state.js';
+import { createSubagentSync } from './subagent-sync.js';
+import { blurFocusWithin } from './dom-focus.js';
+import { createShellSetup } from './shell-setup.js';
+import { describeConnDot } from './conn-dot-state.js';
+import { createSessionControlsWiring } from './session-controls-wiring.js';
+import { createHomeComposerParity } from './home-composer-parity.js';
+import { createSessionExportWiring } from './session-export-wiring.js';
+import { createSessionBranches, routeSessionBranchesApi } from './session-branches.js';
+import { createActivityFeature } from './features/activity.js';
+import { createSlashCommands } from './slash-commands.js';
 
 const $ = (id) => document.getElementById(id);
 
@@ -175,8 +193,21 @@ function workspaceToast(text) {
 /* HTTP                                                                */
 /* ------------------------------------------------------------------ */
 
-const api = createApiClient();
-const invokeApi = createApiClient({ timeoutMs: 150000 });
+/* 诊断收集器（C2）：只记事件类型与失败形状，不记正文与凭据，只活在内存里。 */
+const diagnostics = createDiagnostics();
+/** 失败旁路：绑好后交给三个 api 客户端，不可随方法身份丢 this（实现本就不用 this）。 */
+const recordApiFailure = (info) => diagnostics.recordFailure(info);
+
+const api = createApiClient({ onFailure: recordApiFailure });
+const invokeApi = createApiClient({ timeoutMs: 150000, onFailure: recordApiFailure });
+// 日报是「宿主现算」的接口：网关日志实测 /api/feed/slate 有 10.0–11.5 秒的请求
+// （耗时全在宿主侧演算，下发只有几十毫秒），而 api 的默认 15 秒只留 30% 余量。
+// 45 秒是冷启的 4 倍余量；其它请求（历史分页、会话列表）仍走 15 秒那个。
+const feedApi = createApiClient({ timeoutMs: 45000, onFailure: recordApiFailure });
+// 子代理兜底快照是最佳努力旁路（旧宿主/服务不可用返回 503 时静默降级），不记入故障诊断条。
+const subagentSyncApi = createApiClient({ timeoutMs: 8000 });
+/** @type {ReturnType<typeof createSubagentSync>|null} */
+let subagentSync = null;
 
 /* 聊天视图（沉静 / 经典）的装配点。
  * 数据在 chat-view-mode（读 /api/preferences/chat-ui），摘要文案在 turn-summary，
@@ -190,6 +221,13 @@ const chatViewMode = createChatViewMode({
   onChange: (mode) => applyViewMode(mode),
 });
 
+/* 把页面深浅交给壳（WebView 底色 + 系统栏图标明暗）。
+ * 用可变引用而不是直接引用 nativeBridge：主题控制器建在上面，原生桥在两千多行以后才建，
+ * 而 onChange 在 theme.load() 时就已经触发过一次——那时桥还不存在，直接引用会踩 const 的 TDZ。
+ * 桥建好之后会补一次当前色相，所以冷启动也不会停在壳的默认浅色上。 */
+/** @type {(dark: boolean) => void} */
+let syncNativeTheme = () => {};
+
 /*
  * 外观（浅色 / 深色 / 跟随系统）。纯本地偏好，不上服务端：换设备、登出都不应把屏刷白。
  * 首帧定色在 index.html 的内联脚本里（module 是 defer 执行的，等这里跑到会先闪一下浅色）。
@@ -198,6 +236,8 @@ const theme = createThemeController({
   onChange: ({ resolved }) => {
     const meta = document.getElementById('metaThemeColor');
     if (meta) meta.setAttribute('content', THEME_META_COLORS[resolved] || THEME_META_COLORS.light);
+    // 壳也要知道：Activity 只有 WebView，系统栏区域没有原生 UI，不告知就会露出壳自己的浅色底。
+    syncNativeTheme(resolved === 'dark');
     // 不在这里重画设置面板：用户点选时视图已经乐观迁移了选中态，系统深浅变化又不改选中项。
     // 整块 render() 会把面板 body 重建一次，滚动位置也会被清掉。
   },
@@ -211,18 +251,47 @@ const actionConfirmation = createActionConfirmation({ document });
 const workspaceService = createWorkspaceService();
 
 /* 新建 Code 会话时的目录选择器：数据源是工作区根（带 nativeRootPath 的那些）。
- * 懒建（第一次 open 时才创建 DOM），与其它浮层一致。 */
+ * 懒加载 + 懒建（第一次 open 时才加载模块与创建 DOM），与其它浮层一致。 */
+/** @type {any} */
 let codeFolderPicker = null;
-function openCodeFolderPicker(opts) {
+/** @type {Promise<any>|null} */
+let codeFolderPickerLoad = null;
+let codeFolderPickerEpoch = 0;
+
+function closeCodeFolderPicker() {
+  codeFolderPickerEpoch += 1;
+  codeFolderPicker?.close?.();
+}
+
+async function openCodeFolderPicker(opts) {
+  const epoch = ++codeFolderPickerEpoch;
   if (!codeFolderPicker) {
     const host = document.body || document.documentElement;
-    if (!host) return Promise.resolve(null);
-    codeFolderPicker = createCodeFolderPicker({
-      doc: document,
-      mount: host,
-      listRoots: () => codeFolderRoots(),
-    });
+    if (!host) return null;
+    codeFolderPickerLoad ||= import('./code-folder-picker.js').then(
+      ({ createCodeFolderPicker }) => {
+        if (!codeFolderPicker) {
+          codeFolderPicker = createCodeFolderPicker({
+            doc: document,
+            mount: host,
+            listRoots: () => codeFolderRoots(),
+          });
+        }
+        return codeFolderPicker;
+      },
+      (err) => {
+        codeFolderPickerLoad = null;
+        throw err;
+      },
+    );
+    try {
+      await codeFolderPickerLoad;
+    } catch {
+      if (epoch === codeFolderPickerEpoch) flash('加载目录选择器失败');
+      return null;
+    }
   }
+  if (epoch !== codeFolderPickerEpoch || !codeFolderPicker) return null;
   return codeFolderPicker.open(opts);
 }
 
@@ -260,21 +329,121 @@ async function codeFolderRoots() {
 
 /* 仓库面板（只读）：分支 / 工作树 / 变更 / diff。
  * 只有 Code 会话才显示入口；面板自己也对「没目录」与「没权限」分则挡回去。 */
+/** @type {any} */
 let codePanel = null;
-function openCodePanel() {
+/** @type {Promise<any>|null} */
+let codePanelLoad = null;
+let codePanelEpoch = 0;
+
+function closeCodePanel() {
+  codePanelEpoch += 1;
+  codePanel?.close?.();
+}
+
+async function openCodePanel() {
+  const epoch = ++codePanelEpoch;
+  const sessionAtStart = S.session;
   if (!codePanel) {
     const host = document.body || document.documentElement;
     if (!host) return;
-    codePanel = createCodePanel({ doc: document, mount: host, api, getSession: () => S.session });
+    codePanelLoad ||= import('./code-panel.js').then(
+      ({ createCodePanel }) => {
+        if (!codePanel) {
+          codePanel = createCodePanel({ doc: document, mount: host, api, getSession: () => S.session });
+        }
+        return codePanel;
+      },
+      (err) => {
+        codePanelLoad = null;
+        throw err;
+      },
+    );
+    try {
+      await codePanelLoad;
+    } catch {
+      if (epoch === codePanelEpoch) flash('加载仓库面板失败');
+      return;
+    }
   }
+  if (epoch !== codePanelEpoch || S.session !== sessionAtStart || !codePanel) return;
   codePanel.open();
 }
-const workspaceView = createWorkspaceView({
-  service: workspaceService,
-  document,
-  confirmAction: (opts) => actionConfirmation.confirm(opts),
-  toast: workspaceToast,
-});
+
+function createLazyWorkspaceView() {
+  /** @type {any} */
+  let real = null;
+  /** @type {Promise<any>|null} */
+  let loadPromise = null;
+  /** @type {any} */
+  let pendingRoots = null;
+  let openEpoch = 0;
+
+  function ensureLoaded() {
+    if (real) return Promise.resolve(real);
+    if (!loadPromise) {
+      loadPromise = import('./workspace-view.js').then(
+        ({ createWorkspaceView }) => {
+          real = createWorkspaceView({
+            service: workspaceService,
+            document,
+            confirmAction: (opts) => actionConfirmation.confirm(opts),
+            toast: workspaceToast,
+            getAgentName: (agentId) => {
+              if (!agentId) return '';
+              if (agentId === S.session?.agentId && S.session?.agentName) return S.session.agentName;
+              if (agentId === S.currentAgent?.id && S.currentAgent?.name) return S.currentAgent.name;
+              const hit = Array.isArray(S.agents) ? S.agents.find((a) => a?.id === agentId || a?.agentId === agentId) : null;
+              return hit?.name || hit?.agentName || '';
+            },
+          });
+          if (pendingRoots !== null) {
+            real.setRoots(pendingRoots);
+            pendingRoots = null;
+          }
+          return real;
+        },
+        (err) => {
+          loadPromise = null;
+          throw err;
+        },
+      );
+    }
+    return loadPromise;
+  }
+
+  return {
+    isOpen: () => Boolean(real && real.isOpen()),
+    setRoots: (roots) => {
+      if (real) real.setRoots(roots);
+      else pendingRoots = roots;
+    },
+    open: async (opts) => {
+      const epoch = ++openEpoch;
+      try {
+        const view = await ensureLoaded();
+        if (epoch !== openEpoch) return { cancelled: true };
+        return view.open(opts);
+      } catch {
+        if (epoch === openEpoch) workspaceToast('加载工作区面板失败');
+        return { cancelled: true };
+      }
+    },
+    close: () => {
+      openEpoch += 1;
+      return real ? real.close() : undefined;
+    },
+    back: () => {
+      openEpoch += 1;
+      return real ? real.back() : false;
+    },
+    navigateTo: (...args) => real?.navigateTo?.(...args),
+    previewFile: (...args) => real?.previewFile?.(...args),
+    closePreview: () => real?.closePreview?.(),
+    handleFilesSelected: (...args) => real?.handleFilesSelected?.(...args),
+    handleFileInputFiles: (...args) => real?.handleFileInputFiles?.(...args),
+  };
+}
+const workspaceView = createLazyWorkspaceView();
 
 const cardBridgeApi = async (url, opts) => {
   if (typeof url === 'string' && url.includes('/api/card-host/tools/invoke')) {
@@ -301,6 +470,9 @@ const cardBridge = createCardBridge({
   confirmAction: (opts) => actionConfirmation.confirm(opts),
   getActiveContext,
   getPrincipal: () => S.principal,
+  onClaimConfirmation: (confirmId) => {
+    sessionControlsWiring?.dismissConfirmation?.(confirmId);
+  },
 });
 
 const cardController = createCardController({
@@ -317,18 +489,97 @@ const cardController = createCardController({
  * 装配在 settings-panel：controller、view 与四个异步写的归属校验都在那边。
  * 这里只递进宿主的能力——状态读取、主题与聊天视图的落地点、模型 chip 与提示。
  */
+let modelPicker = null;
+let thinkingPopover = null;
+let thinkingIndicatorToken = 0;
+
+const diagnosticsPanel = createDiagnosticsPanel({
+  document,
+  getElement: $,
+  debug: DEBUG,
+  diagnostics,
+  // 本页实际跑的入口（部署后是 app.<hash>.js，源码直跑是 app.js）。
+  // 不能拿诊断模块自身的路径冒充。
+  loadedJsUrl: import.meta.url,
+  getContext: () => ({
+    sessionId: S.session?.sessionId || null,
+    agentId: S.currentAgent?.id || null,
+    wsReady: S.wsReady,
+    resumes: resumeCatchUpCount,
+    nativeBridge,
+  }),
+  copyText: (text) => copyTextToClipboard(text, { document }),
+  bindMenuButton: false,
+});
+
+function createLazyGovernancePanel() {
+  /** @type {any} */
+  let real = null;
+  /** @type {Promise<any>|null} */
+  let loadPromise = null;
+  let gen = 0;
+
+  function ensureLoaded() {
+    if (real) return Promise.resolve(real);
+    if (!loadPromise) {
+      loadPromise = import('./governance-panel.js').then(
+        ({ createGovernancePanel }) => {
+          real = createGovernancePanel({
+            api,
+            document,
+            flash,
+            confirmAction: (opts) => actionConfirmation.confirm(opts),
+          });
+          return real;
+        },
+        (err) => {
+          loadPromise = null;
+          throw err;
+        },
+      );
+    }
+    return loadPromise;
+  }
+
+  return {
+    renderInto: async (bodyEl) => {
+      const myGen = ++gen;
+      if (real) return real.renderInto(bodyEl);
+      try {
+        const panel = await ensureLoaded();
+        if (myGen !== gen) return;
+        return panel.renderInto(bodyEl);
+      } catch {
+        // 加载失败时静默降级，不阻断设置面板其它功能
+      }
+    },
+    close: () => {
+      gen += 1;
+      real?.close?.();
+    },
+    reset: () => {
+      gen += 1;
+      real?.reset?.();
+    },
+    dispose: () => {
+      gen += 1;
+      real?.dispose?.();
+    },
+  };
+}
+const governancePanel = createLazyGovernancePanel();
+
 const settingsPanel = createSettingsPanel({
   document,
   getElement: $,
   api,
   views: {
-    closeDrawer: () => sessionPanel.closeDrawer(),
     // 退出登录：生成中不自动停工具/会话，只提示用户稍后再来（兜底在 switchLogin 里）。
     openLogin: () => switchLogin(),
-    // 壳里拦截 hana-setup:// 弹原生对话框（本页与壳同源、且是用户手势才会被受理）。
-    goServerMode: () => {
-      location.href = 'hana-setup://edit-url';
-    },
+    // 壳里拦截 hana-setup:// 弹原生对话框；纯浏览器里拦截并提示，避免跳出 ERR_DISALLOWED_URL。
+    goServerMode: () => shellSetup.open(),
+    // 诊断面板：DOM 与数据都在 diagnosticsPanel，设置只发意图。
+    openDiagnostics: () => diagnosticsPanel.open(),
   },
   getState: () => S,
   hooks: {
@@ -343,12 +594,54 @@ const settingsPanel = createSettingsPanel({
     isStreaming: () => Boolean(S.busy),
     onThemeSelect: (mode) => theme.set(mode),
     onViewModeSelect: (mode) => chatViewMode.set(mode),
+    onRenderExtraSections: (bodyEl) => governancePanel.renderInto(bodyEl),
+    onSettingsClose: () => governancePanel.close(),
+    onSettingsReset: () => governancePanel.reset(),
+    onStateChange: (state) => {
+      modelPicker?.render?.(state);
+      thinkingPopover?.render?.(state);
+      syncThinkingIndicator(state);
+      if (Array.isArray(state?.models) && state.models.length > 0) {
+        lastModelCatalog = state.models;
+        if (lastRenderedModel && !state?.savingModel) {
+          renderModelChip(lastRenderedModel);
+        }
+      }
+    },
     currentViewMode: () => chatViewMode.current(),
     currentThemeMode: () => theme.current(),
+    canCloseOnEscape: () => (
+      !diagnosticsPanel.isOpen()
+      && !diagnosticsPanel.isDebugOpen()
+      && !modelPicker?.isOpen?.()
+      && !thinkingPopover?.isOpen?.()
+      && !actionConfirmation?.isOpen?.()
+    ),
   },
 });
 
-/** 打开设置：委托给面板（先关抽屉、画本地状态，再去拉真实模型与思考级别）。 */
+// 晚于 settingsPanel 挂载 Escape 监听，保证按第 1 下 Escape 先关诊断/调试再关设置。
+diagnosticsPanel.mount();
+
+modelPicker = createModelPicker({
+  document,
+  getElement: $,
+  onLoadContext: () => settingsPanel.loadContext(),
+  onSelectModel: (modelId, provider) => settingsPanel.selectModel(modelId, provider),
+  onToggleFavorite: (modelId, provider) => settingsPanel.toggleModelFavorite(modelId, provider),
+  onRetry: () => settingsPanel.retry(),
+  onNotice: (msg) => flash(msg, { level: 'info' }),
+});
+
+thinkingPopover = createThinkingPopover({
+  document,
+  getElement: $,
+  onLoadContext: () => settingsPanel.loadContext(),
+  onSelectThinkingLevel: (level) => settingsPanel.selectThinkingLevel(level),
+  onRetryThinking: () => settingsPanel.retryThinking(),
+});
+
+/** 打开设置：委托给面板（画本地状态，再去拉真实模型与思考级别；不动会话抽屉）。 */
 function openSettings() {
   settingsPanel.open();
 }
@@ -356,55 +649,8 @@ function openSettings() {
 const transcriptEl = () => $('transcript');
 
 /* ------------------------------------------------------------------ */
-/* 消息操作（复制 / 重试 / 回填重发）                                   */
+/* 消息操作（引用条 + 菜单 + 长按/右键装配，主体在 web/message-menu-wiring.js） */
 /* ------------------------------------------------------------------ */
-
-/**
- * 从一条消息的 DOM 还原出模块需要的形状。
- * 正文取展示文本（已渲染的），不碰原始帧：用户看到什么就复制什么。
- */
-function messageRefFromTurn(turn) {
-  if (!turn) return null;
-  const bubble = turn.querySelector('.bubble-user');
-  const body = turn.querySelector('.turn-body');
-  const isUser = Boolean(bubble);
-
-  let text = '';
-  if (isUser) {
-    text = (bubble.textContent || '').trim();
-  } else if (body) {
-    // 去掉嘀咕、工具折叠、尾注这些机器块，只留助手正文字
-    const clone = body.cloneNode(true);
-    clone.querySelectorAll('.mood-strip, .turn-meta, details, .card-frame, .file-card').forEach((n) => n.remove());
-    text = (clone.textContent || '').trim();
-  }
-  if (!text) return null;
-
-  const turns = Array.from(transcriptEl()?.querySelectorAll('.turn') || []);
-  const lastOfRole = (asUser) => {
-    for (let i = turns.length - 1; i >= 0; i -= 1) {
-      if (Boolean(turns[i].querySelector('.bubble-user')) === asUser) return turns[i];
-    }
-    return null;
-  };
-
-  return {
-    role: isUser ? 'user' : 'assistant',
-    text,
-    isLastUser: lastOfRole(true) === turn,
-    isLastAssistant: lastOfRole(false) === turn,
-  };
-}
-
-/** 把一段正文填回输入框并聚焦（不自动发送）。 */
-function fillComposer(text) {
-  const input = $('input');
-  if (!input) return;
-  input.value = text;
-  input.dispatchEvent(new Event('input', { bubbles: true }));
-  composer.syncSendButton();
-  input.focus();
-}
 
 /*
  * 引用条：挂在输入区卡片顶部。没有挂载点（测试夹具、旧页面）就整体降级——
@@ -429,90 +675,71 @@ const subagentBar = createSubagentBar({
   onOpen: (target) => openSubagentDetail(target),
 });
 
-/*
- * 菜单挂到 body（底部 sheet 不背滚动容器裁）。测试夹具的假 document 未必有 body，
- * 没挂载点就不建菜单，功能降级但不影响启动。
- */
-const messageActionsHost =
-  document?.body && typeof document.body.appendChild === 'function' ? document.body : null;
+/* 上一次真正打开的会话路径。胶囊的终态/计时记性只在「真换了会话」时清（subagent-bar 的
+ * clear() 契约），同一会话重进不能清：历史回灌没有时间戳，起点只能从记忆里捞回来。 */
+let lastOpenedSessionPath = null;
 
-const messageActionsMenu = messageActionsHost
-  ? createMessageActionsMenu({
-    document,
-    mount: messageActionsHost,
-    onRun: async ({ action, message, context }) => {
-      // 引用不走执行器：它只是把一条引用挂到输入区，真正拼接发生在发送前
-      // （composer 的 prepareOutgoingText → quoteBar.applyTo）。
-      if (action.id === 'quote') {
-        quoteBar.set(action.plan || { text: message?.text || '' });
-        return;
-      }
-      const result = await runMessageAction(action, { api, fillComposer });
-      if (!result.ok) {
-        flash(result.message || '操作失败');
-        return;
-      }
-      if (action.id === 'copy') flash('已复制', { level: 'info' });
-    },
-  })
-  : null;
+/** @type {ReturnType<typeof createSessionBranches>|null} */
+let sessionBranches = null;
 
-function openMessageActions(turn) {
-  if (!messageActionsMenu) return;
-  const message = messageRefFromTurn(turn);
-  if (!message) return;
-  messageActionsMenu.open({
-    message,
-    context: {
-      session: S.session,
-      streaming: Boolean(S.busy),
-      // 引用时需要知道说话人是谁；消息本身不带名字，用当前会话的双方称呼兜底。
-      // agentName 必须按会话归属解：全局的 S.agentName 是「主 Agent」的名字，
-      // 跟这个会话属于谁不一定相同（拿错过：会话是 hanako，引用却写成另一个 Agent）。
-      userName: S.userName,
-      agentName: resolveAgentLabel({ session: S.session, agents: S.agents, fallback: S.agentName }),
-    },
+const messageMenuWiring = createMessageMenuWiring({
+  state: S,
+  document,
+  getElement: $,
+  api,
+  flash,
+  quoteBar,
+  syncSendButton: () => composer.syncSendButton(),
+  shareText: (payload) => nativeBridge.shareText(payload),
+  saveTextFile: (content, filename) => nativeBridge.saveTextFile(content, filename),
+  onHaptic: (kind) => nativeBridge.haptic(kind),
+  getForkTarget: (turn) => renderer?.getForkTarget?.(turn) ?? null,
+  onForkSession: (messageContext) => sessionBranches?.fork(messageContext),
+  onCreateSubConversation: (messageContext) => sessionBranches?.openCreate(messageContext),
+});
+const messageActionsMenu = messageMenuWiring.menu;
+messageMenuWiring.mount();
+
+let connStatus = 'idle';
+
+function syncConnDot() {
+  const dot = $('connDot');
+  if (!dot) return;
+  const inChat = Boolean(S.session) || Boolean(casual && casual.isOpen());
+  const { className, label } = describeConnDot({
+    inChat,
+    ready: Boolean(S.wsReady),
+    status: connStatus,
   });
-}
-
-/*
- * 长按 / 右键一条消息开菜单。用事件委派，不给每条消息挂监听；
- * 模块自己不认识 DOM，「哪条消息」由这里告诉它。
- */
-{
-  const surface = transcriptEl();
-  if (surface) {
-    let pressTimer = null;
-    const cancelPress = () => {
-      if (pressTimer !== null) {
-        clearTimeout(pressTimer);
-        pressTimer = null;
-      }
-    };
-    surface.addEventListener('pointerdown', (e) => {
-      const turn = e.target?.closest?.('.turn');
-      if (!turn) return;
-      cancelPress();
-      pressTimer = setTimeout(() => {
-        pressTimer = null;
-        openMessageActions(turn);
-      }, 480);
-    });
-    surface.addEventListener('pointerup', cancelPress);
-    surface.addEventListener('pointercancel', cancelPress);
-    surface.addEventListener('touchmove', cancelPress, { passive: true });
-    surface.addEventListener('contextmenu', (e) => {
-      const turn = e.target?.closest?.('.turn');
-      if (!turn) return;
-      e.preventDefault();
-      cancelPress();
-      openMessageActions(turn);
-    });
+  dot.className = className;
+  dot.title = label;
+  if (typeof dot.setAttribute === 'function') {
+    dot.setAttribute('aria-label', label);
   }
 }
 
 function show(view) {
-  for (const v of ['view-login', 'view-list', 'view-chat']) $(v).hidden = v !== view;
+  for (const v of ['view-login', 'view-list', 'view-chat']) {
+    const node = $(v);
+    if (!node) continue;
+    const nextHidden = v !== view;
+    if (nextHidden) blurFocusWithin(document, node);
+    node.hidden = nextHidden;
+    if (v === 'view-login' && nextHidden) loginView.clearSecrets();
+  }
+  // 技能面板跟着可见上下文走：离开聊天就收起，其余按新上下文重画已选条，不另建路由状态。
+  // 模型 / 思考浮层也是聊天页的设置面：离开聊天一并收起（close() 内部会先安全退焦）。
+  if (view !== 'view-chat') {
+    skillPicker.close();
+    modelPicker?.close?.();
+    thinkingPopover?.close?.();
+    closeCodePanel();
+    closeCodeFolderPicker();
+    messageActionsMenu?.close?.();
+    sessionBranches?.back?.();
+  }
+  skillPicker.refresh();
+  syncConnDot();
 }
 
 /* ------------------------------------------------------------------ */
@@ -581,12 +808,18 @@ function resetAfterLogout() {
   // 身份变了：在途的重连定时器、旧连接回调、工作区根缓存全部作废。
   // （导航代次 / 连接 / 分页 / 在途新建的复位全在 conversation-controller.reset 里）
   conv.reset();
+  subagentSync?.cancel?.();
+  // 子代理胶囊的终态与计时记性跟身份一起作废（新身份里 taskId 可能重用）。
+  subagentBar.clear?.();
+  lastOpenedSessionPath = null;
   // 上家的草稿不能留给下一个人看（隐私），也不能在切换后莫名复活。
-  clearAllDrafts();
+  draftWiring.clearAll();
   // 引用里带着上家的消息正文，同样不能跟着进下一次发送。
   quoteBar.clear();
   // 上家的会话条数基线也不能留着：否则换号回前台会拿别人的条数做差。
   finishedNotice.reset();
+  // 已读位置也是上家的：换号后不该把别人的「看到了几条」带过来。
+  sessionReadState.clear();
   resetFileRoots();
   streamState.reset();
   if (actionConfirmation && typeof actionConfirmation.cancelAll === 'function') actionConfirmation.cancelAll();
@@ -606,27 +839,43 @@ function resetAfterLogout() {
   sessionActionsView?.close?.();
   messageActionsMenu?.close?.();
   closeFilePreview();
+  diagnosticsPanel.closeAll();
   composer.clearAttach();
   composer.clearAttach('home');
+  // 上家的技能选择、模型弹层与开着的面板一并作废。
+  skillPicker.clearAll();
+  slashCommands?.reset?.();
+  closeCodePanel();
+  closeCodeFolderPicker();
+  lastRenderedModel = null;
+  lastModelCatalog = [];
+  modelPicker?.close?.();
+  thinkingPopover?.close?.();
+  sessionControlsWiring?.reset?.();
+  sessionExportWiring?.closeModal?.();
+  sessionExportWiring?.closeMenu?.();
+  sessionBranches?.reset?.();
+  thinkingIndicatorToken += 1;
+  syncThinkingIndicator(null);
   // 旧账号的输入草稿不能留到新登录：聊天框与首页输入框都清掉。
-  const chatInput = $('input');
+  const chatInput = /** @type {HTMLTextAreaElement|null} */ ($('input'));
   if (chatInput) chatInput.value = '';
-  const homeInput = $('homeInput');
+  const homeInput = /** @type {HTMLTextAreaElement|null} */ ($('homeInput'));
   if (homeInput) homeInput.value = '';
   // 旧身份的在途首页发送/新建：复位锁与归属 token，旧 finally 就不会再碰新 UI。
-  homeSending = false;
-  homeSendToken = null;
-  const homeSendBtn = $('btnHomeSend');
-  if (homeSendBtn) homeSendBtn.disabled = false;
+  homeSend.reset();
+  homeParity?.syncHomeSendButton?.();
   composer.syncSendButton();
   renderer.resetTurnState();
   renderer.clearStats();
 
-  // 各 Feature（闲聊、归档、搜索）状态复位：关闭面板、清空缓存与输入、停轮询、废弃在途请求
+  // 各 Feature（闲聊、归档、搜索、日报、后台活动）状态复位：关闭面板、清空缓存与输入、停轮询、废弃在途请求
   features?.get('casual')?.reset?.();
   features?.get('archive')?.reset?.();
   features?.get('search')?.reset?.();
   features?.get('feed')?.reset?.();
+  features?.get('home-widgets')?.reset?.();
+  features?.get('activity')?.reset?.();
 
   loginView.setState({ pending: false, error: '' });
   loginView.clearSecrets();
@@ -637,9 +886,13 @@ function resetAfterLogout() {
 /* 启动                                                                */
 /* ------------------------------------------------------------------ */
 
+/* 启动完成信号：列表就绪、view-list 上屏之后才 resolve。
+ * 点通知进会话要等它——冷启动时原生在桥握手后就投递，此刻列表多半还在路上。 */
+let bootReadyResolve = null;
+const bootReady = new Promise((resolve) => { bootReadyResolve = resolve; });
+
 async function boot() {
-  // 启动分段计时：冷启动的尾款几乎全在「哪些请求是被 await 串起来的」上，没有这组
-  // 标记只能猜。只在控制台打一行，不进 UI。
+  // 启动分段计时：并行拉取 bootstrap 与会话列表，缩短冷启动串行 RTT 瀑布。
   const bootT0 = performance.now();
   const bootMarks = [];
   const mark = (name) => bootMarks.push([name, Math.round(performance.now() - bootT0)]);
@@ -649,18 +902,29 @@ async function boot() {
   // 登录身份就绪后才读偏好：接口需要会话，提前读只会拿到 401。
   // 读不到不阻塞启动，界面临时用默认沉静。
   void chatViewMode.load();
-  await loadBootstrap();
+  const bootPromise = loadBootstrap();
+  const sessionsPromise = sessionPanel.loadSessions();
+  await bootPromise;
   mark('bootstrap 回来');
-  void features?.get('feed')?.refresh?.();
+  // 首屏配置就绪即呈现首页框架，不阻塞等全量会话列表
+  show('view-list');
   mark('首屏渲染完成');
-  mark('开始拉会话列表');
+  void features?.get('feed')?.refresh?.();
+  void features?.get('activity')?.refresh?.();
+  mark('等待会话列表');
 
-  await sessionPanel.loadSessions();
+  await sessionsPromise;
   mark('会话列表回来');
+  // 后台异步补取另一命名空间（默认 code）用于首页最近 4 条混排，绝不阻塞启动上屏
+  void features?.get('home-widgets')?.syncComplement?.();
   // 刚登录/刚启动：此刻看到的列表就是基线，之后回前台做差才有意义。
   void refreshNoticeBaseline();
-  show('view-list');
   mark('列表上屏');
+  // 启动完成：排队的「点通知进会话」可以从这里继续了。
+  if (bootReadyResolve) {
+    bootReadyResolve();
+    bootReadyResolve = null;
+  }
   try { console.log('[boot]', JSON.stringify(bootMarks)); } catch { /* 打不出计时不影响启动 */ }
   // 启动后主动要一次通知权限（Android 13+）。没壳、已经拒过的会自己安静跳过。
   void notifications.ensurePermission();
@@ -687,7 +951,7 @@ async function loadBootstrap() {
     S.boot = null;
     loaded = false;
     // 详情里带原始 message：`5xx …` 和 `请求超时` 一眼能分出是服务端还是网络。
-    bootFailToast = flash('配置没加载成功，已用默认值启动；点右上角刷新可重试', {
+    bootFailToast = flash('配置没加载成功，已用默认值启动；打开左上角菜单点刷新可重试', {
       detail: String(err?.message || err),
     });
     console.warn('[app] bootstrap failed:', err);
@@ -721,6 +985,14 @@ function applyBootstrap() {
   // 按「不是当前助手」丢掉，而 handleSocketMessage 已经 return true，事件就此消失：
   // 表现是冷启动后不打开闲聊，未读角标永远不涨。setAgent 会把 client 与 store 一起绑。
   casual.setAgent();
+  features?.get('home-widgets')?.onAgentChanged?.();
+  sessionControlsWiring.onBootstrapApplied();
+  // bootstrap 直接赋值了初始助手（不走 selectAgent）：技能已选条也要按这个助手重算。
+  skillPicker.refresh();
+  if (Array.isArray(S.sessions) && S.sessions.length > 0) {
+    sessionPanel.paint(S.sessions);
+  }
+  void syncThinkingStatus(null);
 }
 
 /* ------------------------------------------------------------------ */
@@ -744,8 +1016,14 @@ function renderAgentCarousel() {
 /** 助手切换后的扩展点：闲聊面板与角标都挂在这里，别往 selectAgent 里塞业务。 */
 let onAgentSelected = null;
 
-/* 换助手就换闲聊频道：视图与轮询收掉，角标按新助手重拉。 */
-onAgentSelected = () => casual.setAgent();
+/* 换助手就换闲聊频道与首页陪伴文案：视图与轮询收掉，角标与陪伴信息按新助手重拉。 */
+onAgentSelected = () => {
+  casual.setAgent();
+  features?.get('home-widgets')?.onAgentChanged?.();
+  sessionControlsWiring.onAgentChanged();
+  // 换助手就是换技能目录：已选条按新助手重算，开着的旧面板也收起。
+  skillPicker.refresh();
+};
 
 function selectAgent(agent) {
   S.currentAgent = agent;
@@ -756,6 +1034,7 @@ function selectAgent(agent) {
   agentCarousel.setActive(agent, { agentName: S.agentName, homeFolder: S.homeFolder });
 
   if (typeof onAgentSelected === 'function') onAgentSelected(agent);
+  void syncThinkingStatus(null);
 }
 
 /** 陪伴大屏的刷新出口：`__hana.updateHeroCompanion()` 与头像到了之后的补画都走它。 */
@@ -765,106 +1044,6 @@ function updateHeroCompanion() {
     agentName: S.agentName,
     homeFolder: S.homeFolder,
   });
-}
-
-/* ------------------------------------------------------------------ */
-/* 主页：从悬浮大输入岛直接发起新会话                                  */
-/* ------------------------------------------------------------------ */
-
-let homeSending = false;
-// 本次首页发送的归属 token：logout 会把锁复位；旧 finally 只清自己的锁。
-let homeSendToken = null;
-
-async function sendFromHome() {
-  if (homeSending) return;
-  // 捕获身份快照（不新建 auth epoch）：每个 await 后都要核对。
-  const owner = S.principal;
-  const input = $('homeInput');
-  const text = input ? input.value.trim() : '';
-  const homeAttach = S.homeAttach || [];
-  const homeReady = homeAttach.filter((a) => a && a.base64);
-  const stillWorking = homeAttach.some((a) => !a || !a.base64);
-  if (!text && !homeReady.length) return;
-  if (stillWorking) {
-    flash('图片还在处理，稍等一下再发');
-    return;
-  }
-
-  const token = {};
-  homeSending = true;
-  homeSendToken = token;
-  const sendBtn = $('btnHomeSend');
-  if (sendBtn) sendBtn.disabled = true;
-  // 导航代次快照：create 期间用户自己开了别的会话，这次就不抢焦点、不乱发。
-  const epoch = conv.navigationEpoch();
-  const imageSnapshot = homeReady.slice();
-
-  try {
-    const body = S.currentAgent?.id ? { agentId: S.currentAgent.id } : {};
-    const created = await api('/api/sessions/new', { method: 'POST', body: JSON.stringify(body) });
-    // 已发出的 create 不回滚，只丢弃旧身份后的后续步骤。
-    if (S.principal !== owner) return;
-    // 用户已经自己导航：草稿留在首页输入框和托盘里，不能被这次流程清掉。
-    if (conv.navigationEpoch() !== epoch) return;
-
-    const listed = await sessionPanel.loadSessions('home');
-    if (!Array.isArray(listed)) {
-      // 列表失败/被更新的请求顶掉：没有安全落地，首页草稿必须留着。
-      if (S.principal === owner && conv.navigationEpoch() === epoch) {
-        flash('会话列表加载失败，草稿已保留在首页');
-      }
-      return;
-    }
-    if (S.principal !== owner) return;
-    if (conv.navigationEpoch() !== epoch) return;
-
-    // 把 agent 带进去：新会话的第一轮消息要能立刻用上头像
-    // openSession 的同步部分会立即设置 S.session，必须在 await 之前捕获本次对象；
-    // 否则同一身份在历史挂起期间切了会话，会把后来选的会话当成本次结果。
-    const opening = conv.openSession({
-      path: created?.path,
-      sessionId: created?.sessionId,
-      title: '新对话',
-      agentId: created?.agentId || S.currentAgent?.id,
-      agentName: created?.agentName || S.currentAgent?.name || S.agentName,
-    });
-    const openedSession = S.session;
-    await opening;
-    if (S.principal !== owner || S.session !== openedSession) return;
-
-    // 附件从首页托盘交给聊天页：只移除本次交接的快照，等待期间新加的仍留在首页。
-    if (imageSnapshot.length) {
-      S.attach = imageSnapshot.slice();
-      S.homeAttach = (S.homeAttach || []).filter((item) => !imageSnapshot.includes(item));
-      composer.renderAttachBar('home');
-      composer.renderAttachBar('chat');
-      composer.syncSendButton();
-    }
-
-    // 填入聊天输入框；只有这一步成功后才算安全移交。
-    const chatInput = $('input');
-    if (!chatInput) return;
-    chatInput.value = text;
-    autoGrow(chatInput);
-    composer.syncSendButton();
-
-    // 首页草稿的结算必须放在移交之后：只结算发出时的那份快照，
-    // 等待期间新输入的内容归下一次发送（见 settleHomeDraftAfterHandoff）。
-    settleHomeDraftAfterHandoff(text);
-
-    // 发送就绪等待交给 composer（它已有单飞与身份复核）；不要再在外层叠一个超时。
-    if (S.principal !== owner || S.session !== openedSession) return;
-    await composer.sendMessage();
-  } catch (err) {
-    // 旧身份的失败不能浮到新用户界面上。
-    if (S.principal === owner) flash('开启新对话失败：' + (err?.message || err));
-  } finally {
-    if (homeSendToken === token) {
-      homeSending = false;
-      homeSendToken = null;
-      if (sendBtn) sendBtn.disabled = false;
-    }
-  }
 }
 
 /* ------------------------------------------------------------------ */
@@ -921,19 +1100,73 @@ function userAvatarUrl() {
   return S.boot?.hasUserAvatar === false ? null : '/api/avatar/user';
 }
 
+/** 最近拉取到的语言模型目录：用于首页与聊天页把原始 slug 统一映射成可读展示名。 */
+let lastModelCatalog = [];
+/** 最近一次交给 renderModelChip 渲染的模型引用（目录到达时据此补齐展示名）。 */
+let lastRenderedModel = null;
+
 function modelLabel(model) {
-  if (!model) return '';
-  const raw = typeof model === 'string' ? model : (model.name || model.label || model.id || model.model || '');
-  if (!raw) return '';
-  return String(raw).replace(/^[a-z0-9]+[/:]/i, '');
+  return formatModelDisplayName(model, lastModelCatalog);
 }
 
 function renderModelChip(model) {
+  lastRenderedModel = model || null;
   const chip = $('modelChip');
   const label = modelLabel(model);
   if (!label) { chip.hidden = true; return; }
   chip.textContent = label;
+  chip.setAttribute?.('aria-label', `切换语言模型：${label}`);
   chip.hidden = false;
+  if (!S.session) {
+    const homeName = $('homeModelName');
+    if (homeName) homeName.textContent = label;
+  }
+}
+
+/** 同步首页与对话页思考按钮的高亮态及无障碍说明（不加 aria-pressed，避免 WebView 识别成空白 ToggleButton）。 */
+function syncThinkingIndicator(state) {
+  if (state?.thinkingStatus === 'loading') return;
+  thinkingIndicatorToken += 1;
+  const ready = state?.thinkingStatus === 'ready';
+  const level = ready && typeof state?.thinkingLevel === 'string' ? state.thinkingLevel.trim() : '';
+  const active = Boolean(level && level !== 'off');
+  const label = level ? `思考级别：${formatThinkingLevel(level)}` : '思考级别';
+  for (const id of ['btnHomeThinking', 'btnThinking']) {
+    const btn = $(id);
+    if (!btn) continue;
+    btn.classList?.toggle?.('has-thinking', active);
+    btn.setAttribute?.('title', label);
+    btn.setAttribute?.('aria-label', label);
+  }
+}
+
+/** 在首屏 / 换助手 / 进会话时静默拉取当前思考档位，同步思考按钮亮灭，绝不抛错干扰主流程。 */
+async function syncThinkingStatus(session = S.session) {
+  const targetPath = session?.path || null;
+  const targetAgentId = targetPath ? (session?.agentId || null) : (S.currentAgent?.id || null);
+  if (!targetPath && !targetAgentId) return;
+  const owner = S.principal;
+  const token = ++thinkingIndicatorToken;
+  try {
+    const params = new URLSearchParams();
+    if (targetPath) {
+      params.set('sessionPath', targetPath);
+    } else {
+      params.set('pendingNewSession', '1');
+      if (targetAgentId) params.set('agentId', targetAgentId);
+    }
+    const qs = params.toString();
+    const res = await api(qs ? `/api/session-thinking-level?${qs}` : '/api/session-thinking-level');
+    if (token !== thinkingIndicatorToken || S.principal !== owner) return;
+    if ((S.session?.path || null) !== targetPath) return;
+    if (!targetPath && (S.currentAgent?.id || null) !== targetAgentId) return;
+    const level = typeof res?.thinkingLevel === 'string' ? res.thinkingLevel.trim() : '';
+    const levels = Array.isArray(res?.thinkingLevels) ? res.thinkingLevels : [];
+    const valid = Boolean(level && (!levels.length || levels.includes(level)));
+    syncThinkingIndicator(valid ? { thinkingStatus: 'ready', thinkingLevel: level } : null);
+  } catch {
+    // 静默兜底：网络/鉴权失败不刷红错，留待点开胶囊时正式提示
+  }
 }
 
 function findAgentForSession(s) {
@@ -967,9 +1200,11 @@ async function syncSessionModelChip(session = S.session) {
   if (!session || !session.path) {
     const currentAgentModel = S.currentAgent?.chatModel || null;
     renderModelChip(currentAgentModel);
+    void syncThinkingStatus(null);
     return;
   }
 
+  void syncThinkingStatus(session);
   const targetPath = session.path;
   // 会话所属 Agent 的兜底模型（按 agentId / agentName 严格匹配，不借用当前 Agent）
   const sessionAgent = findAgentForSession(session);
@@ -979,7 +1214,7 @@ async function syncSessionModelChip(session = S.session) {
   renderModelChip(fallbackModel);
 
   try {
-    const fetched = await settingsPanel.controller.fetchSessionModel(targetPath);
+    const fetched = await /** @type {any} */ (settingsPanel.controller).fetchSessionModel(targetPath);
     // 竞态守卫：代次不一致或用户已经切换到其他会话，晚到结果作废
     if (token !== sessionModelChipToken || !S.session || S.session.path !== targetPath) {
       return;
@@ -1013,6 +1248,16 @@ async function syncSessionModelChip(session = S.session) {
 /* 会话操作（重命名 / 置顶 / 归档）                                     */
 /* ------------------------------------------------------------------ */
 
+function resolveSessionActionNamespace(target) {
+  if (target?.namespace === 'code' || target?.namespace === 'home') return target.namespace;
+  return sessionPanel.namespace;
+}
+
+function syncHomeRecentSessions(list, namespace = sessionPanel.namespace) {
+  // 透传首页桶的一次性回滚闭包：失败时只恢复该命名空间的首页缓存。
+  return features?.get('home-widgets')?.syncSessions?.(list, namespace);
+}
+
 /*
  * 执行器管请求与乐观更新，视图管菜单，两层都不认识应用状态。
  * 唯一的接线：列表从 S.sessions 读，落地后回写并让列表重绘。
@@ -1027,20 +1272,27 @@ const sessionActionsCore = createSessionActions({
     sessionListView.render(list);
     // 菜单拿着一份列表快照，不一起更新的话再打开同一条会看到旧标题/旧置顶态
     sessionActionsView?.setList(list);
+    // 抽屉里的改名 / 置顶 / 归档与失败回滚，必须同步回首页最近对话对应命名空间缓存。
+    // 返回值是该桶的一次性回滚闭包：请求失败且身份未变时，执行器只用它恢复首页桶，
+    // 抽屉列表仍由执行器按 sameList 自行判断，绝不能把旧命名空间的列表写回当前抽屉。
+    const undoHomeRecent = syncHomeRecentSessions(list, resolveSessionActionNamespace(meta?.target));
 
     // 只有改名需要同步当前聊天的标题；且目标必须仍是当前会话。
     // 归档的列表删除是乐观更新，绝不能在这里根据「列表里没有当前会话」就退出聊天。
-    if (!meta || !S.session || !meta.target || meta.action !== 'rename') return;
-    if (!sameSession(S.session, meta.target)) return;
-
-    const found = (Array.isArray(list) ? list : []).find((row) => sameSession(row, meta.target));
-    if (found && found.title && found.title !== S.session.title) {
-      S.session.title = found.title;
-      const titleEl = $('chatTitle');
-      if (titleEl) titleEl.textContent = found.title;
+    // 下面的早返回不能吃掉上面的回滚闭包，所以标题同步包在条件里、末尾统一返回。
+    if (meta && S.session && meta.target && meta.action === 'rename' && sameSession(S.session, meta.target)) {
+      const found = /** @type {any} */ ((Array.isArray(list) ? list : []).find((row) => sameSession(row, meta.target)));
+      const activeSession = /** @type {any} */ (S.session);
+      if (found && found.title && found.title !== activeSession.title) {
+        activeSession.title = found.title;
+        const titleEl = $('chatTitle');
+        if (titleEl) titleEl.textContent = found.title;
+      }
     }
+
+    return typeof undoHomeRecent === 'function' ? undoHomeRecent : undefined;
   },
-  onError: (event) => flash(event?.error?.message || '会话操作失败'),
+  onError: (/** @type {any} */ event) => flash(event?.error?.message || '会话操作失败'),
 });
 
 /**
@@ -1052,7 +1304,7 @@ async function archiveWithActiveExit(session) {
   const activeAtStart = S.session;
   const archivedActive = Boolean(activeAtStart) && sameSession(session, activeAtStart);
 
-  const result = await sessionActionsCore.archive(session);
+  const result = /** @type {any} */ (await sessionActionsCore.archive(session));
   if (!result || result.stale || S.principal !== owner) return result;
   if (result.ok && archivedActive && S.session && sameSession(activeAtStart, S.session)) {
     conv.backToList();
@@ -1074,7 +1326,7 @@ const sessionActionsView = sessionActionsHost
     document,
     mount: sessionActionsHost,
     list: S.sessions,
-    onAction: async ({ type, session, title }) => {
+    onAction: async (/** @type {any} */ { type, session, title }) => {
       if (type === 'rename') return await sessionActions.rename(session, title);
       if (type === 'pin') return await sessionActions.togglePin(session);
       if (type === 'archive') return await sessionActions.archive(session);
@@ -1082,6 +1334,9 @@ const sessionActionsView = sessionActionsHost
     },
   })
   : null;
+
+/* 会话未读（B5）：按消息数差判定，存本机。视图只拿 unreadOf，不认识存储。 */
+const sessionReadState = createSessionReadState();
 
 // 只在这里构造视图，不主动渲染；render 由 controller 的 onLoaded 或 DEBUG 入口触发。
 const sessionListView = createSessionListView({
@@ -1091,6 +1346,7 @@ const sessionListView = createSessionListView({
     agentName: S.agentName,
     homeFolder: S.homeFolder,
     agents: S.agents,
+    activeSession: S.session,
   }),
   onOpenSession: (s) => {
     // chip 刷新由 conversation-controller 的 onSessionOpened 统一触发，这里不再单独同步。
@@ -1098,7 +1354,33 @@ const sessionListView = createSessionListView({
   },
   // 长按 / 右键：开会话操作菜单（这里把展示标题算好，菜单模块不认识列表数据）
   onRowAction: (s) => sessionActionsView?.open({ ...s, title: sessionTitle(s) }),
+  // 当前正开着的会话永远算已读：否则在会话里收消息、回列表就看到自己刚看的红点。
+  unreadOf: (s) => (sameSession(s, S.session) ? 0 : sessionReadState.unreadOf(s)),
 });
+
+/**
+ * 打开会话即视为已读（B5）：记下当前条数，并就地重绘列表。
+ *
+ * 为什么要重绘：返回列表时不会重建 DOM（只是 show('view-list')），不重绘的话
+ * 角标会一直留到下一次会话操作。重绘时带上抽屉滚动位置，否则每进出一次会话
+ * 列表就跳回顶部。
+ */
+function markSessionRead(session) {
+  // 必须用**列表里的那条**记：打开会话时传进来的 session 可能来自会话详情接口，
+  // 与列表接口的 messageCount 口径不同（实测同一会话 3106 vs 3111，差 5）。
+  // 两边不同源的话，记下的数永远追不上列表显示的数，未读标就再也消不掉。
+  const list = Array.isArray(S.sessions) ? S.sessions : [];
+  const row = list.find((s) => sameSession(s, session)) || session;
+  if (!sessionReadState.markRead(row)) return;
+  // 只摘那一行的角标，不重绘列表：进会话时抽屉正在关闭，
+  // 重绘再去读 scrollTop 只会读到 0，回来时列表就跳回顶部了。
+  const key = sessionKeyOf(row);
+  if (!key) return;
+  const node = document.querySelector(`.session-item[data-session-key="${CSS.escape(key)}"]`);
+  if (!node) return;
+  node.classList.remove('is-unread');
+  node.querySelector('.session-unread')?.remove();
+}
 
 // 会话面板：抽屉开合、Chat / Code 筛选、新建按钮文案与列表数据的接线都在模块里。
 // homeFolder 的兜底（sessionFolder）由 homeFolderOf 交给它，与 bootstrap 一致。
@@ -1114,9 +1396,12 @@ const sessionPanel = createSessionPanel({
   },
   // 长按 / 右键：开会话操作菜单（这里把展示标题算好，菜单模块不认识列表数据）
   onRowAction: (s) => sessionActionsView?.open({ ...s, title: sessionTitle(s) }),
-  // 列表数据落地：DEBUG 面与搜索缓存都读 S.sessions。
-  onSessionsLoaded: (list) => {
+  // 列表数据落地：DEBUG 面与搜索缓存都读 S.sessions；首页最近对话只在非 loading 时更新，避免切 tab 时闪烁。
+  onSessionsLoaded: (list, meta) => {
     S.sessions = list;
+    if (!meta?.loading) {
+      syncHomeRecentSessions(list, meta?.namespace || sessionPanel.namespace);
+    }
   },
   homeFolderOf: () => S.homeFolder,
 });
@@ -1196,7 +1481,7 @@ async function resumeNotice() {
 }
 
 // 兼容 DEBUG / 回归入口：仍可单独重绘或取一行（适配层现在在 session-panel）。
-$('btnRefresh').addEventListener('click', () => {
+$('btnRefresh')?.addEventListener('click', () => {
   // 启动时 bootstrap 没拿到：刷新连配置一起重试。不接这一步的话，用户只能重启 App
   // 才能拿到 Agent 列表与署名，而屏幕上写的是「点刷新可重试」。
   if (!S.boot) {
@@ -1205,10 +1490,12 @@ $('btnRefresh').addEventListener('click', () => {
     });
   }
   void sessionPanel.loadSessions();
+  void features?.get('home-widgets')?.syncComplement?.();
   void features?.get('feed')?.refresh?.();
+  void features?.get('activity')?.refresh?.();
 });
-$('btnNew').addEventListener('click', () => void startNewSession());
-$('btnNewChat').addEventListener('click', () => void startNewSession());
+$('btnNew')?.addEventListener('click', () => void startNewSession());
+$('btnNewChat')?.addEventListener('click', () => void startNewSession());
 
 /**
  * 新建会话前读宿主的思考档位。
@@ -1218,7 +1505,9 @@ $('btnNewChat').addEventListener('click', () => void startNewSession());
  */
 async function hostThinkingLevel() {
   try {
-    const res = await api('/api/session-thinking-level');
+    const params = new URLSearchParams({ pendingNewSession: '1' });
+    if (S.currentAgent?.id) params.set('agentId', S.currentAgent.id);
+    const res = await api(`/api/session-thinking-level?${params.toString()}`);
     const level = typeof res?.thinkingLevel === 'string' ? res.thinkingLevel.trim() : '';
     return level || null;
   } catch {
@@ -1238,7 +1527,14 @@ async function startNewSession() {
     if (!cwd) return;              // 用户取消就停手，不要退回到猜一个目录
   }
   const level = await hostThinkingLevel();
-  conv.newSession(sessionPanel.namespace, { cwd, thinkingLevel: level });
+  const memoryEnabled = sessionPanel.namespace !== 'code'
+    ? sessionControlsWiring.getDraftMemoryEnabled()
+    : null;
+  conv.newSession(sessionPanel.namespace, {
+    cwd,
+    thinkingLevel: level,
+    ...(typeof memoryEnabled === 'boolean' ? { memoryEnabled } : {}),
+  });
 }
 
 /* ------------------------------------------------------------------ */
@@ -1275,24 +1571,90 @@ async function fileHrefFor(file) {
 const subagentView = createSubagentView({
   document,
   avatarUrlById: agentAvatarUrlById,
+  // 实时补丁/内容块早到、末尾最新消息是用户发言（或空会话）时，现补一轮助手正文再挂卡
+  ensureHost: () => renderer.ensureAssistantBody(),
   // 点卡片/胶囊都落到同一张详情 sheet（桌面端点开的是子会话预览）
   onOpenSession: (target) => openSubagentDetail(target),
 });
 
 /*
- * 子代理详情：从底部弹出的 3/4 高只读 sheet（身份卡 + 过程时间轴）。
- * 正文不在这里取——loader 注入进去，sheet 自己不认识网络；测试夹具里的假 document
- * 没有 body 时直接不建，后续调用都是 null 保护。
+ * 子代理详情：从底部弹出的 3/4 高只读 sheet（身份卡 + 过程时间轴），点击节点再按需加载。
+ * 测试夹具里的假 document 没有 body 时直接不建，后续调用都是 null 保护。
  */
+let subagentCachedViewMode = chatViewMode.current();
+/** @type {any} */
+let realSubagentSheet = null;
+/** @type {((items: any[]) => any)|null} */
+let realToTimeline = null;
+/** @type {Promise<any>|null} */
+let subagentModLoad = null;
+let subagentSheetEpoch = 0;
+
+function ensureSubagentModules() {
+  if (realSubagentSheet && realToTimeline) {
+    return Promise.resolve({ sheet: realSubagentSheet, toTimeline: realToTimeline });
+  }
+  if (!document?.body) return Promise.resolve(null);
+  if (!subagentModLoad) {
+    subagentModLoad = Promise.all([
+      import('./subagent-sheet.js'),
+      import('./subagent-transcript.js'),
+    ]).then(
+      ([{ createSubagentSheet }, { toTimeline }]) => {
+        realToTimeline = toTimeline;
+        if (!realSubagentSheet && document?.body) {
+          realSubagentSheet = createSubagentSheet({
+            document,
+            mount: document.body,
+            avatarUrlById: agentAvatarUrlById,
+            // 结论里会有 ** 与反引号，交给和聊天同一个渲染器消化
+            renderText: renderMarkdown,
+            loadTranscript: (target) => loadSubagentTranscript(target),
+          });
+          realSubagentSheet.setViewMode?.(subagentCachedViewMode);
+        }
+        return { sheet: realSubagentSheet, toTimeline: realToTimeline };
+      },
+      (err) => {
+        subagentModLoad = null;
+        throw err;
+      },
+    );
+  }
+  return subagentModLoad;
+}
+
 const subagentSheet = document?.body
-  ? createSubagentSheet({
-    document,
-    mount: document.body,
-    avatarUrlById: agentAvatarUrlById,
-    // 结论里会有 ** 与反引号，交给和聊天同一个渲染器消化
-    renderText: renderMarkdown,
-    loadTranscript: (target) => loadSubagentTranscript(target),
-  })
+  ? {
+    isOpen: () => Boolean(realSubagentSheet && realSubagentSheet.isOpen()),
+    update: (patch) => realSubagentSheet?.update?.(patch),
+    setViewMode: (mode) => {
+      subagentCachedViewMode = mode;
+      realSubagentSheet?.setViewMode?.(mode);
+    },
+    close: (reason) => {
+      subagentSheetEpoch += 1;
+      stopDetailTicker();
+      return realSubagentSheet ? realSubagentSheet.close(reason) : false;
+    },
+    open: (target) => {
+      const epoch = ++subagentSheetEpoch;
+      const sessionAtStart = S.session;
+      if (realSubagentSheet) {
+        realSubagentSheet.open(target);
+        startDetailTicker();
+        return;
+      }
+      void ensureSubagentModules().then((mods) => {
+        if (!mods?.sheet || epoch !== subagentSheetEpoch || S.session !== sessionAtStart) return;
+        mods.sheet.open(target);
+        startDetailTicker();
+      }).catch((err) => {
+        console.error('[subagent] lazy load error:', err);
+        if (epoch === subagentSheetEpoch) flash('加载分身详情失败');
+      });
+    },
+  }
   : null;
 
 /* 子代理过程一次取这么多条消息；超出部分由 toTimeline 掉中间并标「已省略」。 */
@@ -1313,7 +1675,6 @@ function openSubagentDetail(target) {
   const status = SUBAGENT_SHEET_STATUS[raw] || raw || 'idle';
   try {
     subagentSheet.open({ ...target, status });
-    startDetailTicker();
     return true;
   } catch (err) {
     console.error('[subagent] open sheet error:', err);
@@ -1376,8 +1737,13 @@ async function loadSubagentTranscript(target) {
   if (target.sessionId) query.set('sessionId', target.sessionId);
   if (target.sessionPath) query.set('path', target.sessionPath);
   query.set('limit', String(SUBAGENT_TRANSCRIPT_LIMIT));
-  const body = await api(`/api/sessions/messages?${query.toString()}`);
-  const timeline = toTimeline(mergeAnchoredBlocks(body?.messages, body?.blocks));
+  const [body, mods] = await Promise.all([
+    api(`/api/sessions/messages?${query.toString()}`),
+    ensureSubagentModules(),
+  ]);
+  const timeline = mods?.toTimeline
+    ? mods.toTimeline(mergeAnchoredBlocks(body?.messages, body?.blocks))
+    : { steps: [], stats: { stepCount: 0, toolCount: 0 }, task: '' };
   // 顶部「它被要求」已经写了任务原文；时间轴第一条 ask 再写一遍就是重复
   const steps = timeline.steps.slice();
   if (steps.length && steps[0].kind === 'ask') {
@@ -1396,11 +1762,28 @@ async function loadSubagentTranscript(target) {
 
 /* 全屏看图（E12）：懒建，只有真点开图片时才建 DOM。 */
 let imageViewer = null;
+/** 存图执行器（同样懒建）：它要用 nativeBridge，而桥是后面才装配的。 */
+let imageSaver = null;
+function getImageSaver() {
+  if (!imageSaver) {
+    // 提示走统一那条 flash：保存成功只是一条 info（3 秒自消），失败才是常驻的 error
+    imageSaver = createImageSaver({ bridge: nativeBridge, flash });
+  }
+  return imageSaver;
+}
 function openImageSet(items, index) {
+  const saver = getImageSaver();
   if (!imageViewer) {
     const host = document.body || document.documentElement;
     if (!host) return;
-    imageViewer = createLightbox({ doc: document, mount: host });
+    imageViewer = createLightbox({
+      doc: document,
+      mount: host,
+      // 按钮的形状与「保存中…」归 lightbox，怎么存归 image-save：两边都不需要知道对方的细节。
+      // 不管有没有壳都照注入：看图器是懒建且只建一次的，开了这个开关就等于「以后永远没有按钮」；
+      // 桌面浏览器里点它会得到一句「只有在 Hana App 里才能存进相册」，比时有时无的按钮稳定。
+      saveImage: (item) => saver.save(item),
+    });
   }
   imageViewer.open(items, index);
 }
@@ -1426,13 +1809,20 @@ function applyBusyUi(busy) {
   if (DEBUG && on !== lastBusyApplied) console.info('[busy]', on);
   lastBusyApplied = on;
   composer.setBusy(on);
-  settingsPanel.controller.setStreaming(on);
+  /** @type {any} */ (settingsPanel.controller).setStreaming(on);
   // 生成中屏幕不要熄：长任务锁屏后 WebView 被冻结，回来还得靠对账补。
   // 桥不可用（桌面浏览器）时这里就是个空调用。
   // 重复的 busy 不上报（一次生成能收到几十条），只拦这一层。
   if (on === lastScreenOnApplied) return;
   lastScreenOnApplied = on;
   void nativeBridge.setKeepScreenOn?.(on);
+  // 只有真的进入 / 离开「生成中」才动壳侧的盯梢：每条 busy 事件都 arm 一次，
+  // 壳的 10 分钟上限与轮询计时就永远从零开始（等于永远盯不出结果）。
+  // 只负责「开始盯」；撤壳完全交给 notifications.onTurnEnd 的判定：页面确实
+  // 接手了这一轮才撤。这里若抢在判定前 disarm，权限没批 / 桥断的那一轮就会
+  // 两边都没发（真机撞过）。终态帧彻底丢失、onTurnEnd 没被触发时，壳侧有
+  // TURN_WATCH_MAX_MS（10 分钟）上限兜底，盯梢不会永久泄漏。
+  if (on) shellBridgeWiring.armShellNotice();
 }
 
 /* 聊天区装配：渲染器、代码块复制、搜索定位、等首屏都在 chat-panel 里。
@@ -1448,6 +1838,11 @@ const chatPanel = createChatPanel({
   fileUrls,
   avatars: { paint: paintAvatar, agentUrlById: agentAvatarUrlById, userUrl: userAvatarUrl },
   flash,
+  // 定位的「进行中」状态是一条 sticky 提示，结束时得能按 id 收掉；flash 只返回快照，
+  // 不带关闭能力，所以这里把 toaster.dismiss 这条唯一的收口单独交出去。
+  dismissFlash: (id) => {
+    toaster?.dismiss?.(id);
+  },
   onBusyChange: (busy) => {
     applyBusyUi(busy);
   },
@@ -1473,6 +1868,7 @@ const chatPanel = createChatPanel({
 });
 
 const renderer = chatPanel.renderer;
+cardController.setOnCardLayout?.((wrapper) => renderer.noteCardLayout?.(wrapper));
 const searchJump = chatPanel.searchJump;
 /* 名字保持原样：搜索那次「打开会话 → 等首屏 → 定位」的时序靠它，改动只在这里收成引用。 */
 const waitForTranscript = chatPanel.waitForTranscript;
@@ -1511,12 +1907,31 @@ function paintConnectionStatus(status) {
   connectionBanner.update(status);
 }
 
+/**
+ * 把分身卡片与顶栏胶囊事件走同一入口（实时流、WS 活动广播、HTTP 兜底共用）。
+ * @param {any} ev
+ * @returns {boolean}
+ */
+function dispatchSubagentEvent(ev) {
+  const handled = subagentView.handleEvent(ev);
+  // 输入框上方那条「谁在跑」的胶囊，和正文卡片共用同一份事件。
+  subagentBar.consume(ev);
+  return handled;
+}
+
+subagentSync = createSubagentSync({
+  api: subagentSyncApi,
+  getSession: () => S.session,
+  handleSubagentEvent: dispatchSubagentEvent,
+});
+
 const sockets = createWebsocketClient({
   state: S,
   abortQueue,
   getLocation: () => location,
-  // 闲聊面板可以脱离会话单独打开；面板开着也算「有活干」，否则纯闲聊场景永远不会重连。
-  shouldReconnect: () => Boolean(S.session) || Boolean(casual && casual.isOpen()),
+  // 闲聊面板和通话层都可以脱离主会话独立存在：只要任一开着，/ws 就必须保持在线，
+  // 否则闲聊退回轮询、且通话/闲聊都收不到 pending_decision_upserted 实时推送。
+  shouldReconnect: () => Boolean(S.session) || Boolean(casual && (casual.isOpen() || casual.isCallActive?.())),
   getResumeFields: () => streamState.resumeFields(),
   makeAbortFrame: (pending) => {
     if (!pending) return null;   // 队列空时不该走到这里；给个空帧比抛异常好排查
@@ -1527,30 +1942,40 @@ const sockets = createWebsocketClient({
       ...(pending.streamId ? { streamId: pending.streamId } : {}),
     };
   },
-  debug: debugLog,
-  // 状态回调只用来画细条；重连语义、退避参数、事件顺序都不归它管。
+  debug: (dir, obj) => diagnosticsPanel.debugLog(dir, obj),
+  // 状态回调只用来画细条与顶部连接点；重连语义、退避参数、事件顺序都不归它管。
   onStatusChange(status) {
+    connStatus = status;
+    syncConnDot();
     paintConnectionStatus(status);
   },
   onReadyChange(ready) {
     if (ready) {
-      $('connDot').className = 'dot on';
+      connStatus = 'connected';
+      syncConnDot();
       composer.syncSendButton();
       // 连上以后闲聊靠推送，轮询退成兜底；断了再收回来。
       if (casual) casual.setSocketLive(true);
+      // 初进会话时 loadHistory 先于 WS 连上（可能漏掉 rebroadcastSession），或断线重连后，
+      // 补拉一次活动/后台任务快照（200ms 短窗内若刚刚同步过则自动去重）。
+      if (S.session) void subagentSync.sync({ session: S.session });
     } else {
-      $('connDot').className = 'dot off';
-      $('btnSend').disabled = true;
+      if (connStatus === 'connected') connStatus = 'disconnected';
+      syncConnDot();
+      const sendBtn = /** @type {HTMLButtonElement|null} */ ($('btnSend'));
+      if (sendBtn) sendBtn.disabled = true;
       if (casual) casual.setSocketLive(false);
     }
   },
   onError() {
     // 只是报错，不一定断线：不碰按钮可用性（等 close 再说）。
-    $('connDot').className = 'dot off';
+    connStatus = 'error';
+    syncConnDot();
   },
-  onUnavailable(reason, error) {
+  onUnavailable(reason, /** @type {any} */ error) {
     // 这不是断线：重连没用，所以要有一句能行动的话，而不是那条「正在重连」的细条。
-    $('connDot').className = 'dot off';
+    connStatus = 'unavailable';
+    syncConnDot();
     flash(
       reason === 'unsupported'
         ? '当前应用内核没有 WebSocket，连不上 Hana；请更新系统 WebView 后重开'
@@ -1558,12 +1983,9 @@ const sockets = createWebsocketClient({
       { detail: error ? String(error.stack || error) : '' },
     );
   },
-  onMessage(data) {
+  onMessage(/** @type {any} */ data) {
     // 只记类型，不记内容：排查「有没有收到」时够用。
-    if (data && typeof data.type === 'string') {
-      debugEvents.push(data.type);
-      if (debugEvents.length > 40) debugEvents.shift();
-    }
+    if (data && typeof data.type === 'string') diagnostics.recordEvent(data.type);
     // 宿主在同一个 WS 上推五类 casual_* 事件（studio 订阅已放行）。它们不归会话路由器管，
     // 直接交给闲聊状态机；否则会被 event-router 的会话过滤丢掉。
     if (casual && casual.handleSocketMessage(data)) return;
@@ -1581,6 +2003,13 @@ const nativeBridge = createNativeBridge({
   expectedOrigin: window.location.origin,
 });
 
+// 桥建好时主题早就定过一轮（theme.load()），补发一次，否则壳会停在默认浅色上。
+// setTheme 内部会等握手；桌面浏览器里握手不会成功，这次调用就是安静地返回 false。
+syncNativeTheme = (dark) => {
+  void nativeBridge.setTheme(dark);
+};
+syncNativeTheme(theme.resolved() === 'dark');
+
 const notifications = createNotifications({
   notify: (title, body) => nativeBridge.notify(title, body),
   requestPermission: () => nativeBridge.requestPermission(),
@@ -1589,51 +2018,30 @@ const notifications = createNotifications({
   // 壳自己也会在 onResume+有焦点时再拦一道。
   isForeground: () => document.visibilityState !== 'hidden' && document.hasFocus(),
   agentName: () => S.agentName || S.currentAgent?.name || 'Hana',
+  // 壳侧兜底：WebView 被系统冻结时，这个模块里的定时器与 await 全部停摆，
+  // 所以把「这一轮」交给壳自己盯（它每几秒问一次网关的回合状态）。
+  armTimer: (info) => nativeBridge.armTurn(info),
+  stopTimer: () => nativeBridge.disarmTurn(),
 });
 
-/* 系统分享进来的文字：只放进草稿，不自动发送。
- * 手机上的真实场景是「看到一段东西 → 分享 → 小鲸鱼」，人往往还没想好要问什么，
- * 自动发送等于替用户做决定，所以这里只负责把字送到他手边。 */
-nativeBridge.onShare(({ text, title } = {}) => {
-  const value = typeof text === 'string' ? text.trim() : '';
-  if (!value) return;
-  const chatVisible = $('view-chat') && !$('view-chat').hidden;
-  if (chatVisible && S.session) {
-    composer.setText(value);
-  } else {
-    // 首页的 id 是 view-list（不是 view-home）：show() 只认 view-login / view-list / view-chat，
-    // 传错一个名字会把三个视图全藏起来，屏幕就白成一片。
-    show('view-list');
-    const home = $('homeInput');
-    if (home) {
-      home.value = value;
-      try {
-        home.dispatchEvent(new Event('input', { bubbles: true }));
-        home.focus();
-      } catch {
-        // 值已经写进去了，事件派发不了不影响使用
-      }
-    }
-  }
-  flash(title ? `已收到分享：${title}` : '已收到分享内容，确认后发送', { level: 'info' });
+const shellBridgeWiring = createShellBridgeWiring({
+  state: S,
+  window: typeof window !== 'undefined' ? window : null,
+  getElement: $,
+  nativeBridge,
+  notifications,
+  diagnostics,
+  composer: {
+    setText: (v) => composer.setText(v),
+    addFiles: (files, trayName) => composer.addFiles(files, trayName),
+  },
+  show,
+  openSession: (target) => conv.openSession(target),
+  getBootReady: () => bootReady,
+  getResumes: () => resumeCatchUpCount,
+  flash,
 });
-
-/* 真机排障出口：只读、不含内容与凭据。
- * 手机上没法开 devtools 控制台时，靠它看「到底有没有收到事件、收到什么类型」。 */
-const debugEvents = [];
-if (typeof window !== 'undefined') {
-  window.__hanaDebug = {
-    state: () => ({
-      sessionId: S.session?.sessionId || null,
-      sessionPath: S.session?.path || null,
-      wsReady: Boolean(S.wsReady),
-      agent: S.currentAgent?.id || null,
-    }),
-    events: () => debugEvents.slice(),
-    resumes: () => resumeCatchUpCount,
-    clear: () => { debugEvents.length = 0; },
-  };
-}
+shellBridgeWiring.mount();
 
 /* 回到前台补一次历史。
  *
@@ -1656,6 +2064,15 @@ let resumeCatchUpCount = 0;
 function scheduleHistorySync() {
   const session = S.session;
   if (!session) return;
+  // 生成中不要发起后台静默同步：生成态的 open 会被 busy 拦截并把「[重试] 正在生成回复…」
+  // 控制带顶到首屏上；切图返回（focus）或建新会话初始状态触发的同步等 idle 再对齐即可。
+  if (S.busy) {
+    if (resumeCatchUpTimer) {
+      clearTimeout(resumeCatchUpTimer);
+      resumeCatchUpTimer = null;
+    }
+    return;
+  }
   // 历史刚刚才被对账取回来：同一个事件都没新来，再取一次不可能更新。
   // 真机上息屏恢复会因此多打一次 60KB / 3.4s 的完全相同的请求。
   // 只认对账（justReconciled），普通 loadHistory 之后的 idle 同步是正常补全，不能噤。
@@ -1668,13 +2085,15 @@ function scheduleHistorySync() {
   resumeCatchUpTimer = setTimeout(() => {
     resumeCatchUpTimer = null;
     if (!S.session || S.session !== session || S.principal !== owner) return;
+    if (S.busy) return;
     resumeCatchUpCount += 1;
-    void conv.loadHistory();
+    void conv.loadHistory({ fresh: true, silentBusy: true, skipIfUnchanged: true });
   }, 400);
 }
 
 function catchUpAfterResume() {
   scheduleHistorySync();
+  if (S.session) void subagentSync.sync({ session: S.session, force: true });
   void features?.get('feed')?.refresh?.();
 }
 
@@ -1699,6 +2118,43 @@ function dropConnection() {
 /* 事件                                                                */
 /* ------------------------------------------------------------------ */
 
+/** @type {ReturnType<typeof createHomeComposerParity>|null} */
+let homeParity = null;
+/** @type {ReturnType<typeof createSlashCommands>|null} */
+let slashCommands = null;
+
+const sessionControlsWiring = createSessionControlsWiring({
+  api,
+  sendWs: (frame) => sockets.send(frame),
+  getSession: () => S.session,
+  getAgentId: () => S.currentAgent?.id || null,
+  getMemoryOn: () => {
+    const sess = /** @type {any} */ (S.session);
+    // 宿主策略：Code 对话固定不读不写长期记忆。
+    if (sess?.namespace === 'code') return false;
+    // 记忆是会话级：只有会话对象上真的存着布尔值才算有权威值，
+    // 老会话没这个字段就是「未知」，不能拿全局开关冒充当前会话的状态。
+    return typeof sess?.memoryEnabled === 'boolean' ? sess.memoryEnabled : null;
+  },
+  getBootstrap: () => S.boot,
+  flash,
+  document,
+  getElement: $,
+  mount: document?.body || null,
+  openSession: (s) => conv.openSession(s),
+  isKnownSlashCommand: (text) => Boolean(slashCommands?.matchCommand?.(text)),
+});
+sessionControlsWiring.mount();
+
+slashCommands = createSlashCommands({
+  api,
+  document,
+  getElement: $,
+  getInputEl: () => $('input'),
+  getAnchorEl: () => $('composer') || $('input'),
+  onNotice: (msg, opts) => flash(msg, opts),
+});
+
 /* 事件分派：会话过滤、流式游标、各类型分支都在 event-router；这里只把
  * 渲染器 / 连接 / 卡片桥 / 历史重拉这几个下游接进去。 */
 const router = createEventRouter({
@@ -1714,18 +2170,14 @@ const router = createEventRouter({
   setBusy: (busy) => {
     applyBusyUi(busy);
   },
-  loadSessions: () => sessionPanel.loadSessions(),
-  loadHistory: () => conv.loadHistory(),
+  loadSessions: () => sessionPanel.loadSessions().then(() => {}),
+  loadHistory: () => conv.loadHistory({ fresh: true, silentBusy: true, skipIfUnchanged: true }),
   chatSubtitle: (folder) => conv.chatSubtitle(folder),
   // context_usage 的数字存在副标题的家里：路由只转达，不自己留一份。
   setContextPercent: (pct) => conv.setContextPercent(pct),
   // 子代理的实时状态走 block_update / content_block，同样注入，不 import。
-  handleSubagentEvent: (ev) => {
-    const handled = subagentView.handleEvent(ev);
-    // 输入框上方那条「谁在跑」的胶囊，和正文卡片共用同一份事件。
-    subagentBar.consume(ev);
-    return handled;
-  },
+  handleSubagentEvent: dispatchSubagentEvent,
+  onSubagentTaskRemoved: (taskId) => { subagentBar.remove(taskId); },
   // 回合结束的旁路：只发手机通知。历史对齐统一走权威 idle（onSessionIdle），
   // 不再依赖某一类结束事件是否存在。
   onTurnEnd: (info) => {
@@ -1757,6 +2209,10 @@ const router = createEventRouter({
   },
   // 全局日报广播在 event-router 的会话归属过滤前转发。
   onFeedChanged: () => { void features?.get('feed')?.onChanged?.(); },
+  // 待决审批旁听：闲聊/通话的审批条要实时看到 upserted/settled，
+  // 事件本身继续按原路交给主聊天，零回归。
+  onPendingDecisionEvent: (ev) => { features?.get('casual')?.onPendingDecisionEvent?.(ev); },
+  onSessionControlEvent: (ev) => sessionControlsWiring.handleEvent(ev),
   debug: DEBUG,
 });
 
@@ -1770,95 +2226,17 @@ function handleEvent(ev) {
 /* ------------------------------------------------------------------ */
 
 /* ------------------------------------------------------------------ */
-/* 草稿落盘（B2）                                                     */
+/* 草稿落盘（B2，实现在 web/draft-wiring.js）                          */
 /* ------------------------------------------------------------------ */
 
-/* 文字只存本机、不进任何请求：切会话、误触返回、杀进程都不该丢。
- * 写盘防抖 400ms（每次写要重排整个草稿包），失焦与切会话时立刻刷。 */
 const draftStore = createDraftStore();
-/* 聊天框还没有归属会话时的草稿键。必须是内部占位，不能复用首页输入框的 'home'：
- * 否则启动后首次打开会话时，聊天框会把（通常是空的）自己写进 home，
- * 把独立首页输入框已经持久化的草稿删掉。 */
-const CHAT_DRAFT_NO_SESSION = '__chat-no-session__';
-let draftKey = CHAT_DRAFT_NO_SESSION;
-let draftTimer = null;
-
-function draftInputEl() {
-  return $('input');
-}
-
-function flushChatDraftNow() {
-  if (draftTimer) {
-    clearTimeout(draftTimer);
-    draftTimer = null;
-  }
-  const input = draftInputEl();
-  if (input) draftStore.save(draftKey, input.value);
-}
-
-function flushDraftNow() {
-  flushChatDraftNow();
-  // 首页那个大输入岛也要存：从首页打字打到一半被杀掉，回来还得看得到。
-  const home = $('homeInput');
-  if (home) draftStore.save('home', home.value);
-}
-
-function scheduleDraftSave() {
-  const input = draftInputEl();
-  if (!input) return;
-  const text = input.value;
-  if (draftTimer) clearTimeout(draftTimer);
-  draftTimer = setTimeout(() => {
-    draftTimer = null;
-    draftStore.save(draftKey, text);
-  }, 400);
-}
-
-/** 发出去/被手动清空的内容不该再从磁盘里复活。 */
-function clearDraftFor(key) {
-  if (draftTimer) {
-    clearTimeout(draftTimer);
-    draftTimer = null;
-  }
-  draftStore.clear(key || draftKey);
-}
-
-function clearAllDrafts() {
-  if (draftTimer) {
-    clearTimeout(draftTimer);
-    draftTimer = null;
-  }
-  for (const item of draftStore.list()) draftStore.clear(item.key);
-}
-
-/** 会话切进来之后：先把上一份落盘，再换成目标会话的草稿。 */
-function restoreDraftForSession(session) {
-  // 没有真实 path 的退化会话用自己的内部键，绝不落到首页输入框的 'home' 上。
-  const next = session && session.path ? session.path : CHAT_DRAFT_NO_SESSION;
-  // 同一个会话重开（历史重拉 / 回列表再进来）：输入框里的字仍属于它，
-  // 不能拿磁盘里的旧草稿盖掉刚补的内容；只把还没跑的防抖写掉。
-  if (next === draftKey) {
-    if (draftTimer) flushChatDraftNow();
-    return;
-  }
-  // 换归属：输入框里此刻的文字属于上一个会话，先记到它的键下。
-  // 不能只在防抖计时器还在时才保存——已经落盘、或从列表直接切进来时它可能
-  // 不存在，那样上一个会话的字会留在新会话的输入框里，下一笔输入就把两边
-  // 草稿混在一起（draftKey 已是新会话，落盘却带着旧字）。
-  // 只落当前会话这一份：首页草稿有自己的防抖，不能被切会话顺手改写。
-  flushChatDraftNow();
-  draftKey = next;
-  // 引用属于上一条消息、也属于上一个会话：跟着归属一起收掉，
-  // 否则它会拼进新会话的第一条发送（把上一个会话的正文带过去）。
-  quoteBar.clear();
-  const input = draftInputEl();
-  if (!input) return;
-  const saved = draftStore.get(next);
-  // 目标会话的草稿说了算：没有草稿就是空串，不能留着上一个会话的文字。
-  input.value = saved || '';
-  autoGrow(input);
-  if (composer && typeof composer.syncSendButton === 'function') composer.syncSendButton();
-}
+const draftWiring = createDraftWiring({
+  draftStore,
+  getElement: $,
+  autoGrow,
+  onClearQuote: () => quoteBar.clear(),
+  onSyncSendButton: () => composer?.syncSendButton?.(),
+});
 
 /* 发送 / 停止 / 图片附件托盘：单飞锁与等待连接在 send-controller，
  * 断线时排队补发在 websocket-client，这里只做「按钮与托盘」这一层。 */
@@ -1875,74 +2253,66 @@ const composer = createComposer({
   waitForReady: waitForWs,
   autoGrow,
   onDraftCleared: () => {
-    clearDraftFor();
+    draftWiring.clearDraft();
     // 发成功了：下一条历史请求要绕过网关快照，不然刚发的那条会被旧快照盖掉。
     conv?.markTailDirty?.();
   },
+  // 用户自己按的停止：把壳侧兜底通知撤掉（壳只看得懂「在跑 → 不跑了」，
+  // 不知道这是用户主动停的，否则会报一句「回复已完成」）。
+  onAbort: () => notifications.disarm(),
   // 引用只在「发送成功」时按发起时的版本消费：等待期间改稿不影响它，
   // 等待期间改选的新引用也不会被这次发送误清（见 quote-bar 的 getVersion/consume）。
   captureQuote: () => quoteBar.getVersion(),
   consumeQuote: (token) => quoteBar.consume(token),
   // 引用块在这里拼进正文：输入框里只放用户自己写的字，发出去的才是「> 引用 + 正文」。
   prepareOutgoingText: (text) => quoteBar.applyTo(text),
+  // 技能：发送时取快照、成功写帧后按版本消费；入口在输入区独立的「✦ 使用技能」按钮。
+  captureSkills: () => skillPicker.capture('chat'),
+  consumeSkills: (snapshot) => skillPicker.consume(snapshot),
+  onPickSkills: (target) => {
+    void skillPicker.open(target);
+  },
+  onHomeAttachChange: () => homeParity?.syncHomeSendButton?.(),
+  onSubmitSlash: (text) => sessionControlsWiring.tryHandleSlashCommand(text),
+  openImageViewer: (items, index) => openImageSet(items, index),
+  onHaptic: (kind) => nativeBridge.haptic(kind),
 });
 
-/* 草稿监听挂一次：输入防抖存、失焦立刻存。*/
-if (draftInputEl()) {
-  draftInputEl().addEventListener('input', scheduleDraftSave);
-  draftInputEl().addEventListener('blur', () => {
-    if (draftTimer) flushDraftNow();
-  });
-}
-
-/* 首页草稿：同样的防抖，但固定存在 'home' 键下。
- * 计时器提到模块作用域：首页发送成功移交后要停掉它并结算草稿——
- * 否则它会在输入框清空后再把已发送的文字写回存储。 */
-let homeDraftTimer = null;
-
 /**
- * 首页发送安全移交之后结算首页草稿。
- *  - 输入框仍是发出时那份：清空输入、删掉 'home' 草稿（成功发出去的文字不该复活）；
- *  - 等待期间用户又打了新内容：那份新内容归下一次发送，立即落盘保留。
- * 两种情况都先停掉旧防抖，避免它随后用旧值覆盖结算结果。
+ * 技能面板的上下文：首页看当前助手，聊天看会话实际所属助手。
+ * 没有身份/助手就返回 null（面板不打开，也不拉列表）。
  */
-function settleHomeDraftAfterHandoff(sentText) {
-  const home = $('homeInput');
-  if (!home) return;
-  if (homeDraftTimer) {
-    clearTimeout(homeDraftTimer);
-    homeDraftTimer = null;
+function skillContext(target) {
+  if (!S.principal) return null;
+  if (target === 'home') {
+    const agent = S.currentAgent;
+    return agent?.id ? { principal: S.principal, agentId: agent.id } : null;
   }
-  const current = String(home.value || '');
-  if (current.trim() === sentText) {
-    home.value = '';
-    draftStore.clear('home');
-    return;
-  }
-  draftStore.save('home', current);
+  const session = S.session;
+  if (!session) return null;
+  // 会话属于哪个助手就查哪个助手：绝不用 currentAgent 给无归属会话兜底。
+  const agentId = session.agentId || findAgentForSession(session)?.id || '';
+  if (!agentId) return null;
+  return {
+    principal: S.principal,
+    agentId,
+    sessionId: session.sessionId || undefined,
+    sessionPath: session.path || undefined,
+  };
 }
 
-if ($('homeInput')) {
-  const saveHomeDraft = () => {
-    homeDraftTimer = null;
-    draftStore.save('home', $('homeInput').value);
-  };
-  $('homeInput').addEventListener('input', () => {
-    if (homeDraftTimer) clearTimeout(homeDraftTimer);
-    homeDraftTimer = setTimeout(saveHomeDraft, 400);
-  });
-  $('homeInput').addEventListener('blur', () => {
-    if (homeDraftTimer) {
-      clearTimeout(homeDraftTimer);
-      saveHomeDraft();
-    }
-  });
-  const savedHome = draftStore.get('home');
-  if (savedHome && !$('homeInput').value) $('homeInput').value = savedHome;
-}
+/* 技能面板：目录/权限全在宿主，这里只给上下文与请求函数；选择状态全在面板内（page memory）。 */
+const skillPicker = createSkillPicker({
+  document,
+  api,
+  getContext: skillContext,
+});
+
+draftWiring.mount();
 
 /* 大图：点一下关掉 */
 $('lightbox').addEventListener('click', () => {
+  blurFocusWithin(document, $('lightbox'));
   $('lightbox').hidden = true;
   $('lightboxImg').removeAttribute('src');
 });
@@ -1967,31 +2337,116 @@ const conv = createConversationController({
   workspaceView,
   closeFilePreview: () => closeFilePreview(),
   show,
-  loadSessions: (ns) => sessionPanel.loadSessions(ns),
+  loadSessions: (ns) => sessionPanel.loadSessions(ns).then(() => {}),
   flash,
   sessionFolder: (s) => sessionPanel.sessionFolder(s),
   closeDrawer: () => sessionPanel.closeDrawer(),
   // 所有真实导航（新建 / 列表打开 / 首页发送打开）都从这里拿统一通知，
   // 模型 chip 跟着会话立即刷新，不在每个入口各写一遍。
-  onSessionOpened: (session) => {
+  onSessionOpened: (/** @type {any} */ session) => {
+    // 模型与思考浮层是「当前会话」的设置面：换会话就收起。留着不仅会拿上一个会话的
+    // 档位/模型去写，浮层里的上下文也已经过期。close() 内部先安全退焦，
+    // 不会把焦点留在即将隐形的子树里。
+    modelPicker?.close?.();
+    thinkingPopover?.close?.();
+    closeCodePanel();
+    closeCodeFolderPicker();
+    messageActionsMenu?.close?.();
+    sessionBranches?.back?.();
     // 详情 sheet 属于上一个会话的分身：换会话/重新打开才关。
     // 同一会话的历史重载只走 onTranscriptCleared，那里不关——否则「点开一个跑着的分身，
     // 父回合一收尾 sheet 就被关掉」。
     subagentSheet?.close?.('session');
-    restoreDraftForSession(session);
+    // 胶囊的终态与计时起点是「会话内」的东西：真换会话才清，同一会话重进不清。
+    const openedPath = /** @type {any} */ (session)?.path || null;
+    if (openedPath !== lastOpenedSessionPath) {
+      lastOpenedSessionPath = openedPath;
+      subagentBar.clear?.();
+    }
+    draftWiring.restoreForSession(session);
     syncSessionModelChip(session);
     // 仓库面板只对 Code 会话有意义；Chat 会话里不给一个点开就说「没目录」的按钮。
     const repoBtn = $('btnRepo');
     if (repoBtn) repoBtn.hidden = session?.namespace !== 'code';
+    // 未读（B5）：进会话就把这个会话标到当前条数。
+    markSessionRead(session);
+    slashCommands?.close?.({ focusInput: false });
+    sessionControlsWiring.onSessionOpened(session);
   },
   // 清屏时把子代理卡自己的节点引用一起收掉。视图不 import 会话控制器，反向也不 import 它。
   onTranscriptCleared: () => {
+    subagentSync?.cancel?.();
     subagentView.reset();
     // 只清胶囊：同一会话里的整页替换不该忘掉 taskId 的终态；换会话走 clear()
     subagentBar.clearChips?.();
   },
+  // 尾页历史落地后再补拉活动/后台任务快照：确保先清屏并渲染尾部历史，再叠加进行态与真实计时起点。
+  onTailPageRendered: (session) => {
+    void subagentSync?.sync?.({ session });
+  },
   // 发完消息 → 回列表 → 再点进来：那一页可能停在发送之前，气泡会随清屏一起没。
   pendingLocalSend: () => echoGuard.lastLocalUser,
+});
+
+const homeSend = createHomeSend({
+  state: S,
+  getElement: $,
+  api,
+  flash,
+  autoGrow,
+  composer,
+  skillPicker,
+  sessionPanel,
+  conv,
+  settleHomeDraft: (text) => draftWiring.settleHomeAfterHandoff(text),
+  onAfterSendReset: () => homeParity?.syncHomeSendButton?.(),
+  getDraftMemoryEnabled: (agentId) => sessionControlsWiring.getDraftMemoryEnabled(agentId),
+});
+
+homeParity = createHomeComposerParity({
+  homeInput: $('homeInput'),
+  viewListEl: $('view-list'),
+  homeComposerEl: $('homeComposer'),
+  btnHomeSend: $('btnHomeSend'),
+  addFiles: (files, trayName) => composer.addFiles(files, trayName),
+  autoGrow,
+  getHomeAttachments: () => S.homeAttach,
+  getSendingFlag: () => homeSend.isSending(),
+  document,
+});
+
+const sessionBranchesMount = document?.body && typeof document.body.appendChild === 'function'
+  ? document.body
+  : null;
+sessionBranches = sessionBranchesMount
+  ? createSessionBranches({
+    api: routeSessionBranchesApi({ api, invokeApi }),
+    document,
+    mount: sessionBranchesMount,
+    getContext: () => ({
+      principal: S.principal,
+      session: S.session,
+      sessions: S.sessions,
+      navigationEpoch: conv.navigationEpoch(),
+    }),
+    openSession: (session) => conv.openSession(session),
+    refreshSessions: (ns) => sessionPanel.loadSessions(ns),
+    flash,
+  })
+  : null;
+
+const sessionExportWiring = createSessionExportWiring({
+  menuBtn: $('btnMenu'),
+  getSession: () => S.session,
+  getAgentName: () => S.agentName || S.currentAgent?.name || 'Hana',
+  isDebug: () => DEBUG,
+  onOpenDebug: () => diagnosticsPanel.openDebug(),
+  onOpenSubConversations: sessionBranches ? () => { void sessionBranches.openList(); } : null,
+  api,
+  flash,
+  imageSaver: { save: (item) => getImageSaver().save(item) },
+  nativeBridge,
+  document,
 });
 
 /* ------------------------------------------------------------------ */
@@ -2009,12 +2464,12 @@ featureRegistry.register({
       getElement: $,
       api,
       getNamespace: () => sessionPanel.namespace,
-      openSession: (session) => {
+      openSession: (/** @type {any} */ session) => {
         const norm = (p) => (typeof p === 'string' ? p.trim().replace(/\\/g, '/').toLowerCase() : '');
         const targetPath = norm(session?.path);
-        const cached = (Array.isArray(S.sessions) ? S.sessions : []).find(
+        const cached = /** @type {any} */ ((Array.isArray(S.sessions) ? S.sessions : []).find(
           (s) => s && norm(s.path) === targetPath,
-        );
+        ));
         const merged = {
           ...(cached || {}),
           ...session,
@@ -2042,7 +2497,7 @@ featureRegistry.register({
       document,
     });
     feature.mount();
-    ctx.expose('search', feature);
+    /** @type {any} */ (ctx).expose('search', feature);
     return { dispose: () => feature.close() };
   },
 });
@@ -2061,7 +2516,7 @@ featureRegistry.register({
   name: 'feed',
   register: (ctx) => {
     const feature = createFeedFeature({
-      api,
+      api: feedApi,
       document,
       window,
       getIdentity: () => S.principal,
@@ -2072,7 +2527,7 @@ featureRegistry.register({
       toast: flash,
     });
     feature.mount();
-    ctx.expose('feed', feature);
+    /** @type {any} */ (ctx).expose('feed', feature);
     return { dispose: () => feature.dispose() };
   },
 });
@@ -2089,7 +2544,7 @@ featureRegistry.register({
       document,
     });
     feature.mount();
-    ctx.expose('archive', feature);
+    /** @type {any} */ (ctx).expose('archive', feature);
     return { dispose: () => feature.close() };
   },
 });
@@ -2107,11 +2562,60 @@ featureRegistry.register({
       api,
       flash,
       avatarUrl: agentAvatarUrl,
+      cardBridge,
+      nativeBridge,
+      // 从首页直接进闲聊或拨号时主会话为空，/ws 尚未建立；由闲聊特性主动触发一次建连，
+      // 否则 casual_* 与 pending_decision_* 实时事件都收不到。
+      ensureSocket: () => {
+        if (!S.wsReady && !sockets.isConnecting()) connectWS();
+      },
       document,
     });
     feature.mount();
-    ctx.expose('casual', feature);
+    /** @type {any} */ (ctx).expose('casual', feature);
     return { dispose: () => feature.close() };
+  },
+});
+
+featureRegistry.register({
+  name: 'home-widgets',
+  dependsOn: ['feed'],
+  register: (ctx) => {
+    const feature = createHomeWidgetsFeature({
+      document,
+      getElement: $,
+      api,
+      getIdentity: () => S.principal,
+      getCurrentAgent: () => S.currentAgent,
+      getMemoryOn: () => S.memoryOn,
+      getActiveNamespace: () => (sessionPanel.namespace === 'code' ? 'code' : 'home'),
+      feedFeature: /** @type {any} */ (ctx).require('feed'),
+      openSession: (session) => conv.openSession(session),
+      openDrawer: () => sessionPanel.openDrawer(),
+    });
+    feature.mount();
+    /** @type {any} */ (ctx).expose('home-widgets', feature);
+    return { dispose: () => feature.dispose() };
+  },
+});
+
+featureRegistry.register({
+  name: 'activity',
+  register: (ctx) => {
+    const feature = createActivityFeature({
+      getElement: $,
+      api,
+      flash,
+      onOpenSession: (session) => conv.openSession(session),
+      confirmPromote: (activity) => actionConfirmation.confirm({
+        title: '提拔为正式对话',
+        message: `将后台活动「${activity?.label || '未命名任务'}」提拔为可继续对话的正式会话？`,
+      }),
+      document,
+    });
+    feature.mount();
+    /** @type {any} */ (ctx).expose('activity', feature);
+    return { dispose: () => feature.destroy() };
   },
 });
 
@@ -2122,17 +2626,20 @@ casual = features.get('casual');
 /* 导航与主页事件                                                      */
 /* ------------------------------------------------------------------ */
 
-$('btnHomeSend')?.addEventListener('click', sendFromHome);
+$('btnHomeSend')?.addEventListener('click', () => { void homeSend.send(); });
 $('homeInput')?.addEventListener('keydown', (e) => {
   if (!composer.isSendEnter(e)) return;
   e.preventDefault();
-  sendFromHome();
+  void homeSend.send();
 });
-// 抽屉的三个开关（btnOpenDrawer / btnPeekRecent / btnCloseDrawer）与 drawerMask 的点击
+// 抽屉的开关（btnOpenDrawer / btnCloseDrawer）与 drawerMask 的点击
 // 都在 session-panel 里一起建、一起 dispose；这里不再重复接线。
-// 接入方式：壳里拦截 hana-setup:// 弹原生对话框（本页与壳同源、且是用户手势才会被受理）。
-// 侧边栏一个，登录页一个——登录页还没有侧边栏可点。
-const openServerMode = () => { location.href = 'hana-setup://edit-url'; };
+// 接入方式：Android 壳里拦截 hana-setup:// 弹原生对话框；纯浏览器里提示而非强跳（逻辑收口在 web/shell-setup.js）。
+const shellSetup = createShellSetup({
+  getBridge: () => nativeBridge,
+  navigate: (url) => { location.href = url; },
+  flash,
+});
 // 抽屉底部整行就是设置入口（div[role=button]）：回车与空格也要能开，不然只有触屏能用。
 const footSettings = $('btnSettings');
 footSettings?.addEventListener('click', openSettings);
@@ -2141,14 +2648,29 @@ footSettings?.addEventListener('keydown', (e) => {
   e.preventDefault();
   openSettings();
 });
-// 这两个 chip 以前是死的（只有标记没有接线）：思考模式和模型都收进设置面板
-$('btnHomeThinking')?.addEventListener('click', openSettings);
-$('homeModelChip')?.addEventListener('click', openSettings);
-$('btnLoginServerMode')?.addEventListener('click', openServerMode);
+// 首页与对话页的思考 / 模型入口各自独立：两处都改为按钮上方悬浮轻量 Popover。
+$('btnHomeThinking')?.addEventListener('click', () => {
+  modelPicker?.close?.();
+  thinkingPopover?.toggle('home', $('btnHomeThinking'));
+});
+$('homeModelChip')?.addEventListener('click', () => {
+  thinkingPopover?.close?.();
+  modelPicker?.toggle('home', $('homeModelChip'));
+});
+$('btnThinking')?.addEventListener('click', () => {
+  modelPicker?.close?.();
+  thinkingPopover?.toggle('chat', $('btnThinking'));
+});
+$('modelChip')?.addEventListener('click', () => {
+  thinkingPopover?.close?.();
+  modelPicker?.toggle('chat', $('modelChip'));
+});
+$('btnLoginServerMode')?.addEventListener('click', () => { shellSetup.open(); });
 
 $('btnBack').addEventListener('click', () => {
   const feedFeature = features?.get?.('feed');
   if (feedFeature?.back?.()) return;
+  slashCommands?.close?.({ focusInput: false });
   conv.backToList();
   syncSessionModelChip(null);
 });
@@ -2162,10 +2684,61 @@ window.HanaMobile = Object.freeze({
   back: () => {
     // 先落盘再走：输入是 400ms 防抖写的，连按返回时上一次输入可能还没写完（E6）。
     // 只保存、不拦截：现在草稿不会丢，没必要为它多弹一次确认框。
-    flushDraftNow();
+    draftWiring.flushAll();
+    // 动作二次确认弹窗盖在最顶层（z 9999）：先拒绝关掉，再逐层退下层浮层。
+    if (actionConfirmation?.isOpen?.()) {
+      actionConfirmation.cancelAll();
+      return true;
+    }
+    // 图片全屏灯箱盖在确认弹窗之下：系统返回优先关闭看图器，避免直接退会话或退 App。
+    if (imageViewer && typeof imageViewer.isOpen === 'function' && imageViewer.isOpen()) {
+      imageViewer.close();
+      return true;
+    }
+    const legacyLightbox = $('lightbox');
+    const legacyLightboxImg = /** @type {HTMLImageElement|null} */ ($('lightboxImg'));
+    const hasLegacyImg = Boolean(
+      legacyLightboxImg && (legacyLightboxImg.src || legacyLightboxImg.getAttribute?.('src')),
+    );
+    if (legacyLightbox && legacyLightbox.hidden === false && hasLegacyImg) {
+      blurFocusWithin(document, legacyLightbox);
+      legacyLightbox.hidden = true;
+      legacyLightboxImg?.removeAttribute?.('src');
+      return true;
+    }
+    // 实时通话层（全屏 / 悬浮胶囊 / 能力弹窗）盖在闲聊与聊天页之上：
+    // 返回键先收起通话层，绝不顺手挂断电话。
+    const casualCallHost = features?.get?.('casual');
+    if (casualCallHost && typeof casualCallHost.backCallLayer === 'function' && casualCallHost.backCallLayer()) {
+      return true;
+    }
+    // 文件预览 / 代码目录选择器（z 280）/ 仓库现状面板（z 290）盖在聊天页之上：按返回先只关顶层浮层，保留当前会话。
+    if (typeof closeFilePreview === 'function' && closeFilePreview()) return true;
+    if (codeFolderPicker && typeof codeFolderPicker.isOpen === 'function' && codeFolderPicker.isOpen()) {
+      codeFolderPicker.close();
+      return true;
+    }
+    if (codePanel && typeof codePanel.isOpen === 'function' && codePanel.isOpen()) {
+      codePanel.close();
+      return true;
+    }
+    // 技能 / 模型 / 思考 / 会话控制 / 导出 / 子对话浮层盖在最上面（z 250–260）：先关它，再按原顺序关诊断/设置/抽屉/会话。
+    if (sessionBranches?.back?.()) return true;
+    if (slashCommands?.back?.()) return true;
+    if (sessionExportWiring?.back?.()) return true;
+    if (sessionControlsWiring?.back?.()) return true;
+    if (thinkingPopover?.back?.()) return true;
+    if (modelPicker?.back?.()) return true;
+    if (skillPicker.back()) return true;
     if (composer.back()) return true;
+    // 诊断面板（z-index 200）盖在设置抽屉（151）之上，返回键必须先关诊断，否则底层设置先隐藏会把焦点锁死。
+    if (diagnosticsPanel.close()) return true;
     if (typeof settingsPanel.isOpen === 'function' && settingsPanel.isOpen()) {
       settingsPanel.close();
+      return true;
+    }
+    const activityFeature = features?.get?.('activity');
+    if (activityFeature && typeof activityFeature.back === 'function' && activityFeature.back()) {
       return true;
     }
     const archiveFeature = features?.get?.('archive');
@@ -2191,9 +2764,14 @@ window.HanaMobile = Object.freeze({
     }
     const feedFeature = features?.get?.('feed');
     if (feedFeature && typeof feedFeature.back === 'function' && feedFeature.back()) return true;
-    // 子代理详情盖在会话之上，先关它，再轮到会话列表
+    // 子代理详情盖在会话之上，先关它，再轮到会话抽屉和列表返回
     if (subagentSheet && typeof subagentSheet.isOpen === 'function' && subagentSheet.isOpen()) {
       subagentSheet.close('api');
+      return true;
+    }
+    if (workspaceView && typeof workspaceView.back === 'function' && workspaceView.back()) return true;
+    if (sessionPanel.isDrawerOpen()) {
+      sessionPanel.closeDrawer();
       return true;
     }
     const handled = conv.backToList();
@@ -2204,33 +2782,26 @@ window.HanaMobile = Object.freeze({
   },
 });
 
-/* 「...」目前只有「原始事件」抽屉一个用途，是开发排障出口，对普通用户没有意义：
- * 它只在带 ?debug 启动时才有内容，平时点开就是一片黑。所以平时干脆不显示。 */
-const debugBtn = $('btnMenu');
-if (DEBUG) {
-  if (debugBtn) {
-    debugBtn.hidden = false;
-    debugBtn.addEventListener('click', () => {
-      const drawer = $('debug');
-      drawer.hidden = !drawer.hidden;
-    });
-  }
-}
-
-$('btnDebugClose')?.addEventListener('click', () => { $('debug').hidden = true; });
-
 // 首页工作区入口
 $('homeWorkspaceChip')?.addEventListener('click', async () => {
   const agentId = S.currentAgent?.id;
+  const owner = S.principal;
+  const sessionAtStart = S.session;
+  const isCurrent = () => S.principal === owner
+    && S.session === sessionAtStart
+    && S.currentAgent?.id === agentId;
   // listRoots() 返回的是 { ok, studioId, workspaces }（也兼容老后端直接给数组），
   // 两种形状下面都要接，所以这里按 any 记；展开前用 Array.isArray 逐个判。
   /** @type {any} */
   let roots = [];
+  let loadFailed = false;
   try {
     roots = await workspaceService.listRoots();
   } catch (err) {
-    flash('获取具名工作区列表失败，已使用默认工作区');
+    loadFailed = true;
   }
+  if (!isCurrent()) return;
+  if (loadFailed) flash('获取具名工作区列表失败，已使用默认工作区');
   const allRoots = [
     { mountId: 'default', agentId, label: 'Agent 默认工作区' },
     // listRoots() 返回的是 { workspaces: [...] }，不是数组；直接用会把具名根全丢掉
@@ -2245,19 +2816,31 @@ $('btnRepo')?.addEventListener('click', () => openCodePanel());
 
 // 聊天页工作区入口
 $('btnWorkspace')?.addEventListener('click', async () => {
-  const agentId = S.session?.agentId;
+  const sessionAtStart = S.session;
+  const agentId = sessionAtStart?.agentId;
   if (!agentId) {
     flash('无法确认当前会话所属智能体，请回首页选择工作区');
     return;
   }
+  const owner = S.principal;
+  const sessionPath = sessionAtStart?.path;
+  const sessionId = sessionAtStart?.sessionId;
+  const isCurrent = () => S.principal === owner
+    && S.session === sessionAtStart
+    && S.session?.path === sessionPath
+    && S.session?.sessionId === sessionId
+    && S.session?.agentId === agentId;
   // 同首页入口：listRoots() 给的是 { workspaces: [...] }，老后端也可能是数组。
   /** @type {any} */
   let roots = [];
+  let loadFailed = false;
   try {
     roots = await workspaceService.listRoots();
   } catch (err) {
-    flash('获取具名工作区列表失败，已使用默认工作区');
+    loadFailed = true;
   }
+  if (!isCurrent()) return;
+  if (loadFailed) flash('获取具名工作区列表失败，已使用默认工作区');
   const allRoots = [
     { mountId: 'default', agentId, label: 'Agent 默认工作区' },
     // 同首页入口：listRoots() 返回 { workspaces: [...] }，不能当数组展开
@@ -2266,18 +2849,6 @@ $('btnWorkspace')?.addEventListener('click', async () => {
   workspaceView.setRoots(allRoots);
   workspaceView.open({ mountId: 'default', agentId, label: 'Agent 默认工作区' });
 });
-
-/* ------------------------------------------------------------------ */
-/* 调试                                                                */
-/* ------------------------------------------------------------------ */
-
-function debugLog(dir, obj) {
-  if (!DEBUG) return;
-  const body = $('debugBody');
-  const line = `${dir} ${JSON.stringify(obj)}\n`;
-  body.textContent = (body.textContent + line).slice(-20000);
-  body.scrollTop = body.scrollHeight;
-}
 
 /* ------------------------------------------------------------------ */
 /* 入口                                                                */
@@ -2292,12 +2863,19 @@ const lifecycle = createMobileLifecycle({
   getElement: $,
   renderer,
   connectWS,
+  // 刚发起、仍在握手的连接不拆：慢网络下连续前台事件会把在途握手打断，连接可能永远建不起来。
+  // 不重建也不等于不恢复——它 open 后的回调自己会重报 attention 并续流。
+  isConnectInFlight: () => sockets.isConnecting(),
   // 回到前台的那一次重连之后开一个对账窗口（窗口时长在 event-router 的常量里，2s）；
   // 进后台/失焦/卸载时把窗口一起作废。正常前台使用、切会话、发送消息都不会开窗。
   onForegroundResume: () => {
     router.beginIdleReconcile();
     // 壳会在 onPause 无条件清掉常亮，回到前台时如果还在生成得自己再要一次。
     void nativeBridge.setKeepScreenOn?.(Boolean(S.busy));
+    // 人已经回到屏幕前：壳那边的兜底通知不必再盯（壳自己在 onResume 也会停）。
+    // 但还在生成时得重新挂号：这一轮可能接着跑很久，下一次切后台仍然要能报。
+    if (S.busy) shellBridgeWiring.armShellNotice();
+    else notifications.disarm();
     // 离开期间跑完的会话：问一次摘要做差，提示一句。
     void resumeNotice();
   },
@@ -2338,7 +2916,7 @@ const lifecycle = createMobileLifecycle({
         cardBridge, cardController, getActiveContext, flash,
         // 修复回归用的入口：都是本模块里本来就有的函数，不是为测试新开的分支。
         abortTurn: composer.abortTurn, connectWS, newSession: conv.newSession,
-        sendFromHome, loadHistory: conv.loadHistory, loadOlderPage: conv.loadOlderPage,
+        sendFromHome: () => homeSend.send(), loadHistory: conv.loadHistory, loadOlderPage: conv.loadOlderPage,
         renderAttachBar: composer.renderAttachBar, clearAttach: composer.clearAttach,
         fileHrefFor, ensureFileRoots, resetFileRoots,
         fileUrls,
@@ -2350,6 +2928,13 @@ const lifecycle = createMobileLifecycle({
         sessionActions,
         casual, features, selectAgent,
         resetAfterLogout,
+        skillPicker,
+        modelPicker,
+        thinkingPopover,
+        sessionControlsWiring,
+        homeParity,
+        sessionExportWiring,
+        sessionBranches,
       };
     } catch (err) {
       console.warn('[hana] debug hook failed', err);
@@ -2360,5 +2945,11 @@ const lifecycle = createMobileLifecycle({
   } catch (err) {
     lifecycle.fatal('启动失败：' + (err?.message || err));
     show('view-list');
+  } finally {
+    // 启动失败也要放行排队的打开请求：让它们走「列表里找不到」的正常收尾，而不是永远挂着。
+    if (bootReadyResolve) {
+      bootReadyResolve();
+      bootReadyResolve = null;
+    }
   }
 })();

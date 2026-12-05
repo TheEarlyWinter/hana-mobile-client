@@ -1,8 +1,8 @@
 <?xml version="1.0" encoding="utf-8"?>
 <manifest xmlns:android="http://schemas.android.com/apk/res/android"
     package="com.hanamobile.app"
-    android:versionCode="910"
-    android:versionName="0.9.10">
+    android:versionCode="919"
+    android:versionName="0.9.19">
 
     <uses-sdk android:minSdkVersion="26" android:targetSdkVersion="36" />
 
@@ -12,11 +12,31 @@
          NotificationManager.notify 静默失败；minSdk 26 的老系统不声明权限也能用，
          所以壳里在 API < 33 时直接按系统通知开关回答，不弹权限框。 -->
     <uses-permission android:name="android.permission.POST_NOTIFICATIONS" />
+    <!-- 生成中保活用的前台服务。只为了让进程在切后台后不被 OEM 的冻结管理器停掉，
+         服务本身不干活（见 TurnWatchService）。 -->
+    <uses-permission android:name="android.permission.FOREGROUND_SERVICE" />
+    <!-- targetSdk 34+ 每种 foregroundServiceType 都要配一条自己的 normal 权限，
+         缺了这个 startForeground 直接抛 MissingForegroundServiceTypeException。 -->
+    <uses-permission android:name="android.permission.FOREGROUND_SERVICE_SPECIAL_USE" />
+    <!-- 闲聊语音通话：WebView 里的 getUserMedia 要录音权限；AudioManager 的模式 / 路由切换
+         要 MODIFY_AUDIO_SETTINGS；通话期间的前台服务类型是 microphone（targetSdk 34+ 同样要配
+         一条自己的 normal 权限）；PARTIAL_WAKE_LOCK 让熄屏后 CPU 不停（见 VoiceCallService）。 -->
+    <uses-permission android:name="android.permission.RECORD_AUDIO" />
+    <uses-permission android:name="android.permission.MODIFY_AUDIO_SETTINGS" />
+    <uses-permission android:name="android.permission.FOREGROUND_SERVICE_MICROPHONE" />
+    <uses-permission android:name="android.permission.WAKE_LOCK" />
 
-    <!-- targetSdk 30+ 的包可见性：不声明就 resolveActivity 不到相机 -->
+    <!-- targetSdk 30+ 的包可见性：不声明就 resolveActivity 不到相机与系统 PhotoPicker -->
     <queries>
         <intent>
             <action android:name="android.media.action.IMAGE_CAPTURE" />
+        </intent>
+        <intent>
+            <action android:name="android.provider.action.PICK_IMAGES" />
+        </intent>
+        <intent>
+            <action android:name="android.intent.action.PICK" />
+            <data android:mimeType="image/*" />
         </intent>
     </queries>
 
@@ -25,6 +45,7 @@
         android:icon="@drawable/ic_launcher_bot"
         android:allowBackup="false"
         android:usesCleartextTraffic="true"
+        android:networkSecurityConfig="@xml/network_security_config"
         android:hardwareAccelerated="true"
         android:theme="@style/AppTheme">
 
@@ -38,15 +59,34 @@
                 <action android:name="android.intent.action.MAIN" />
                 <category android:name="android.intent.category.LAUNCHER" />
             </intent-filter>
-            <!-- 系统分享（ACTION_SEND）只收 text/plain：壳只把文字投给页面。
-                 image/* 不声明——桥单条报文有字符上限，图片只能 base64 进来，
-                 那等于把壳当成文件传输通道用。label 用应用名，出现在分享面板里。 -->
+            <!-- 系统分享（ACTION_SEND / ACTION_SEND_MULTIPLE）：支持文字以及图片、文档、音频等常见附件；
+                 大文件不走 WebMessage base64，由壳暂存私有缓存并以一次性同源令牌流式交回主页/聊天框。 -->
             <intent-filter android:label="@string/app_name">
                 <action android:name="android.intent.action.SEND" />
                 <category android:name="android.intent.category.DEFAULT" />
                 <data android:mimeType="text/plain" />
             </intent-filter>
+            <intent-filter android:label="@string/app_name">
+                <action android:name="android.intent.action.SEND" />
+                <action android:name="android.intent.action.SEND_MULTIPLE" />
+                <category android:name="android.intent.category.DEFAULT" />
+                <data android:mimeType="image/*" />
+                <data android:mimeType="application/*" />
+                <data android:mimeType="text/*" />
+                <data android:mimeType="audio/*" />
+            </intent-filter>
         </activity>
+
+        <!-- 语音通话保活：通话期间把进程钉在活跃态，并把音频切进通话语境（见 VoiceCallService）。
+             不导出：只有本应用能起它，也没人需要绑它。
+
+             类型是 microphone 而不是 specialUse：这个服务确实在使用麦克风（页面里的
+             getUserMedia 采集跑在同一进程里），targetSdk 34+ 的运行时检查也按这个类型放行。
+             startForeground 走 API 29+ 的三参版显式声明类型。 -->
+        <service
+            android:name=".VoiceCallService"
+            android:exported="false"
+            android:foregroundServiceType="microphone" />
 
         <!-- 只给相机 App 临时授权的私有文件区，不对外导出 -->
         <provider
@@ -54,5 +94,21 @@
             android:authorities="com.hanamobile.app.files"
             android:exported="false"
             android:grantUriPermissions="true" />
+
+        <!-- 生成中保活：不带任何业务逻辑，只把进程钉在活跃态（见 TurnWatchService）。
+             不导出：只有本应用能起它，也没人需要绑它。
+
+             类型选 specialUse 而不是 dataSync：这个服务不传数据，只是在等网关那一轮跑完，
+             dataSync 语义上不符，而且 Android 15+ 对 dataSync 有 6 小时/天的配额。
+             运行时 startForeground 走两参版，类型由这里的 manifest 声明解析（TYPE_MANIFEST）。 -->
+        <service
+            android:name=".TurnWatchService"
+            android:exported="false"
+            android:foregroundServiceType="specialUse">
+            <!-- specialUse 的说明属性：Play 审核要它，Lint 也靠它判断用途是否说得清 -->
+            <property
+                android:name="android:PROPERTY_SPECIAL_USE_FGS_SUBTYPE"
+                android:value="等待一轮 AI 回复跑完；期间保持进程可运行，好在完成时发出通知" />
+        </service>
     </application>
 </manifest>

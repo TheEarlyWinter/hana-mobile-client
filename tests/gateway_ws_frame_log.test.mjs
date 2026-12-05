@@ -7,6 +7,9 @@
  *   1. 默认（HANA_GW_LOG_WS_BODY 未开）帧记录里没有 body，只有方向/帧类型/字节数/会话前缀；
  *   2. 正文开关打开时才有 body，且先截到上限（一帧可能带几十 MB 的内联图片）；
  *   3. ws-frames 这条流共用主日志的容量/保留参数：超过单文件上限会切段，段数按保留份数删。
+ *
+ * 另有 /ws/call（实时通话中继）的两条边界：帧照常双向透传、元数据照记，但不触发会话嗅探，
+ * 也不会把语音正文写进日志（开关对这条路径强制关）。
  */
 
 import assert from 'node:assert/strict';
@@ -73,6 +76,50 @@ function serverFrame(opcode, payload) {
   return Buffer.concat([header, body]);
 }
 
+/** 大载荷帧：>65535 必须用 8 字节扩展长度（分包回归用的就是这一种）。 */
+function serverFrameBig(opcode, body) {
+  const header = Buffer.alloc(10);
+  header[0] = 0x80 | opcode;
+  header[1] = 127;
+  header.writeBigUInt64BE(BigInt(body.length), 2);
+  return Buffer.concat([header, body]);
+}
+
+/** 把一整段字节切成小片，模拟 TCP 不会按帧边界交货。 */
+function slices(frame, size) {
+  const out = [];
+  for (let i = 0; i < frame.length; i += size) out.push(frame.subarray(i, Math.min(i + size, frame.length)));
+  return out;
+}
+
+/**
+ * 分包探针用的三条载荷（字节数就是断言里的数字，改这里要同步改用例）。
+ * 第一条 200KB：按 7KB 分包 = 30 个左右 chunk，整帧只应被解析一次；
+ * 第二条 8.1MB：超过 FRAME_LOG_MAX_BYTES，必须走精确跳过；
+ * 第三条很小：放在大帧后面，用来证明跳过之后帧边界没有错位。
+ */
+const CHUNKED_TEXT = JSON.stringify({ type: 'text_delta', sessionId: 'sess_chunk_00001', text: 'x'.repeat(200_000) });
+const CHUNKED_TEXT_BYTES = Buffer.byteLength(CHUNKED_TEXT, 'utf8');
+const OVERSIZED_BYTES = 8_100_000;
+const AFTER_BIG = JSON.stringify({ type: 'session_status', isStreaming: true, sessionId: 'sess_after_0002' });
+
+/** 探针：一个大文本帧按小片写、一个超上限的二进制帧、最后一个小文本帧。 */
+function writeChunkProbe(socket) {
+  const frames = [
+    ...slices(serverFrameBig(0x1, Buffer.from(CHUNKED_TEXT, 'utf8')), 7000),
+    ...slices(serverFrameBig(0x2, Buffer.alloc(OVERSIZED_BYTES, 0x62)), 64 * 1024),
+    serverFrame(0x1, AFTER_BIG),
+  ];
+  let index = 0;
+  const push = () => {
+    if (socket.destroyed || index >= frames.length) return;
+    socket.write(frames[index]);
+    index += 1;
+    setTimeout(push, 1);
+  };
+  push();
+}
+
 /* ---- mock 上游：/api/web-auth/session + WS 升级后每个客户端帧回一帧 ---- */
 
 let upstreamServer;
@@ -90,10 +137,20 @@ async function startUpstream() {
 
     let buffer = Buffer.alloc(0);
     let upgraded = false;
+    let boundaryProbe = false;
     socket.on('data', (chunk) => {
       if (upgraded) {
         // 收到客户端帧就回一帧，让 s2c 方向也有东西可记。
         socket.write(serverFrame(0x1, JSON.stringify({ type: 'text_delta', sessionId: 'sess_0123456789', text: '回复机密-ZXCV' })));
+        if (boundaryProbe) {
+          // 轮次边界帧：嗅探器还挂着就一定会触发；/ws/call 上必须一次都不触发。
+          socket.write(
+            serverFrame(
+              0x1,
+              JSON.stringify({ type: 'session_status', isStreaming: true, sessionId: 'sess_boundary_0001' }),
+            ),
+          );
+        }
         return;
       }
       buffer = Buffer.concat([buffer, chunk]);
@@ -116,21 +173,39 @@ async function startUpstream() {
       }
 
       upgraded = true;
+      boundaryProbe = target.includes('probe=boundary');
       socket.write(HEADER_101);
       if (rest.length) socket.write(rest);
+      // 探针：两个只在本次用例里用的上游行为，不影响其他用例。
+      if (target.includes('probe=status')) {
+        // 真机 logcat 里的整轮终态帧就是长这样：只有 sessionPath，没有 sessionId。
+        socket.write(
+          serverFrame(
+            0x1,
+            JSON.stringify({
+              type: 'status',
+              isStreaming: false,
+              sessionPath: 'C:\\Users\\x\\.hana\\sessions\\probe.jsonl',
+              streamId: 'st-probe',
+            }),
+          ),
+        );
+      } else if (target.includes('probe=chunks')) {
+        writeChunkProbe(socket);
+      }
     });
   });
   upstreamPort = await listen(upstreamServer);
 }
 
-function openSocket(query) {
+function openSocket(query, path = '/ws') {
   return new Promise((resolve) => {
     const state = { data: Buffer.alloc(0), closed: false };
     const socket = net.connect(gatewayPort, '127.0.0.1', () => {
       clientSockets.add(socket);
       socket.write(
         [
-          `GET /ws${query} HTTP/1.1`,
+          `GET ${path}${query} HTTP/1.1`,
           `Host: 127.0.0.1:${gatewayPort}`,
           'Connection: Upgrade',
           'Upgrade: websocket',
@@ -165,6 +240,10 @@ function t(name, fn) {
 
 const frameEntries = [];
 const logEntries = [];
+/** 会话活动回调（尾部快照失效那条线）收到的东西。 */
+const activityEntries = [];
+/** 回合状态收到的帧（onSessionFrame）：/ws/call 上必须一直为空。 */
+const turnFrames = [];
 
 t('默认只记元数据：没有正文，但有方向/帧类型/字节数/会话前缀', async () => {
   const secret = '正文机密-QWERTY';
@@ -304,6 +383,184 @@ t('ws-frames 流共用容量/保留参数：超过上限切段，段数按 keepF
   }
 });
 
+t('会话变更嗅探：只认轮次边界帧，sessionId / sessionPath 两种坐标都认', async () => {
+  const { describeSessionChange } = await import('../gateway/websocket-proxy.mjs');
+  const sniff = (obj) => describeSessionChange(Buffer.from(JSON.stringify(obj), 'utf8'));
+
+  // 真机 logcat 的整轮终态：只有 sessionPath（JSON 里反斜杠是转义过的）。
+  const status = sniff({ type: 'status', isStreaming: false, sessionPath: 'C:\\Users\\x\\.hana\\sessions\\abc.jsonl', streamId: 'st1' });
+  assert.ok(status, '整轮终态帧必须认');
+  assert.equal(status.sessionId, undefined);
+  assert.equal(
+    status.path,
+    'C:\\Users\\x\\.hana\\sessions\\abc.jsonl',
+    'JSON 转义要解开，否则和 query 里的 path 永远对不上',
+  );
+
+  // 带 sessionId 的两种写法。
+  assert.deepEqual(sniff({ type: 'session_status', isStreaming: true, sessionId: 'sess_0123456789' }), {
+    sessionId: 'sess_0123456789',
+  });
+  assert.deepEqual(sniff({ type: 'stream_turn_end', sessionId: 'sess_0123456789', streamId: 's2' }), {
+    sessionId: 'sess_0123456789',
+  });
+
+  // 逐 token 的增量帧绝不能触发：否则生成期间每次打开都白跑一趟上游。
+  for (const type of ['text_delta', 'thinking_delta', 'content_block', 'tool_start', 'tool_result']) {
+    assert.equal(sniff({ type, sessionId: 'sess_1' }), null, `${type} 不该触发失效`);
+  }
+
+  // 轮次边界但没有会话坐标：不猜、也不全区清空。
+  assert.equal(sniff({ type: 'status', isStreaming: false }), null);
+  assert.equal(sniff({ type: 'status', sessionPath: '' }), null);
+  // 坏 JSON / 空载荷一律 null，不抛。
+  assert.equal(describeSessionChange(Buffer.from('{"type":')), null);
+  assert.equal(describeSessionChange(Buffer.alloc(0)), null);
+});
+
+t('会话变更嗅探：子代理/后台任务/轮次开始及活跃 stream_resume 也触发快照失效', async () => {
+  const { describeSessionChange } = await import('../gateway/websocket-proxy.mjs');
+  const sniff = (obj) => describeSessionChange(Buffer.from(JSON.stringify(obj), 'utf8'));
+
+  for (const type of ['turn_start', 'stream_start', 'block_update', 'agent_activity', 'session_background_task']) {
+    assert.deepEqual(
+      sniff({ type, sessionId: 'sess_sub', sessionPath: 'C:\\Users\\x\\.hana\\sessions\\sub.jsonl' }),
+      { sessionId: 'sess_sub', path: 'C:\\Users\\x\\.hana\\sessions\\sub.jsonl' },
+      `${type} 应触发尾快照失效`,
+    );
+  }
+
+  // 非空 events 或显式 runtimeIsStreaming / isStreaming 的 stream_resume 必须失效，
+  // 而全空闲（events: [], isStreaming: false）的 stream_resume 不误伤既有快照。
+  assert.deepEqual(
+    sniff({ type: 'stream_resume', sessionPath: 'C:\\Users\\x\\.hana\\sessions\\sub.jsonl', runtimeIsStreaming: true, events: [] }),
+    { path: 'C:\\Users\\x\\.hana\\sessions\\sub.jsonl' },
+  );
+  assert.deepEqual(
+    sniff({ type: 'stream_resume', sessionId: 'sess_sub', isStreaming: false, events: [{ type: 'subagent_started' }] }),
+    { sessionId: 'sess_sub' },
+  );
+  assert.equal(
+    sniff({ type: 'stream_resume', sessionId: 'sess_sub', isStreaming: false, runtimeIsStreaming: false, events: [] }),
+    null,
+  );
+});
+
+t('上游整轮终态帧经 WS 触发 onSessionActivity（只有 sessionPath 也能定位会话）', async () => {
+  const { socket, state } = await openSocket('?client=mobile&probe=status');
+  assert.equal(
+    await waitFor(() => state.data.includes(Buffer.from('101 Switching Protocols'))),
+    true,
+    '应先完成 101 握手',
+  );
+  assert.equal(
+    await waitFor(() => activityEntries.length >= 1),
+    true,
+    `sessionPath 命中的帧应交出会话坐标，实际：${JSON.stringify(activityEntries)}`,
+  );
+  assert.deepEqual(activityEntries[0], { path: 'C:\\Users\\x\\.hana\\sessions\\probe.jsonl' });
+  socket.destroy();
+});
+
+t('大帧分包：整帧只解析一次、字节数不丢；超上限的帧精确跳过且后续帧不错位', async () => {
+  const { socket, state } = await openSocket('?client=mobile&probe=chunks');
+  assert.equal(
+    await waitFor(() => state.data.includes(Buffer.from('101 Switching Protocols'))),
+    true,
+    '应先完成 101 握手',
+  );
+  assert.equal(
+    await waitFor(() => frameEntries.some((entry) => entry.session === 'sess_aft')),
+    true,
+    `大帧之后的帧必须还能解析出来，实际：${JSON.stringify(frameEntries.map((entry) => [entry.msg, entry.bytes]))}`,
+  );
+
+  const chunked = frameEntries.filter((entry) => entry.session === 'sess_chu');
+  assert.equal(chunked.length, 1, '一个跨三十多个 chunk 的帧只能被解析一次');
+  assert.equal(chunked[0].msg, 'text_delta');
+  assert.equal(chunked[0].bytes, CHUNKED_TEXT_BYTES, 'bytes 是整帧载荷长度，不是开头那一段');
+
+  assert.equal(
+    frameEntries.some((entry) => entry.op === 'binary' && entry.bytes > 8_000_000),
+    false,
+    '超过上限的帧不记（也不在内存里攒）',
+  );
+  assert.equal(
+    frameEntries.filter((entry) => entry.session === 'sess_aft').length,
+    1,
+    '跳过 8.1MB 之后帧边界不能错位',
+  );
+  socket.destroy();
+});
+
+t('/ws/call：帧照常双向透传，但不触发会话嗅探也不进回合状态', async () => {
+  const beforeActivity = activityEntries.length;
+  const beforeTurns = turnFrames.length;
+  const beforeFrames = frameEntries.length;
+  const { socket, state } = await openSocket('?probe=boundary', '/ws/call');
+  assert.equal(
+    await waitFor(() => state.data.includes(Buffer.from('101 Switching Protocols'))),
+    true,
+    '应先完成 101 握手',
+  );
+
+  socket.write(clientFrame(0x1, JSON.stringify({ type: 'audio', data: 'CALL_AUDIO_SECRET' })));
+  assert.equal(
+    await waitFor(() => state.data.includes(Buffer.from('"type":"session_status"'))),
+    true,
+    '上游轮次边界帧必须透传到客户端（s2c）',
+  );
+  assert.equal(
+    await waitFor(() => state.data.includes(Buffer.from('"type":"text_delta"'))),
+    true,
+    '上游对客户端帧的回复也必须透传（c2s 到上游、再回来）',
+  );
+
+  await sleep(150);
+  assert.equal(activityEntries.length, beforeActivity, '/ws/call 不得触发尾部快照失效嗅探');
+  assert.equal(turnFrames.length, beforeTurns, '/ws/call 的帧不得交给回合状态');
+
+  // 帧日志仍在记元数据：扫描器留着只是为了元数据，不是变回会话嗅探。
+  assert.equal(
+    await waitFor(() => frameEntries.slice(beforeFrames).some((entry) => entry.msg === 'audio')),
+    true,
+    '/ws/call 的帧元数据仍应记录',
+  );
+  assert.equal(JSON.stringify(frameEntries).includes('CALL_AUDIO_SECRET'), false, '语音正文不得落盘');
+  socket.destroy();
+});
+
+t('/ws 对照组：同样的帧会触发会话嗅探（证明上一条不是空转）', async () => {
+  const beforeActivity = activityEntries.length;
+  const beforeTurns = turnFrames.length;
+  const { socket, state } = await openSocket('?probe=boundary', '/ws');
+  assert.equal(
+    await waitFor(() => state.data.includes(Buffer.from('101 Switching Protocols'))),
+    true,
+    '应先完成 101 握手',
+  );
+  socket.write(
+    clientFrame(0x1, JSON.stringify({ type: 'prompt', sessionId: 'sess_control_001', text: 'CONTROL_BODY_SECRET' })),
+  );
+  assert.equal(
+    await waitFor(() => activityEntries.length > beforeActivity),
+    true,
+    '/ws 上轮次边界帧必须触发尾部快照失效',
+  );
+  assert.equal(await waitFor(() => turnFrames.length > beforeTurns), true, '/ws 上帧必须交给回合状态');
+  socket.destroy();
+});
+
+t('帧正文开关对 /ws/call 强制关闭：即使排障开关打开也不写正文', async () => {
+  const { allowsWsFrameBody } = await import('../gateway/websocket-proxy.mjs');
+  assert.equal(allowsWsFrameBody('/ws', true), true);
+  assert.equal(allowsWsFrameBody('/ws?client=mobile', true), true);
+  assert.equal(allowsWsFrameBody('/ws/call', true), false);
+  assert.equal(allowsWsFrameBody('/ws/call?a=1', true), false);
+  assert.equal(allowsWsFrameBody('/ws', false), false);
+  assert.equal(allowsWsFrameBody('/ws/call', false), false);
+});
+
 /* ---- 运行 ---- */
 
 let bad = 0;
@@ -319,6 +576,8 @@ try {
     isAllowedGatewayOrigin: () => true,
     log: (entry) => logEntries.push(entry),
     frameLog: (entry) => frameEntries.push(entry),
+    onSessionActivity: (session) => activityEntries.push(session),
+    onSessionFrame: (frame) => turnFrames.push(frame),
   });
 
   gatewayServer = http.createServer((req, res) => {

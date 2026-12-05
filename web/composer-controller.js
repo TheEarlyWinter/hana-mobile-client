@@ -33,6 +33,7 @@ import { createApiClient } from './http-client.js';
 import { createSendController } from './send-controller.js';
 import { createAbortQueue } from './abort-queue.js';
 import { createEchoGuard } from './echo-guard.js';
+import { bindFilePasteAndDrop } from './home-composer-parity.js';
 
 /* 下面的 typedef 是注入的「袋子」的契约，按本文件实际读写的字段收：
  * 以前一律写成 @param {object}，读 state.attach / sockets.send 时 tsc 只能说
@@ -62,8 +63,8 @@ import { createEchoGuard } from './echo-guard.js';
  * @typedef {object} ComposerRenderer
  * @property {(text: string, isError?: boolean) => void} appendSystem
  * @property {() => void} finishTurn
- * @property {(text: string) => any} appendInterjection
- * @property {(text: string, images?: Array<any>, files?: Array<any>) => any} appendUser
+ * @property {(text: string, images?: Array<any>, files?: Array<any>, ts?: number, skills?: Array<string>) => any} appendInterjection
+ * @property {(text: string, images?: Array<any>, files?: Array<any>, ts?: number, references?: Array<any>, skills?: Array<string>) => any} appendUser
  * @property {() => void} clearStats
  * @property {() => void} noteSendStart 本轮计时起点（窄接口夹具可能没有，调之前先问）
  * @property {(force?: boolean) => void} scrollToBottom
@@ -96,7 +97,7 @@ import { createEchoGuard } from './echo-guard.js';
 /**
  * 「刚发出去的那条」记账（web/echo-guard.js 的实例）。输入区只负责记一笔，核销在 event-router。
  * @typedef {object} ComposerEchoGuard
- * @property {(inputId: string, text: string) => void} noteSent
+ * @property {(inputId: string, text: string, now?: number, extras?: { images?: Array<any>, files?: Array<any>, skills?: Array<string> }|null) => void} noteSent
  */
 
 /**
@@ -114,10 +115,19 @@ import { createEchoGuard } from './echo-guard.js';
  * @param {(pathname: string, init?: object) => Promise<any>} [options.api] 上传用的 JSON 客户端；默认自建一份
  * @param {() => any} [options.captureQuote] 发送发起时取引用版本（与正文快照同一 tick）
  * @param {(token: any) => void} [options.consumeQuote] 发送成功后按版本消费引用
+ * @param {() => any} [options.captureSkills] 发送发起时取技能选择快照（与正文/附件同一 tick）
+ * @param {(snapshot: any) => void} [options.consumeSkills] 写帧成功后按版本消费技能
+ * @param {(target: 'home'|'chat') => void} [options.onPickSkills] 输入区独立「✦ 使用技能」按钮入口
  * @param {(text: string) => string} [options.prepareOutgoingText] 把引用拼进正文（输入框里只留用户写的字）
  * @param {(() => void)|null} [options.onDraftCleared] 发送成功后的收尾（清草稿、标记历史过期）
+ * @param {(() => void)|null} [options.onAbort] 用户按下「停止」时的旁路（通知那边用来撤掉壳侧盯梢）
  * @param {ComposerEchoGuard|null} [options.echoGuard] 刚发出去的那条记在哪儿（与 event-router 共用同一个
  *   实例，见 web/echo-guard.js）；缺省按 state 自建一份，老单测直接读写 state.sentInputs 仍然有效
+ * @param {(() => void)|null} [options.onHomeAttachChange] 首页附件托盘变更通知（联动 #btnHomeSend 状态）
+ * @param {((text: string) => boolean)|null} [options.onSubmitSlash] 提交前斜杠命令拦截（如 /compact）
+ * @param {((items: Array<{src: string, alt?: string}>, index?: number) => void)|null} [options.openImageViewer]
+ *   托盘缩略图点击放大预览回调（与消息区共用 lightbox）
+ * @param {((kind: 'tap'|'longPress'|'success') => any)|null} [options.onHaptic] 发送/停止轻触觉反馈
  */
 export function createComposer({
   state,
@@ -133,17 +143,27 @@ export function createComposer({
   autoGrow,
   api = null,
   onDraftCleared = () => {},
+  onAbort = null,
   // 发送前最后一次改写正文（引用回复就挂在这里）。**只影响发出去的内容**，
   // 输入框里用户看到什么、草稿存的什么，一律不变。
   prepareOutgoingText = null,
   // 引用消费与草稿清空是两条独立规则：草稿看「输入框有没有被改过」，
-  // 引用看「发起时是哪一版」。captureQuote 在 readDraft 里取版本，
+  // 引用看「发起时是哪一版」。captureQuote 在 readDraft 或同步草稿快照里取版本，
   // 发送成功（已写帧）后才 consumeQuote；失败路径不碰引用。
   captureQuote = null,
   consumeQuote = null,
+  // 技能选择与引用同一套口径：发起时取快照（readDraft / takeDraftSnapshot 同步取），
+  // 成功写帧后按版本消费；失败、切会话、prepared 都不碰它。
+  captureSkills = null,
+  consumeSkills = null,
+  onPickSkills = null,
   // 「刚发出去的那条」：服务端回显时靠它去重（event-router 读同一份）。生产装配注入同一个实例；
   // 老单测不传就按 state 自建，读写落回 state.sentInputs / state.lastLocalUser。
   echoGuard = null,
+  onHomeAttachChange = null,
+  onSubmitSlash = null,
+  openImageViewer = null,
+  onHaptic = null,
 } = {}) {
   if (!state) throw new TypeError('createComposer requires { state }');
 
@@ -164,6 +184,17 @@ export function createComposer({
   let uploading = false;
   /** 本次发送发起时看到的引用版本；发送成功消费一次，失败/取消不消费。 */
   let pendingQuoteToken = null;
+  /**
+   * 「先传文件再发」那条路上的草稿快照（见 takeDraftSnapshot）。
+   * null = 没有在途的异步发送，readDraft 照旧读 DOM。
+   */
+  let pendingSendDraft = null;
+
+  /** 点发送那一刻的技能选择；没接线就是 null，hook 自己的异常不吞（不能静默降级成无技能消息）。 */
+  function captureSkillSelection() {
+    if (typeof captureSkills !== 'function') return null;
+    return captureSkills() || null;
+  }
 
   function genId() {
     if (crypto?.randomUUID) return crypto.randomUUID();
@@ -171,7 +202,7 @@ export function createComposer({
   }
 
   function hasDraft() {
-    return !!getElement('input').value.trim() || state.attach.some((a) => a && a.base64);
+    return !!/** @type {HTMLTextAreaElement} */ (getElement('input')).value.trim() || state.attach.some((a) => a && a.base64);
   }
 
   function setBusy(busy) {
@@ -185,7 +216,7 @@ export function createComposer({
    * 以前把「停止」拆成旁边一个小键，视觉上多一个按钮，跟宿主对不上。
    */
   function paintSendButton() {
-    const btn = getElement('btnSend');
+    const btn = /** @type {HTMLButtonElement|null} */ (getElement('btnSend'));
     if (!btn) return;
     const label = btn.querySelector('.send-label');
     if (!state.busy) {
@@ -207,14 +238,13 @@ export function createComposer({
     btn.disabled = false;
   }
 
-  /** 生成中能不能插话：要有字、连接就绪、没在发；带附件的插话先不支持。 */
+  /** 生成中能不能插话：有字或有已就绪附件、连接就绪、没在上传也没在发。 */
   function canSteer() {
     return (
-      !!getElement('input').value.trim()
+      hasDraft()
       && state.wsReady
       && !uploading
       && !sendController.isSending()
-      && !(state.attach || []).length
     );
   }
 
@@ -227,6 +257,15 @@ export function createComposer({
     // 已经在等重连补发：不要重复排队、也不要重复提示。
     const queued = aborts.peek();
     if (queued && queued.sessionPath === state.session.path) return;
+    // 用户自己按的停止：不管帧发没发出去，这一轮都不该再被「报完成」（尤其是壳侧的兜底通知，
+    // 它只看「在跑 → 不跑了」，看不到 aborted）。
+    if (typeof onAbort === 'function') {
+      try {
+        onAbort();
+      } catch (err) {
+        console.error('[composer] onAbort error:', err);
+      }
+    }
     const { streamId } = streamState.snapshot();
     const sent = sockets.send({
       type: 'abort',
@@ -253,12 +292,13 @@ export function createComposer({
   // 发送协调器：单飞锁、草稿/预览快照、等待/取消都在 controller 里；app 只提供读写与渲染。
   const sendController = createSendController({
     readDraft() {
-      const rawText = getElement('input').value;
-      let outgoingText = rawText;
-      // 正文没改写成功（prepareOutgoingText 抛错/返回非字符串）就不把引用算作已应用，
-      // 否则发送成功后会把一条其实没发出去的引用消费掉。
-      let textPrepared = typeof prepareOutgoingText !== 'function';
-      if (typeof prepareOutgoingText === 'function') {
+      // 上传前置分支已经在点下发送那一刻同步取过快照：正文与附件以它为准。
+      // 不能等到上传结束再读 DOM——那会把上传期间改的稿、新加的附件顶替进这一条。
+      const snapshot = pendingSendDraft;
+      const rawText = snapshot ? snapshot.rawText : /** @type {HTMLTextAreaElement} */ (getElement('input')).value;
+      let outgoingText = snapshot ? snapshot.outgoingText : rawText;
+      let textPrepared = snapshot ? snapshot.textPrepared : typeof prepareOutgoingText !== 'function';
+      if (!snapshot && typeof prepareOutgoingText === 'function') {
         try {
           const prepared = prepareOutgoingText(rawText);
           if (typeof prepared === 'string') {
@@ -270,8 +310,8 @@ export function createComposer({
           console.error('[composer] prepareOutgoingText error:', err);
         }
       }
-      pendingQuoteToken = null;
-      if (textPrepared && typeof captureQuote === 'function') {
+      pendingQuoteToken = snapshot ? snapshot.quoteToken : null;
+      if (!snapshot && textPrepared && typeof captureQuote === 'function') {
         try {
           const token = captureQuote();
           if (typeof token === 'number' && Number.isFinite(token)) pendingQuoteToken = token;
@@ -279,7 +319,17 @@ export function createComposer({
           console.error('[composer] captureQuote error:', err);
         }
       }
-      return { rawText, outgoingText, attachments: state.attach };
+      // 上传前置分支已经取过技能快照：用它，不能再等到上传结束才取。
+      const skillSnapshot = snapshot ? snapshot.skillSnapshot : captureSkillSelection();
+      return {
+        rawText,
+        outgoingText,
+        attachments: snapshot
+          ? snapshot.attachments.filter((attachment) => (state.attach || []).includes(attachment))
+          : state.attach,
+        skills: skillSnapshot ? skillSnapshot.skills : [],
+        skillSnapshot,
+      };
     },
     readSession: () => state.session,
     waitForReady,
@@ -306,9 +356,19 @@ export function createComposer({
     onSendingChange() {
       syncSendButton();
     },
-    commitSent({ rawText, text, attachments, inputId, shown, delivery, prepared = false }) {
-      const input = getElement('input');
+    commitSent({ rawText, text, attachments, inputId, shown, delivery, prepared = false, skills = [], skillSnapshot = null }) {
+      const input = /** @type {HTMLTextAreaElement} */ (getElement('input'));
       if (!prepared) {
+        // 技能与引用一样：帧已经写出去了，这一次选择就完成了任务；
+        // 与「输入框有没有被改过」无关，也不影响等待期间改选的新版本。
+        if (skillSnapshot && typeof consumeSkills === 'function') {
+          try {
+            consumeSkills(skillSnapshot);
+          } catch (err) {
+            // 已选条收起失败不能把已经完成的发送搞成失败。
+            console.error('[composer] consumeSkills error:', err);
+          }
+        }
         // 引用按发起时的版本消费：帧已经写出去了，这一次引用就完成了任务；
         // 与「输入框有没有被改过」无关，也不会误伤等待期间改选的新引用。
         const quoteToken = pendingQuoteToken;
@@ -335,27 +395,43 @@ export function createComposer({
         }
       }
 
-      // 自己发的这条记一笔：服务端把它回显回来时，event-router 靠这份记录吞掉重复气泡。
-      echo.noteSent(inputId, text);
-
-      if (delivery === 'steer') {
-        // 插话当场画进正文：用户看得见自己那句落在哪，而不是只闪一条提示。
-        if (typeof renderer.appendInterjection === 'function') renderer.appendInterjection(text);
-        return;
-      }
-
       // 文件项没有预览图，不能当图片交给 mediaGrid；文件走 fileChips（名称条）。
       const imageShown = (Array.isArray(shown) ? shown : []).filter((s) => s && s.src);
       const files = (Array.isArray(attachments) ? attachments : [])
         .filter(isFileAttachment)
         .map((a) => ({ fileId: a.fileId, label: a.name }));
-      renderer.appendUser(text, imageShown, files);
+      const skillList = Array.isArray(skills)
+        ? skills.filter((s) => typeof s === 'string' && s.trim()).map((s) => s.trim())
+        : [];
+
+      // 自己发的这条记一笔：服务端把它回显回来时，event-router 靠这份记录吞掉重复气泡；
+      // 同一次发送的图片/文件预览与技能名也一并留下，避免整页替换兜底时因宿主拼 `[Use skill: ...]` 误判重画。
+      const sentAt = Date.now();
+      echo.noteSent(
+        inputId,
+        text,
+        sentAt,
+        { images: imageShown, files, ...(skillList.length ? { skills: skillList } : {}) },
+      );
+
+      if (delivery === 'steer') {
+        // 插话当场画进正文：用户看得见自己那句与附件落在哪，而不是只闪一条提示。
+        if (typeof renderer.appendInterjection === 'function') {
+          if (skillList.length) renderer.appendInterjection(text, imageShown, files, sentAt, skillList);
+          else renderer.appendInterjection(text, imageShown, files);
+        }
+        return;
+      }
+
+      if (skillList.length) renderer.appendUser(text, imageShown, files, sentAt, [], skillList);
+      else renderer.appendUser(text, imageShown, files);
       renderer.clearStats();
       // 本轮计时起点归渲染器私有状态（renderer-state.js）；窄接口夹具的 renderer
       // 没有这个方法，与上面 appendInterjection 一样先问一句再调。
       if (typeof renderer.noteSendStart === 'function') renderer.noteSendStart();
 
       setBusy(true);
+      onHaptic?.('success');
     },
   });
 
@@ -364,15 +440,88 @@ export function createComposer({
     return (state.attach || []).some((a) => isFileAttachment(a) && !a.fileId && a.file);
   }
 
-  function sendMessage() {
+  /** 只有明确的宿主拒绝或确定无法满足的请求才从托盘移除；网络/服务端故障允许重试。 */
+  function isPermanentUploadFailure(err) {
+    if (err?.permanent === true) return true;
+    const status = Number(err?.status);
+    return [400, 413, 415, 422].includes(status);
+  }
+
+  /**
+   * 点下发送那一刻的草稿快照。
+   *
+   * 文件要先传成会话文件才能进帧，上传可能几分钟；期间用户完全可以继续改输入框、
+   * 再选几个附件。所以正文和附件必须在同一个 tick 里定下来：
+   *  - 不冻结正文：上传结束时读到的字会被当成这次要发的内容（点发送时那段反而丢）；
+   *  - 不冻结附件：期间新加的附件会被 ready 当成「已发出」而从托盘里删掉。
+   * 引用令牌也在这里同步取，成功写帧后按发起时的版本消费，与普通发送保持一套口径。
+   */
+  function takeDraftSnapshot() {
+    const rawText = /** @type {HTMLInputElement} */ (getElement('input')).value;
+    let outgoingText = rawText;
+    let textPrepared = typeof prepareOutgoingText !== 'function';
+    if (!textPrepared) {
+      try {
+        const prepared = prepareOutgoingText(rawText);
+        if (typeof prepared === 'string') {
+          outgoingText = prepared;
+          textPrepared = true;
+        }
+      } catch (err) {
+        console.error('[composer] prepareOutgoingText error:', err);
+      }
+    }
+    let quoteToken = null;
+    if (textPrepared && typeof captureQuote === 'function') {
+      try {
+        const token = captureQuote();
+        if (typeof token === 'number' && Number.isFinite(token)) quoteToken = token;
+      } catch (err) {
+        console.error('[composer] captureQuote error:', err);
+      }
+    }
+    const skillSnapshot = captureSkillSelection();
+    return {
+      rawText,
+      outgoingText,
+      textPrepared,
+      quoteToken,
+      attachments: Array.isArray(state.attach) ? [...state.attach] : [],
+      skills: skillSnapshot ? skillSnapshot.skills : [],
+      skillSnapshot,
+    };
+  }
+
+  function sendMessage({ delivery = 'prompt' } = {}) {
     if (uploading) return Promise.resolve();
+    const input = /** @type {HTMLTextAreaElement|null} */ (getElement('input'));
+    const rawText = input ? input.value : '';
+    if (delivery !== 'steer' && typeof onSubmitSlash === 'function' && !(state.attach || []).length && onSubmitSlash(rawText)) {
+      if (input) {
+        input.value = '';
+        input.style.height = 'auto';
+        autoGrow(input);
+      }
+      onDraftCleared();
+      syncSendButton();
+      return Promise.resolve();
+    }
     // 没有文件要走同步发起：send-controller 的会话身份快照必须在点下发送的同一个
     // tick 里捕获，否则「等 WS 就绪期间用户切了会话」会变成往新会话发旧草稿。
-    if (!hasPendingFileDocs()) return sendController.send();
+    if (!hasPendingFileDocs()) return sendController.send({ delivery });
     return (async () => {
-      // 文件必须先变成会话文件才能进帧；传不上去就不发（不能让用户以为发出去了）
-      if (!(await flushFileDocs())) return;
-      return sendController.send();
+      // 快照同样要在同一个 tick 里取：上传是这段异步里唯一的长耗时。
+      pendingSendDraft = takeDraftSnapshot();
+      try {
+        // 文件必须先变成会话文件才能进帧；传不上去就不发（不能让用户以为发出去了）
+        if (!(await flushFileDocs())) return;
+        // 上传大文件期间当前轮可能已经自然收尾：收尾了就按普通 prompt 发，避免向空闲会话发 steer。
+        const effectiveDelivery = delivery === 'steer' && state.busy ? 'steer' : 'prompt';
+        // 必须 await：return 不带 await 的话 finally 立刻就跑，快照会在 readDraft 之前被清掉。
+        return await sendController.send({ delivery: effectiveDelivery });
+      } finally {
+        pendingSendDraft = null;
+      }
     })();
   }
 
@@ -395,16 +544,17 @@ export function createComposer({
 
   getElement('btnSend').addEventListener('click', () => {
     if (sendController.isSending()) return;
+    onHaptic?.('tap');
     if (state.busy) {
-      // 同一个键：有字就插话，没字就是停止。
-      if (canSteer()) sendController.send({ delivery: 'steer' });
+      // 同一个键：有草稿/附件就插话，没有就是停止。
+      if (canSteer()) sendMessage({ delivery: 'steer' });
       else abortTurn();
       return;
     }
     sendMessage();
   });
 
-  const inputEl = getElement('input');
+  const inputEl = /** @type {HTMLTextAreaElement} */ (getElement('input'));
   inputEl.addEventListener('input', () => {
     autoGrow(inputEl);
     syncSendButton();
@@ -422,13 +572,14 @@ export function createComposer({
   }
 
   inputEl.addEventListener('keydown', (e) => {
+    if (e.defaultPrevented) return;
     if (!isSendEnter(e)) return;
     e.preventDefault();
     if (state.busy) {
-      if (canSteer()) sendController.send({ delivery: 'steer' });
+      if (canSteer()) sendMessage({ delivery: 'steer' });
       return;
     }
-    if (!getElement('btnSend').disabled && !sendController.isSending()) sendMessage();
+    if (!/** @type {HTMLButtonElement} */ (getElement('btnSend')).disabled && !sendController.isSending()) sendMessage();
   });
 
 
@@ -472,6 +623,9 @@ export function createComposer({
   }
 
   function renderAttachBar(trayName = 'chat') {
+    if (trayName === 'home' && typeof onHomeAttachChange === 'function') {
+      onHomeAttachChange();
+    }
     const tray = attachTray(trayName);
     const bar = tray.container();
     if (!bar) return;
@@ -495,6 +649,15 @@ export function createComposer({
         const img = document.createElement('img');
         img.src = a.previewUrl;
         img.alt = a.name || '图片';
+        if (typeof openImageViewer === 'function') {
+          img.addEventListener('click', () => {
+            const list = (tray.items() || [])
+              .filter((item) => !isFileAttachment(item) && item && item.previewUrl)
+              .map((item) => ({ src: item.previewUrl, alt: item.name || '图片' }));
+            const idx = list.findIndex((entry) => entry.src === a.previewUrl);
+            openImageViewer(list, idx >= 0 ? idx : 0);
+          });
+        }
         chip.appendChild(img);
       }
 
@@ -532,7 +695,12 @@ export function createComposer({
     meta.appendChild(el('div', 'attach-file-name', a.name || '文件'));
     const line = [];
     if (a.bytes) line.push(formatBytes(a.bytes));
-    line.push(a.uploading ? '上传中…' : '待发送');
+    if (a.uploading) {
+      const pct = Number.isFinite(a.uploadProgress) ? Math.max(0, Math.min(99, Math.round(a.uploadProgress))) : null;
+      line.push(pct != null && pct > 0 ? `上传中 ${pct}%` : '上传中…');
+    } else {
+      line.push('待发送');
+    }
     meta.appendChild(el('div', 'attach-file-size', line.join(' · ')));
     chip.appendChild(meta);
 
@@ -597,7 +765,8 @@ export function createComposer({
       const rawName = String(file.name || '').trim() || '未命名文件';
       const resolved = resolveFileMime(file);
       if (!resolved.ok) {
-        reportAttach(`「${rawName}」加不了：${resolved.reason}`, trayName);
+        const reason = 'reason' in resolved ? resolved.reason : '';
+        reportAttach(`「${rawName}」加不了：${reason}`, trayName);
         continue;
       }
       const tooBig = fileSizeProblem(file.size);
@@ -627,7 +796,7 @@ export function createComposer({
   /**
    * 发送前把托盘里的文件传成会话文件。
    * 返回 true = 全都拿到 fileId（或者本来就没有文件）；false = 不要发。
-   * 失败的那个文件从托盘里拿掉并说明原因：用户可以重试，不会卡着一个永远传不上的项。
+   * 明确永久拒绝的文件从托盘移除；网络/服务端临时失败保留文件，用户可再次发送重试。
    */
   async function flushFileDocs() {
     const pending = (state.attach || []).filter((a) => isFileAttachment(a) && !a.fileId && a.file);
@@ -645,14 +814,25 @@ export function createComposer({
     syncSendButton();
     try {
       for (const a of pending) {
+        if (!(state.attach || []).includes(a)) continue;
         a.uploading = true;
+        a.uploadProgress = 0;
         renderAttachBar('chat');
         try {
+          let lastPct = -1;
           const saved = await uploadSessionFile(a.file, {
             api: uploadApi,
             sessionPath,
             mimeType: a.mimeType,
             name: a.name,
+            allowXhrProgress: typeof api !== 'function',
+            onProgress: (pct) => {
+              const rounded = Math.max(0, Math.min(99, Math.round(pct)));
+              if (rounded === lastPct) return;
+              lastPct = rounded;
+              a.uploadProgress = rounded;
+              renderAttachBar('chat');
+            },
           });
           a.fileId = saved.fileId;
           a.sessionPath = sessionPath;
@@ -660,19 +840,24 @@ export function createComposer({
           if (saved.mimeType) a.mimeType = saved.mimeType;
           delete a.file;
         } catch (err) {
-          state.attach = (state.attach || []).filter((item) => item !== a);
-          renderAttachBar('chat');
-          renderer.appendSystem(`「${a.name || '文件'}」没传上去：${err?.message || err}`, true);
-          return false;
+          if (state.session !== session) return false;
+          if ((state.attach || []).includes(a)) {
+            if (isPermanentUploadFailure(err)) {
+              state.attach = (state.attach || []).filter((item) => item !== a);
+            }
+            renderer.appendSystem(`「${a.name || '文件'}」没传上去：${err?.message || err}`, true);
+            return false;
+          }
         } finally {
           a.uploading = false;
+          delete a.uploadProgress;
+          if (state.session === session) renderAttachBar('chat');
         }
         // 上传期间用户切了会话：这批文件属于旧会话，不能发给新会话
         if (state.session !== session) {
           renderer.appendSystem('会话已经切走了，文件没发出去，请重新发一次', true);
           return false;
         }
-        renderAttachBar('chat');
         syncSendButton();
       }
       return true;
@@ -744,6 +929,7 @@ export function createComposer({
   }
 
   // 同一个图片来源选择面板服务两个入口；点谁就记下这一批图该进哪个托盘。
+  /** @type {'home'|'chat'} */
   let attachTarget = 'chat';
 
   function openAttachSheet(show, target) {
@@ -767,9 +953,19 @@ export function createComposer({
 
   getElement('btnAttach').addEventListener('click', () => openAttachSheet(true, 'chat'));
   getElement('btnHomeAttach')?.addEventListener('click', () => openAttachSheet(true, 'home'));
+  getElement('btnSkills')?.addEventListener('click', () => {
+    openAttachSheet(false);
+    if (typeof onPickSkills === 'function') onPickSkills('chat');
+  });
+  getElement('btnHomeSkills')?.addEventListener('click', () => {
+    openAttachSheet(false);
+    if (typeof onPickSkills === 'function') onPickSkills('home');
+  });
 
   getElement('attachSheet').addEventListener('click', (e) => {
-    const act = e.target?.closest?.('.sheet-item')?.dataset?.act;
+    const target = /** @type {Element|null} */ (e.target);
+    const sheetItem = /** @type {HTMLElement|null} */ (target?.closest?.('.sheet-item'));
+    const act = sheetItem?.dataset?.act;
     if (!act) {
       if (e.target === getElement('attachSheet')) openAttachSheet(false);
       return;
@@ -782,31 +978,18 @@ export function createComposer({
 
   for (const id of ['pickCamera', 'pickGallery', 'pickDocument']) {
     getElement(id).addEventListener('change', (e) => {
-      const files = Array.from(e.target.files || []);
-      e.target.value = '';
+      const picker = /** @type {HTMLInputElement} */ (e.target);
+      const files = Array.from(picker.files || []);
+      picker.value = '';
       if (files.length) addFiles(files, attachTarget);
     });
   }
 
   // 粘贴/拖入也走同一套分发：图片进压缩管线，其余看能不能传成会话文件
-  inputEl.addEventListener('paste', (e) => {
-    const items = Array.from(e.clipboardData?.items || []);
-    const files = items.filter((it) => it.kind === 'file').map((it) => it.getAsFile()).filter(Boolean);
-    if (files.length) {
-      e.preventDefault();
-      addFiles(files);
-    }
-  });
-
-  getElement('view-chat').addEventListener('dragover', (e) => {
-    if (Array.from(e.dataTransfer?.types || []).includes('Files')) e.preventDefault();
-  });
-
-  getElement('view-chat').addEventListener('drop', (e) => {
-    const files = Array.from(e.dataTransfer?.files || []);
-    if (!files.length) return;
-    e.preventDefault();
-    addFiles(files);
+  bindFilePasteAndDrop({
+    inputEl,
+    dropEl: getElement('view-chat'),
+    onFiles: (files) => addFiles(files, 'chat'),
   });
 
   /**

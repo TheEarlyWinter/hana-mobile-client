@@ -11,10 +11,15 @@
  *    上游 403 / 非图片 → skipped 不冒泡、总预算截断（注入小预算 + 真实 1.5MB）、
  *    并发不超过 6、超时进 skipped、条件请求头不转发给上游、热缓存不再打上游、
  *    同一身份的并发相同请求只回源一次（在途合并；不同账号不并，失败不留在表里）。
+ * 2b. 缩放产物（`scaledAvatar`，网关里接的就是 avatar-cache）：注入时优先用它且不再直连上游、
+ *    拿不到（null/抛错/形状不对）退回直连且语义不变、缩放产物自己超限则 skipped、
+ *    **真接 avatar-cache + 现网量级原图（1024×1024 噪声 PNG，≈3MB）端到端出 WebP**
+ *    （不接的话同一张图恒 skipped——这就是修复前的 bug 本体）。
  * 3. 真网关（spawn gateway/server.mjs，假上游兼作登录态 + 头像源）：
  *    未带 Cookie → 与 denyRead 一致的拒绝且不问上游；带 Cookie → 200 +
  *    cache-control/etag；同 etag → 304 无 body 且不再拉头像；400（bad_ids/bad_id）、
- *    405（HEAD/POST）；不同 Cookie 不串缓存；鉴权先于 304。
+ *    405（HEAD/POST）；不同 Cookie 不串缓存；鉴权先于 304；
+ *    现网量级原图（≈3MB）经 avatar-cache 产 WebP 进包（钉 server.mjs 的接线）。
  *
  * 变异自检（手工验证，改代码后必须有用例变红）：
  *   - 去掉 304 提前返回            → 「同 etag 再请求 → 304」与「304 不再拉头像」变红；
@@ -24,6 +29,9 @@
  *   - 去掉并发上限（width 用 items.length）→ 「并发不超过 6」变红；
  *   - 去掉在途合并（resolveAvatar 直接回源）→ 「并发相同请求只回源一次」变红；
  *   - 在途条目不删（只在成功时摘）→ 「瞬时失败……下一次仍会回源」变红。
+ *   - 去掉 scaledAvatar 优先分支（直接回源）→ 「优先用缩放产物」「复用 avatar-cache 产物」变红；
+ *   - scaledAvatar 拿不到时不退回直连（直接 skipped）→ 「退回直连……语义不变」变红；
+ *   - 缩放产物超限时也去直连一趟 → 「缩放产物自己就超限」变红。
  */
 
 import assert from 'node:assert/strict';
@@ -34,6 +42,7 @@ import path from 'node:path';
 import fsp from 'node:fs/promises';
 import { spawn } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
+import sharp from 'sharp';
 import {
   AVATAR_CACHE_MAX_ENTRIES,
   AVATAR_FETCH_CONCURRENCY,
@@ -51,6 +60,7 @@ import {
   toDataUrl,
   upstreamPathForAvatarId,
 } from '../gateway/avatar-pack.mjs';
+import { createAvatarCache } from '../gateway/avatar-cache.mjs';
 // etagMatches 搬到了独立小模块：静态资源也要用它，不该反过来依赖头像模块。
 import { etagMatches } from '../gateway/etag.mjs';
 
@@ -184,6 +194,30 @@ await t('契约常量：32 个 id / 128KB 单张 / 1.5MB 整包 / 5s 超时 / 6 
 const PNG_OK = Buffer.from('89504e470d0a1a0a0000000d49484452', 'hex');
 /** 总预算用例用的单张原始字节数（< 128KB 单张上限）。 */
 const BULK_IMAGE_BYTES = 120 * 1024;
+
+/**
+ * 现网量级的原图：1024×1024 噪声 PNG（约 3MB，比真机上的 1.4~2.3MB 还大一点）。
+ * 用噪声而不是纯色：纯色 PNG 本身只有几 KB，就量不出「原图恒超 128KB 单张上限」这件事了。
+ */
+function noiseRaw(size, seed) {
+  const buf = Buffer.allocUnsafe(size * size * 3);
+  let x = seed >>> 0 || 0x9e3779b9;
+  for (let i = 0; i < buf.length; i += 1) {
+    x ^= x << 13;
+    x >>>= 0;
+    x ^= x >>> 17;
+    x ^= x << 5;
+    x >>>= 0;
+    buf[i] = (x >>> 16) & 0xff;
+  }
+  return buf;
+}
+
+const PHOTO_PNG = await sharp(noiseRaw(1024, 20261112), {
+  raw: { width: 1024, height: 1024, channels: 3 },
+})
+  .png()
+  .toBuffer();
 const CONCURRENCY_DELAY_MS = 20;
 /** in-flight 合并用例用的上游延迟：慢到足以让两个并发请求真的重叠，又远小于任何超时。 */
 const SLOW_DELAY_MS = 60;
@@ -226,6 +260,8 @@ function unitUpstreamHandler(req, res) {
   if (id === 'ok') return sendImage(res, 'image/png', PNG_OK);
   if (id === 'mime') return sendImage(res, 'image/jpeg; charset=binary', Buffer.from('mime-body'));
   if (id === 'big') return sendImage(res, 'image/png', Buffer.alloc(MAX_AVATAR_BYTES + 1, 1));
+  // 现网量级的大图：直连路径对它恒超限（也被接到 avatar-cache 的用例当原图夹具）
+  if (id === 'photo') return sendImage(res, 'image/png', PHOTO_PNG);
   if (id === 'html') return sendImage(res, 'text/html; charset=utf-8', Buffer.from('<html>nope</html>'));
   if (id === 'forbidden') {
     res.writeHead(403, { 'content-type': 'text/plain; charset=utf-8' });
@@ -311,6 +347,12 @@ function gwUpstreamHandler(req, res) {
       return;
     }
     gwImageHits.push(id);
+    // 现网量级的大图：直连拿原图恒超 128KB，只有接上 avatar-cache 才装得进包。
+    // 用带点的测试专用 id（符合同一套 id 规则），不与真实 agent 的缓存文件抢名字。
+    if (id === 'gwtest.photo') {
+      sendImage(res, 'image/png', PHOTO_PNG);
+      return;
+    }
     sendImage(res, 'image/png', Buffer.from(`gw-png:${id}`));
     return;
   }
@@ -391,6 +433,7 @@ async function startGateway() {
       HANA_UPSTREAM_PORT: String(gwUpstreamPort),
       HANA_GW_HOST: '127.0.0.1',
       HANA_GW_PORT: String(port),
+      HANA_GW_AUTH_MODE: 'upstream',
       HANA_GW_LOG_WS: '',
     },
     stdio: ['ignore', 'pipe', 'pipe'],
@@ -524,6 +567,121 @@ if (serversReady) {
       res.json.avatars.mime,
       `data:image/jpeg;charset=binary;base64,${Buffer.from('mime-body').toString('base64')}`,
     );
+  });
+
+  await t('抓取：注入 scaledAvatar 时优先用它，一个上游请求都不打', async () => {
+    const scaledBytes = Buffer.alloc(30, 0x52);
+    const seenIds = [];
+    const pack = unitPack({
+      scaledAvatar: async (id, ctx) => {
+        seenIds.push({ id, cookie: ctx.cookie, userAgent: ctx.userAgent });
+        return { bytes: scaledBytes, mime: 'image/webp' };
+      },
+    });
+
+    const before = unitSeen.length;
+    const res = await callPack(pack, 'ok,user', { cookie: 'sid=scaled', userAgent: 'hana-test/1' });
+    assert.equal(res.status, 200);
+    assert.deepEqual(Object.keys(res.json.avatars), ['ok', 'user'], '顺序不变');
+    assert.equal(res.json.avatars.ok, `data:image/webp;base64,${scaledBytes.toString('base64')}`);
+    assert.deepEqual(res.json.skipped, []);
+    assert.equal(unitSeen.length, before, '拿得到缩放产物就不该再直连上游（原图只会超限）');
+    assert.deepEqual(
+      seenIds.sort((a, b) => a.id.localeCompare(b.id)),
+      [
+        { id: 'ok', cookie: 'sid=scaled', userAgent: 'hana-test/1' },
+        { id: 'user', cookie: 'sid=scaled', userAgent: 'hana-test/1' },
+      ],
+      'provider 必须拿到 id 与直连那一套 ctx（Cookie 是上游鉴权的唯一凭据）',
+    );
+  });
+
+  await t('抓取：scaledAvatar 拿不到（null / 抛错 / 形状不对）→ 退回直连，语义不变', async () => {
+    const pack = unitPack({
+      scaledAvatar: async (id) => {
+        if (id === 'ok') throw new Error('sharp 不可用');
+        if (id === 'mime') return null;
+        return { bytes: 'not-a-buffer', mime: 'image/webp' };
+      },
+    });
+
+    const before = unitSeen.length;
+    const res = await callPack(pack, 'ok,mime,forbidden');
+    assert.equal(res.status, 200, '缩放这一层挂了也不能让整包失败');
+    assert.equal(res.json.avatars.ok, `data:image/png;base64,${PNG_OK.toString('base64')}`);
+    assert.equal(
+      res.json.avatars.mime,
+      `data:image/jpeg;charset=binary;base64,${Buffer.from('mime-body').toString('base64')}`,
+    );
+    assert.deepEqual(res.json.skipped, ['forbidden'], '单张失败只让那一个 skipped');
+    assert.equal(unitSeen.length - before, 3, '三个 id 都该走直连（退回路径保持原有行为）');
+  });
+
+  await t('抓取：缩放产物自己就超限 → 该 id skipped，且不再白跑一趟直连', async () => {
+    const pack = unitPack({
+      scaledAvatar: async (id) =>
+        id === 'fat'
+          ? { bytes: Buffer.alloc(MAX_AVATAR_BYTES + 1, 7), mime: 'image/webp' }
+          : { bytes: Buffer.from('RIFF0000WEBP'), mime: 'image/webp' },
+    });
+
+    const before = unitSeen.length;
+    const res = await callPack(pack, 'fat,ok');
+    assert.equal(res.status, 200);
+    assert.deepEqual(res.json.skipped, ['fat']);
+    assert.deepEqual(Object.keys(res.json.avatars), ['ok']);
+    assert.equal(unitSeen.length, before, '原图只会更大，超限就不必再直连一趟');
+  });
+
+  await t('抓取：复用 avatar-cache 产物——现网量级原图（≈3MB）也能进包，而非恒 skipped', async () => {
+    // 这就是修复前的 bug 本体：夹具比现网 1.4~2.3MB 还大一点，直连路径对它恒超 128KB。
+    assert.ok(PHOTO_PNG.length > 1024 * 1024, `夹具要够大（现网量级），实际 ${PHOTO_PNG.length} B`);
+    const legacy = unitPack();
+    const photoHits = () => unitSeen.filter((seen) => seen.pathname === '/api/agents/photo/avatar').length;
+    const legacyHitsBefore = photoHits();
+    const old = await callPack(legacy, 'photo');
+    assert.deepEqual(old.json.skipped, ['photo'], '对照：不接缩放产物时，同一张图恒被跳过');
+    assert.deepEqual(old.json.avatars, {});
+    assert.equal(photoHits() - legacyHitsBefore, 1);
+
+    const dir = await fsp.mkdtemp(path.join(os.tmpdir(), 'hana-avatar-pack-scaled-'));
+    try {
+      let upstreamHits = 0;
+      const avatarCache = createAvatarCache({
+        cacheDir: dir,
+        checkAuth: async () => ({ ok: true }),
+        fetchUpstream: async () => {
+          upstreamHits += 1;
+          return { ok: true, bytes: PHOTO_PNG };
+        },
+      });
+      const scaledAvatar = (id, ctx) => avatarCache.scaledAvatar(id, ctx);
+
+      const pack = unitPack({ scaledAvatar });
+      const legacySeen = photoHits();
+      const res = await callPack(pack, 'photo,user');
+      assert.equal(res.status, 200);
+      assert.deepEqual(res.json.skipped, [], '装进去了：一个都不该被跳过');
+      assert.deepEqual(Object.keys(res.json.avatars), ['photo', 'user']);
+      for (const id of ['photo', 'user']) {
+        assert.match(res.json.avatars[id], /^data:image\/webp;base64,/, 'data URL 必须是缩好的 WebP');
+        const bytes = Buffer.from(res.json.avatars[id].split(',')[1], 'base64');
+        assert.ok(bytes.length < MAX_AVATAR_BYTES, `单张 data URL 载体 ${bytes.length} B 要远低于上限`);
+      }
+      assert.equal(upstreamHits, 2, '每个 id 只该回源一次（缩放那一路的计数）');
+      assert.equal(photoHits(), legacySeen, '接上缩放产物后，pack 自己不该再去直连原图');
+      const bytesTotal = Object.values(res.json.avatars).reduce((sum, url) => sum + Buffer.byteLength(url), 0);
+      assert.ok(bytesTotal < 256 * 1024, `整包 ${bytesTotal} B 应该很小（原图一张就 3MB）`);
+
+      // 冷的 pack 缓存（网关重启的等价物）：仍由 avatar-cache 的磁盘产物接住，零回源
+      const reborn = unitPack({ scaledAvatar });
+      const again = await callPack(reborn, 'photo,user');
+      assert.equal(again.status, 200);
+      assert.deepEqual(again.json, res.json, '同一批图必须拼出同样的 body（etag 才稳定）');
+      assert.equal(upstreamHits, 2, '重来一次不该再回源（命中磁盘缓存）');
+    } finally {
+      await fsp.rm(dir, { recursive: true, force: true });
+    }
   });
 
   await t('抓取：单张超过 128KB 进 skipped，不报错也不影响同批其它 id', async () => {
@@ -737,7 +895,7 @@ if (serversReady) {
     assert.equal(gwSessionHits, before, '没有 Cookie 时不该问上游');
   });
 
-  await t('网关：带 Cookie → 200 + 正确响应头，头像请求数等于 id 数', async () => {
+  await t('网关：带 Cookie → 200 + 正确响应头，每个 id 都被真的拉过', async () => {
     const before = gwImageHits.length;
     const res = await gatewayRequest(gatewayPort, `${AVATARS}${encodeURIComponent('cat,user')}`, {
       headers: { cookie: 'sid=one' },
@@ -751,8 +909,30 @@ if (serversReady) {
     assert.match(payload.avatars.cat, /^data:image\/png;base64,/);
     assert.match(payload.avatars.user, /^data:image\/jpeg;base64,/);
     assert.deepEqual(payload.skipped, []);
-    assert.deepEqual(gwImageHits.slice(before).sort(), ['cat', 'user']);
+    // 假上游这两张不是合法图片（sharp 缩不了）→ pack 退回直连，同一 id 会多打一次。
+    // 这里只钉「这些 id 都被真的拉过」；缩放成功时的「一次上游命中」由下面那条用例钉。
+    assert.deepEqual([...new Set(gwImageHits.slice(before))].sort(), ['cat', 'user']);
     assert.ok(!gwPaths.includes('/api/mobile/avatars'), '不能被当成 /api 反代出去');
+  });
+
+  await t('网关：现网量级原图（≈3MB）经 avatar-cache 真回 WebP，而不是恒 skipped', async () => {
+    // 这条钉的是网关的接线本身：server.mjs 没把 scaledAvatar 传进 createAvatarPack 就会变红
+    // （pack 直连只能拿原图 → skipped: ['too_large']）。
+    assert.ok(PHOTO_PNG.length > 1024 * 1024, `夹具要够大（现网量级），实际 ${PHOTO_PNG.length} B`);
+    const before = gwImageHits.length;
+    const res = await gatewayRequest(gatewayPort, `${AVATARS}${encodeURIComponent('gwtest.photo')}`, {
+      headers: { cookie: 'sid=one' },
+    });
+    assert.equal(res.status, 200);
+    const payload = JSON.parse(res.body);
+    assert.deepEqual(payload.skipped, [], '装进去了：不该再被 128KB 上限拒掉');
+    assert.match(payload.avatars['gwtest.photo'], /^data:image\/webp;base64,/, '发的必须是缩放产物，不是原图');
+    assert.ok(
+      Buffer.from(payload.avatars['gwtest.photo'].split(',')[1], 'base64').length < MAX_AVATAR_BYTES,
+      '单张载体要远低于 128KB',
+    );
+    // 只有一次上游命中：缩放那一跳与 pack 自己的直连不能同时发生。
+    assert.deepEqual(gwImageHits.slice(before), ['gwtest.photo'], '缩放成功时不该再直连一趟');
   });
 
   await t('网关：同 etag 再请求 → 304 无 body，且不再拉头像（只多一次登录态确认）', async () => {
@@ -788,14 +968,16 @@ if (serversReady) {
     assert.equal(res.body, 'unauthorized');
   });
 
-  await t('网关：不同 Cookie 不串缓存（同 id 会重新拉一次）', async () => {
+  await t('网关：不同 Cookie 不串缓存（同 id 会重新取图，取过之后命中）', async () => {
     const before = gwImageHits.length;
     const res = await gatewayRequest(gatewayPort, `${AVATARS}cat`, { headers: { cookie: 'sid=two' } });
     assert.equal(res.status, 200);
-    assert.deepEqual(gwImageHits.slice(before), ['cat'], '换账号必须重新取图');
+    assert.deepEqual([...new Set(gwImageHits.slice(before))], ['cat'], '换账号必须重新取图（不能读别人的包缓存）');
+    // 假上游这张不是合法图片，会退回直连，所以只能拿「第一次请求后」的计数当基准。
+    const afterFirst = gwImageHits.length;
     const again = await gatewayRequest(gatewayPort, `${AVATARS}cat`, { headers: { cookie: 'sid=two' } });
     assert.equal(again.status, 200);
-    assert.equal(gwImageHits.length, before + 1, '同一账号第二次命中缓存');
+    assert.equal(gwImageHits.length, afterFirst, '同一账号第二次命中缓存');
   });
 
   await t('网关：400 bad_ids / bad_id 由网关直接返回，不进反代', async () => {

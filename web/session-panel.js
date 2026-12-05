@@ -20,19 +20,32 @@ import { sessionFolder as sessionFolderBase } from './session-list-view.js';
 import { createSessionListController } from './session-list-controller.js';
 import { createSessionNamespaceTabs } from './session-namespace-tabs.js';
 import { createNewSessionLabel } from './new-session-label.js';
+import { blurFocusWithin } from './dom-focus.js';
+
+/**
+ * @typedef {{
+ *   render: (list: object[]) => void,
+ *   row: (s: object) => Element,
+ *   showLoading: () => void,
+ *   showError: (error: unknown) => void,
+ * }} SessionListViewLike
+ * @typedef {{
+ *   setList: (list: object[]) => void,
+ * }} SessionActionsViewLike
+ */
 
 /**
  * 创建会话面板（抽屉 + 列表接线）。
  *
  * @param {object} [options]
  * @param {Document} [options.document] DOM 工厂，杜绝全局隐式读取
- * @param {(id: string) => (Element|null|undefined)} [options.getElement] 取抽屉节点（app 传 `$`）
+ * @param {(id: string) => (HTMLElement|Element|null|undefined)} [options.getElement] 取抽屉节点（app 传 `$`）
  * @param {(pathname: string) => Promise<any>} [options.api] 同源请求函数，交给 list controller
- * @param {object} [options.sessionListView] 会话列表视图（render / row / showLoading / showError）
- * @param {object|null} [options.sessionActionsView] 会话操作菜单视图（setList），可缺
+ * @param {SessionListViewLike} [options.sessionListView] 会话列表视图（render / row / showLoading / showError）
+ * @param {SessionActionsViewLike|null} [options.sessionActionsView] 会话操作菜单视图（setList），可缺
  * @param {(s: object) => void} [options.onOpenSession] 行级：打开会话（宿主组装）
  * @param {(s: object) => void} [options.onRowAction] 行级：长按/右键开菜单（宿主组装）
- * @param {(list: object[]) => void} [options.onSessionsLoaded] 列表数据的落地回调，宿主据此维护 S.sessions
+ * @param {(list: object[], meta?: { loading?: boolean, namespace?: string }) => void} [options.onSessionsLoaded] 列表数据的落地回调，宿主据此维护 S.sessions
  * @param {() => string} [options.homeFolderOf] 会话文件夹兜底（宿主传 `() => S.homeFolder`）
  * @returns {{
  *   openDrawer: () => void, closeDrawer: () => void, isDrawerOpen: () => boolean,
@@ -76,7 +89,7 @@ export function createSessionPanel({
   // 抽屉开合只有三件事：遮罩 hidden、面板 'open' class、aria-hidden。
   // 别再往里加状态：CSS 与壳都按这套约定判断开合。
   function openDrawer() {
-    const mask = getElement('drawerMask');
+    const mask = /** @type {HTMLElement|null|undefined} */ (getElement('drawerMask'));
     const panel = getElement('drawerPanel');
     if (mask) mask.hidden = false;
     if (panel) {
@@ -86,8 +99,9 @@ export function createSessionPanel({
   }
 
   function closeDrawer() {
-    const mask = getElement('drawerMask');
+    const mask = /** @type {HTMLElement|null|undefined} */ (getElement('drawerMask'));
     const panel = getElement('drawerPanel');
+    if (panel) blurFocusWithin(doc, panel);
     if (mask) mask.hidden = true;
     if (panel) {
       panel.classList.remove('open');
@@ -115,16 +129,23 @@ export function createSessionPanel({
   // 新建按钮的文案跟着当前筛选走（Chat / Code）。
   const newSessionLabel = createNewSessionLabel({ document: doc });
 
+  // 上一次发起请求时用的筛选：onLoading 拿它判断「这次是不是真的换了筛选」
+  // （controller 在回调前已经把 namespace 改掉了，从它那里拿不到旧值）。
+  let lastLoadNamespace = null;
+
   const controller = createSessionListController({
     api,
-    onLoading: () => {
+    onLoading: (namespace) => {
       view.showLoading();
-      // 换筛选时先丢掉上一份目录数据（宿主据此清 S.sessions），
-      // 避免请求失败后还留着另一 namespace 的行。
-      onSessionsLoaded([]);
+      // 只有真的换了筛选才丢掉上一份目录数据（宿主据此清 S.sessions）：
+      // 普通刷新（启动 / 回列表 / 归档还原 / 抽屉刷新）保留旧数据，失败后列表不会被清空。
+      if (namespace !== lastLoadNamespace) {
+        lastLoadNamespace = namespace;
+        onSessionsLoaded([], { loading: true, namespace });
+      }
     },
     onLoaded: (list) => {
-      onSessionsLoaded(list);
+      onSessionsLoaded(list, { loading: false, namespace: controller.getNamespace() });
       view.render(list);
       actionsView?.setList(list);
     },
@@ -167,6 +188,8 @@ export function createSessionPanel({
     controller.reset();
     namespaceTabs.setNamespace('home');
     newSessionLabel.setNamespace('home');
+    // 换人之后第一次 load 必须当成「换了筛选」：新账号的列表不能继承旧账号那份。
+    lastLoadNamespace = null;
   }
 
   /* ---------------------------------------------------------------- */
@@ -182,14 +205,13 @@ export function createSessionPanel({
   }
 
   bindClick('btnOpenDrawer', openDrawer);
-  bindClick('btnPeekRecent', openDrawer);
   bindClick('btnCloseDrawer', closeDrawer);
   bindClick('drawerMask', closeDrawer);
 
   let disposed = false;
 
   /**
-   * 页面卸载 / 测试收尾：摘掉四个 DOM 监听，并让 controller 与标签一起失效。
+   * 页面卸载 / 测试收尾：摘掉这三个 DOM 监听，并让 controller 与标签一起失效。
    * 幂等——mobile-lifecycle 的 pagehide 对 controller 与 tabs 各调一次，都会落到这里。
    */
   function dispose() {

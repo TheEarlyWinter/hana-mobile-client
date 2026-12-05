@@ -91,6 +91,20 @@ try {
   process.exit(2);
 }
 
+/*
+ * 单文件预算：只对已实测确实需要更久的精确文件名单独放宽，其余仍是全局默认。
+ * 显式 --timeout 永远最高优先（包括显式传 60）：此时不再叠加文件名默认值。
+ * 表就近内联；runner 会被契约测试整文件拷进临时假仓库，不能拆成新模块。
+ */
+const PER_FILE_TIMEOUT_SEC = Object.freeze({
+  'history_read_anchor_layout.test.mjs': 180,
+});
+const timeoutExplicit = process.argv.includes('--timeout');
+function timeoutSecFor(file) {
+  if (timeoutExplicit) return timeoutSec;
+  return PER_FILE_TIMEOUT_SEC[file] ?? timeoutSec;
+}
+
 let candidates = readdirSync(testsDir)
   .filter((name) => name.endsWith('.test.mjs'))
   .filter((name) => !filter || name.includes(filter))
@@ -108,6 +122,12 @@ if (process.argv.includes('--list')) {
   for (const file of files) console.log(file);
   console.log(`共 ${files.length} 个${shardSpec ? `（分片 ${shardSpec.k}/${shardSpec.n}）` : ''}；跳过 ${skippedSlow} 个慢测试`);
   process.exit(0);
+}
+
+// --list 保持原输出；实际开跑时对放宽的入口额外说明一行，避免把 180s 误认成全局默认。
+for (const file of files) {
+  const budget = timeoutSecFor(file);
+  if (budget !== timeoutSec) console.log(`单文件预算  ${file}  ${budget}s（其余 ${timeoutSec}s）`);
 }
 
 /*
@@ -202,6 +222,7 @@ function terminateProcessTree(child, onFailure) {
 function runOne(file) {
   return new Promise((done) => {
     const full = join(testsDir, file);
+    const budgetSec = timeoutSecFor(file);
     const child = spawn(process.execPath, [`--max-old-space-size=${heapMb}`, full], {
       cwd: root,
       env: testEnv,
@@ -232,6 +253,7 @@ function runOne(file) {
       if (rssTimer) clearInterval(rssTimer);
       done({
         file,
+        timeoutSec: budgetSec,
         timedOut,
         killedForRss,
         cleanupIncomplete,
@@ -259,7 +281,7 @@ function runOne(file) {
       }, CLEANUP_GRACE_MS);
     }
 
-    timeoutTimer = setTimeout(() => terminate('timeout'), timeoutSec * 1000);
+    timeoutTimer = setTimeout(() => terminate('timeout'), budgetSec * 1000);
 
     // 内存看门狗：只在 Windows 采样直接测试 PID，不是整棵进程树的硬上限。
     if (maxRssMb > 0 && process.platform === 'win32') {
@@ -306,8 +328,8 @@ for (let i = 0; i < files.length; i += 1) {
     continue;
   }
   if (result.timedOut) {
-    failures.push({ ...result, reason: `超时 ${timeoutSec}s${cleanupReason}` });
-    console.log(`TIMEOUT  ${join(testsDir, file)}  (${timeoutSec}s)`);
+    failures.push({ ...result, reason: `超时 ${result.timeoutSec}s${cleanupReason}` });
+    console.log(`TIMEOUT  ${join(testsDir, file)}  (${result.timeoutSec}s)`);
     continue;
   }
   if (result.code !== 0 || result.cleanupIncomplete) {

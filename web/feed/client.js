@@ -59,6 +59,7 @@ const DOC_MAX_CHUNKS = 64;
 /* ---- 错误 ---- */
 
 function clientError(code, message) {
+  /** @type {Error & { code?: string }} */
   const err = new Error(message);
   err.code = code;
   return err;
@@ -321,6 +322,9 @@ export function createFeedClient({ api } = {}) {
    * 边界全部按宿主返回值复核：ok、精确 offset、length 与 data.length、稳定 totalChars、
    * eof 与「偏移+本片是否到达总长」一致、非空片必须前进。任何一片不合规就整体失败，
    * 界面不会拿到半截文档。总量与请求数都有硬上限；isCurrent 在下一片前变假就停。
+   *
+   * @param {string} cardId
+   * @param {{ isCurrent?: () => boolean }} [options]
    */
   async function readNativeDocument(cardId, { isCurrent } = {}) {
     const stale = () => {

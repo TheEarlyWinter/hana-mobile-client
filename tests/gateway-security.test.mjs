@@ -25,6 +25,7 @@ import path from 'node:path';
 import { spawn } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
 import fsp from 'node:fs/promises';
+import { isAllowedMobileApiRoute } from '../gateway/security-policy.mjs';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 // 默认测仓库里的网关；HANA_GW_SERVER_PATH 只为对比历史版本（先红后绿）留的口子
@@ -157,6 +158,7 @@ function gatewayEnv({ port, upPort, extra = {} }) {
     HANA_UPSTREAM_PORT: String(upPort),
     HANA_GW_HOST: '127.0.0.1',
     HANA_GW_PORT: String(port),
+    HANA_GW_AUTH_MODE: 'upstream',
     HANA_GW_LOG_WS: '',
     ...extra,
   };
@@ -360,6 +362,134 @@ t('WS 帧日志开关关闭时不写 ws-frames 帧日志（请求日志照写）
     `请求日志应该照写（否则这条断言证明不了什么），实际：${names.join(',')}`,
   );
   if (gw.child.exitCode === null) gw.child.kill();
+});
+
+t('allows_exact_session_branch_routes_only', async () => {
+  // 三个精确路由与允许方法
+  assert.equal(isAllowedMobileApiRoute('GET', '/api/sessions/sub-conversations'), true);
+  assert.equal(isAllowedMobileApiRoute('HEAD', '/api/sessions/sub-conversations'), true);
+  assert.equal(
+    isAllowedMobileApiRoute('GET', '/api/sessions/sub-conversations?parentSessionId=topic-1'),
+    true,
+  );
+  assert.equal(
+    isAllowedMobileApiRoute('GET', '/api/sessions/sub-conversations?sessionId=child-1'),
+    true,
+  );
+  assert.equal(isAllowedMobileApiRoute('POST', '/api/sessions/sub-conversation'), true);
+  assert.equal(isAllowedMobileApiRoute('POST', '/api/sessions/fork'), true);
+
+  // 反向方法一律拒绝
+  for (const m of ['POST', 'PUT', 'PATCH', 'DELETE']) {
+    assert.equal(
+      isAllowedMobileApiRoute(m, '/api/sessions/sub-conversations'),
+      false,
+      `${m} /api/sessions/sub-conversations 必须拒绝`,
+    );
+  }
+  for (const m of ['GET', 'HEAD', 'PUT', 'PATCH', 'DELETE']) {
+    assert.equal(
+      isAllowedMobileApiRoute(m, '/api/sessions/sub-conversation'),
+      false,
+      `${m} /api/sessions/sub-conversation 必须拒绝`,
+    );
+    assert.equal(
+      isAllowedMobileApiRoute(m, '/api/sessions/fork'),
+      false,
+      `${m} /api/sessions/fork 必须拒绝`,
+    );
+  }
+
+  // 相似前缀、未知子路径、越界路径一律拒绝
+  const blocked = [
+    ['GET', '/api/sessions/sub-conversations/extra'],
+    ['POST', '/api/sessions/sub-conversations/extra'],
+    ['POST', '/api/sessions/sub-conversation/extra'],
+    ['POST', '/api/sessions/sub-conversation/promote'],
+    ['POST', '/api/sessions/fork/extra'],
+    ['POST', '/api/sessions/forks'],
+    ['GET', '/api/sessions/sub-conversations-extra'],
+    ['GET', '/api/sessions/unknown'],
+    ['POST', '/api/sessions/unknown'],
+    ['GET', '/api/sessions/sub-conversations/../new'],
+    ['POST', '/api/sessions/fork/%2e%2e/new'],
+  ];
+  for (const [m, p] of blocked) {
+    assert.equal(isAllowedMobileApiRoute(m, p), false, `${m} ${p} 必须拒绝`);
+  }
+});
+
+t('allows_call_capability_and_call_card_save_routes_only', async () => {
+  // 能力查询：只有 GET / HEAD
+  assert.equal(isAllowedMobileApiRoute('GET', '/api/casual/call-capability'), true);
+  assert.equal(isAllowedMobileApiRoute('HEAD', '/api/casual/call-capability'), true);
+  assert.equal(isAllowedMobileApiRoute('GET', '/api/casual/call-capability?agentId=a1'), true);
+  for (const m of ['POST', 'PUT', 'PATCH', 'DELETE', 'OPTIONS']) {
+    assert.equal(isAllowedMobileApiRoute(m, '/api/casual/call-capability'), false, `${m} /api/casual/call-capability 必须拒绝`);
+  }
+
+  // 通话卡片落盘：只有 POST，agentId 与 cardId 都要过安全字面
+  assert.equal(isAllowedMobileApiRoute('POST', '/api/casual/hanako/call-cards/card_1/save'), true);
+  assert.equal(isAllowedMobileApiRoute('POST', '/api/casual/a-1.b:c/call-cards/card-1.2_3:x/save'), true);
+  assert.equal(isAllowedMobileApiRoute('POST', '/api/casual/hanako/call-cards/card_1/save?x=1'), true);
+  for (const m of ['GET', 'HEAD', 'PUT', 'PATCH', 'DELETE']) {
+    assert.equal(
+      isAllowedMobileApiRoute(m, '/api/casual/hanako/call-cards/card_1/save'),
+      false,
+      `${m} /api/casual/:agentId/call-cards/:cardId/save 必须拒绝`,
+    );
+  }
+
+  const blocked = [
+    // 形状不对（段数 / 关键字 / 位置）
+    ['POST', '/api/casual/hanako/call-cards/card_1'],
+    ['POST', '/api/casual/hanako/call-cards/save'],
+    ['POST', '/api/casual/hanako/call-cards/card_1/save/extra'],
+    ['POST', '/api/casual/hanako/call-card/card_1/save'],
+    ['POST', '/api/casual/call-cards/card_1/save'],
+    // 穿越与编码
+    ['POST', '/api/casual/hanako/call-cards/card%2e%2e/save'],
+    ['POST', '/api/casual/hanako/call-cards/..%2fsave'],
+    ['POST', '/api/casual/hanako/call-cards/../save'],
+    ['POST', '/api/casual/../call-cards/card_1/save'],
+    ['POST', '/api/casual/hanako/call-cards/card_1%2fsave'],
+    // 超长 cardId：对齐 1.6.20-beta 服务端 160 字符上限
+    ['POST', `/api/casual/hanako/call-cards/${'a'.repeat(161)}/save`],
+    // 明确不放行的相邻能力
+    ['GET', '/api/casual/voice-capability'],
+    ['POST', '/api/casual/voice-capability'],
+    ['POST', '/api/casual/hanako/dictation'],
+    ['GET', '/ws-ticket'],
+    ['POST', '/ws-ticket'],
+    ['GET', '/api/speech-recognition/models'],
+    ['POST', '/api/speech-recognition/transcribe'],
+  ];
+  for (const [m, p] of blocked) {
+    assert.equal(isAllowedMobileApiRoute(m, p), false, `${m} ${p} 必须拒绝`);
+  }
+  // 恰好 160 字符是通过的（上一条列表里 161 拒绝，这里补一条正向边界）
+  assert.equal(isAllowedMobileApiRoute('POST', `/api/casual/hanako/call-cards/${'a'.repeat(160)}/save`), true);
+});
+
+t('allows_casual_sticker_file_read_routes_only', () => {
+  assert.equal(
+    isAllowedMobileApiRoute('GET', '/api/casual/stickers/file/agent-hakimi-c3ec0061c968/363326ebed62ea868676.webp'),
+    true,
+  );
+  assert.equal(
+    isAllowedMobileApiRoute('HEAD', '/api/casual/stickers/file/agent-hakimi-c3ec0061c968/363326ebed62ea868676.webp'),
+    true,
+  );
+  assert.equal(isAllowedMobileApiRoute('GET', '/api/casual/stickers/pack1/foo.webp'), true);
+  for (const [m, p] of [
+    ['POST', '/api/casual/stickers/file/agent-hakimi-c3ec0061c968/363326ebed62ea868676.webp'],
+    ['DELETE', '/api/casual/stickers/file/agent-hakimi-c3ec0061c968/363326ebed62ea868676.webp'],
+    ['GET', '/api/casual/stickers/file/../secret.webp'],
+    ['GET', '/api/casual/stickers/file/pack/a/b/c.webp'],
+    ['GET', '/api/casual/stickers/other/pack/a.webp'],
+  ]) {
+    assert.equal(isAllowedMobileApiRoute(m, p), false, `${m} ${p} 必须拒绝`);
+  }
 });
 
 /* ---- 运行 ---- */

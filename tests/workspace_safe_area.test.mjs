@@ -11,17 +11,24 @@ function ruleBody(selector) {
   return match[1];
 }
 
-test('workspace surfaces define a measured status-bar clearance', () => {
+test('workspace surfaces define a measured status-bar clearance and bottom safe area', () => {
   assert.match(
     css,
-    /:root\s*\{[^}]*--workspace-safe-top\s*:\s*max\(env\(safe-area-inset-top,\s*0px\),\s*30px\)\s*;/,
+    /:root\s*\{[^}]*--workspace-safe-top\s*:\s*max\(env\(safe-area-inset-top,\s*0px\),\s*var\(--native-safe-top,\s*0px\),\s*30px\)\s*;/,
+  );
+  assert.match(
+    css,
+    /:root\s*\{[^}]*--workspace-safe-bottom\s*:\s*max\(env\(safe-area-inset-bottom,\s*0px\),\s*var\(--safe-bottom,\s*0px\)\)\s*;/,
   );
 });
 
-test('workspace drawer starts below the status-bar touch area', () => {
-  assert.match(ruleBody('.workspace-drawer'), /\btop\s*:\s*var\(--workspace-safe-top\)\s*;/);
+test('workspace drawer extends top background across status-bar while padding head below safe-top', () => {
+  assert.match(ruleBody('.workspace-drawer'), /\btop\s*:\s*0\s*;/);
+  assert.match(ruleBody('.workspace-head'), /padding\s*:\s*calc\([^;]*var\(--workspace-safe-top\)/);
+  assert.match(ruleBody('.workspace-body'), /padding\s*:[^;]*var\(--workspace-safe-bottom\)/);
 });
 
-test('workspace preview starts below the status-bar touch area', () => {
-  assert.match(ruleBody('.workspace-preview-modal'), /\binset\s*:\s*var\(--workspace-safe-top\)\s+0\s+0\s*;/);
+test('workspace preview extends across status-bar cleanly and pads header below safe-top', () => {
+  assert.match(ruleBody('.workspace-preview-modal'), /\binset\s*:\s*0\s*;/);
+  assert.match(ruleBody('.workspace-preview-head'), /padding\s*:\s*calc\([^;]*var\(--workspace-safe-top\)/);
 });

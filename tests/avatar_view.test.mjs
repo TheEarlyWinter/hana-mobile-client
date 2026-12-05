@@ -267,6 +267,32 @@ await t('paintAvatar: 不进行 innerHTML 字符串拼接避免 XSS', () => {
   assert.equal(host.textContent, '<'); // textContent 为安全的纯文本首字符
 });
 
+await t('paintAvatar: 迟到的 error 不得清掉后画上去的头像（旧 404 抢位）', () => {
+  const doc = createMockDocument();
+  const { paintAvatar } = createAvatarView({ document: doc });
+  const host = doc.createElement('div');
+
+  paintAvatar(host, { url: '/api/agents/cat/avatar', name: '猫娘' });
+  const staleImg = host.children[0];
+  assert.ok(staleImg && staleImg.src === '/api/agents/cat/avatar');
+
+  // 第二次重画（比如头像包到了 / 换了当前 Agent）
+  paintAvatar(host, { url: 'data:image/png;base64,AAA', name: '猫娘' });
+  const freshImg = host.children[0];
+  assert.ok(freshImg && freshImg !== staleImg, '新地址要换上新的 img');
+
+  // 旧那张的 404 晚到
+  staleImg.dispatchEvent('error');
+
+  assert.equal(host.children[0], freshImg, '新头像必须还在原位');
+  assert.equal(host.textContent, '', '不得被旧失败改成首字');
+
+  // 当前这张自己失败时仍然正常降级
+  freshImg.dispatchEvent('error');
+  assert.equal(host.children.length, 0, '当前图坏了一地方移除');
+  assert.equal(host.textContent, '猫');
+});
+
 if (bad > 0) {
   console.error(`\nFAILED (${bad} tests failed)`);
   process.exit(1);

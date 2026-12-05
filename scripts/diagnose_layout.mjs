@@ -1,13 +1,36 @@
 // 调试脚本：使用 Edge Headless 测量聊天页布局尺寸
 import http from 'node:http';
 import { spawn } from 'node:child_process';
+import { mkdtemp, rm } from 'node:fs/promises';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
 
 const edgePath = 'C:\\Program Files (x86)\\Microsoft\\Edge\\Application\\msedge.exe';
 
+// 等 Edge 真正把 CDP 端口开起来；固定 sleep 在冷启动时不够用。
+async function waitForCdpPage(port, timeoutMs = 15000) {
+  const deadline = Date.now() + timeoutMs;
+  let lastError = null;
+  while (Date.now() < deadline) {
+    try {
+      const pages = await fetch(`http://127.0.0.1:${port}/json/list`).then((r) => r.json());
+      const page = pages.find((p) => p.type === 'page' && p.webSocketDebuggerUrl) || pages[0];
+      if (page?.webSocketDebuggerUrl) return page;
+    } catch (error) {
+      lastError = error;
+    }
+    await new Promise((resolve) => setTimeout(resolve, 100));
+  }
+  throw new Error(`Edge CDP 端口 ${port} 在 ${timeoutMs}ms 内未就绪${lastError ? `：${lastError.message}` : ''}`);
+}
+
 async function main() {
   // 1. 启动 msedge headless，开启 remote debugging port 9223
+  // 不给 --user-data-dir 时 Edge 会在系统 TEMP 里自建 HeadlessEdge<随机数> 且不清理。
+  const profile = await mkdtemp(join(tmpdir(), 'hana-edge-diagnose-'));
   const browser = spawn(edgePath, [
     '--headless=new',
+    `--user-data-dir=${profile}`,
     '--remote-debugging-port=9223',
     '--disable-gpu',
     '--no-first-run',
@@ -15,19 +38,28 @@ async function main() {
     'about:blank'
   ]);
 
-  await new Promise(r => setTimeout(r, 1000));
-
   try {
     // 获取 websocket 调试地址
-    const versionRes = await fetch('http://127.0.0.1:9223/json/version').then(r => r.json());
-    console.log('Browser connected:', versionRes.Browser);
+    const page = await waitForCdpPage(9223);
+    const versionRes = await fetch('http://127.0.0.1:9223/json/version').then(r => r.json()).catch(() => null);
+    console.log('Browser connected:', versionRes?.Browser || page.webSocketDebuggerUrl);
 
-    const pages = await fetch('http://127.0.0.1:9223/json/list').then(r => r.json());
-    const page = pages.find(p => p.type === 'page') || pages[0];
     const wsUrl = page.webSocketDebuggerUrl;
 
     const ws = new WebSocket(wsUrl);
-    await new Promise((resolve) => ws.onopen = resolve);
+    // 没有 onerror/超时的话，握手失败时这个 Promise 永不 settle：脚本挂在原地，
+    // finally 里的 browser.kill() 也不会执行，残余 headless Edge 占上 9223。
+    await new Promise((resolve, reject) => {
+      const timer = setTimeout(() => reject(new Error(`连接 CDP ${wsUrl} 超时（10s）`)), 10000);
+      ws.onopen = () => {
+        clearTimeout(timer);
+        resolve();
+      };
+      ws.onerror = (event) => {
+        clearTimeout(timer);
+        reject(new Error(`WebSocket 连接 CDP 失败：${event?.message || wsUrl}`));
+      };
+    });
 
     let id = 1;
     function send(method, params = {}) {
@@ -140,6 +172,12 @@ async function main() {
     ws.close();
   } finally {
     browser.kill();
+    await new Promise((resolveExit) => {
+      if (browser.exitCode !== null) return resolveExit();
+      const timer = setTimeout(resolveExit, 3000);
+      browser.once('exit', () => { clearTimeout(timer); resolveExit(); });
+    });
+    await rm(profile, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 }).catch(() => {});
   }
 }
 

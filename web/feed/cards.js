@@ -76,6 +76,7 @@ function buildReaderDocument(html, token) {
 }
 
 function cardError(code, message) {
+  /** @type {Error & { code?: string }} */
   const err = new Error(message);
   err.code = code;
   return err;
@@ -557,6 +558,10 @@ export function createFeedCards({
     // 列表不为原生模板铸卡、不取正文，也不拿标题当已读；用户点阅读全文才进阅读层。
     if (mode === 'list' && item.template === NATIVE_DOCUMENT_TEMPLATE) {
       showNote(record, '这条日报不内嵌列表正文，点「阅读全文」查看完整内容');
+      // 这条既不会挂 iframe，也不会走到 release（列表不 release 卡片）。留在 records 里会让
+      // records.size 永远大于 0，window 的 message 监听与 observer 再也收不回来。
+      records.delete(record);
+      byNode.delete(node);
       return node;
     }
 

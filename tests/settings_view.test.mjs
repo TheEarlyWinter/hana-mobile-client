@@ -1034,6 +1034,309 @@ await t('聊天视图：viewMode 随 render state 送来时以 state 为准，�
   assert.equal(activeBtns.length, 1, '未知值时应保持上一个已知模式，不能两项同时选中或全空');
 });
 
+await t('聊天视图：父层写失败（resolve false）时选中态回滚，不留在没生效的选项上', async () => {
+  const doc = createMockDocument();
+  const container = doc.createElement('div');
+  let finishWrite = null;
+
+  const view = createSettingsView({
+    container,
+    document: doc,
+    viewMode: 'serene',
+    // chat-view-mode.set() 的失败形态：回滚真实状态后 resolve(false)，**不 reject**
+    onSelectViewMode: () => new Promise((resolve) => { finishWrite = resolve; }),
+  });
+
+  view.render({ status: 'loaded', models: [], fontSize: '15px' });
+
+  const classic = container.querySelector('[data-view-mode="classic"]');
+  classic.click();
+  assert.equal(classic.classList.contains('active'), true, '点击后先乐观迁移');
+
+  finishWrite(false);
+  await new Promise((resolve) => setTimeout(resolve, 0));
+
+  assert.equal(classic.classList.contains('active'), false, '写失败后必须退回原选项');
+  assert.equal(
+    container.querySelector('[data-view-mode="serene"]').classList.contains('active'),
+    true,
+    '原选项重新高亮',
+  );
+});
+
+await t('思考级别：savingThinkingLevel 期间禁用格子，连点不会发第二次写', async () => {
+  const doc = createMockDocument();
+  const container = doc.createElement('div');
+  const selected = [];
+
+  const view = createSettingsView({
+    container,
+    document: doc,
+    onSelectThinkingLevel: (lvl) => { selected.push(lvl); },
+  });
+
+  view.render({
+    status: 'loaded',
+    models: [],
+    fontSize: '15px',
+    savingThinkingLevel: true,
+    thinkingLevel: 'low',
+    thinkingLevels: ['low', 'high'],
+  });
+
+  const btns = Array.from(container.querySelectorAll('.settings-level-btn'));
+  assert.equal(btns.length, 2);
+  assert.ok(btns.every((b) => b.disabled === true), '写进行中必须禁用');
+  btns[1].click();
+  assert.deepEqual(selected, [], '禁用中的点击不得再发一次注定被单飞丢弃的写');
+
+  view.render({
+    status: 'loaded',
+    models: [],
+    fontSize: '15px',
+    savingThinkingLevel: false,
+    thinkingLevel: 'low',
+    thinkingLevels: ['low', 'high'],
+  });
+
+  const after = Array.from(container.querySelectorAll('.settings-level-btn'));
+  assert.equal(after[1].disabled, false, '写完之后恢复可点');
+  after[1].click();
+  assert.deepEqual(selected, ['high']);
+});
+
+await t('关着的抽屉留在无障碍/焦点序列之外：inert + aria-hidden 随开合切换', async () => {
+  const doc = createMockDocument();
+  const container = doc.createElement('div');
+  const view = createSettingsView({ container, document: doc });
+  const drawer = container.querySelector('.settings-drawer');
+
+  assert.equal(drawer.getAttribute('aria-hidden'), 'true', '初始关着：读屏不该读到它');
+  assert.equal(drawer.hasAttribute('inert'), true, '初始关着：不可聚焦');
+
+  view.open();
+  assert.equal(drawer.getAttribute('aria-hidden'), 'false');
+  assert.equal(drawer.hasAttribute('inert'), false, '打开后必须可聚焦');
+
+  view.close();
+  assert.equal(drawer.getAttribute('aria-hidden'), 'true');
+  assert.equal(drawer.hasAttribute('inert'), true);
+});
+
+/* ---------------- 1-C：模型收藏置顶、刷新模型、供应商与测速 ---------------- */
+
+await t('模型收藏与置顶：已收藏排前列，星标 aria 与 stopPropagation 不触发选模型', async () => {
+  const doc = createMockDocument();
+  const container = doc.createElement('div');
+  const selected = [];
+  const toggled = [];
+
+  const view = createSettingsView({
+    container,
+    document: doc,
+    onSelectModel: (id, prov) => selected.push({ id, prov }),
+    onToggleFavorite: (id, prov) => toggled.push({ id, prov }),
+  });
+
+  view.render({
+    status: 'loaded',
+    models: [
+      { id: 'm1', name: 'Model 1', provider: 'p1' },
+      { id: 'm2', name: 'Model 2', provider: 'p2' },
+      { id: 'm3', name: 'Model 3', provider: 'p3' },
+    ],
+    favorites: [{ provider: 'p3', id: 'm3' }],
+    currentModelId: 'm1',
+    currentProvider: 'p1',
+    thinkingLevel: 'off',
+    thinkingLevels: ['off'],
+    fontSize: '15px',
+  });
+
+  const items = container.querySelectorAll('.settings-model-item');
+  assert.deepEqual(
+    items.map((it) => it.getAttribute('data-model-id')),
+    ['m3', 'm1', 'm2'],
+    '已收藏模型 m3 必须排在最前列，其余保持原顺序',
+  );
+
+  const favBtns = items.map((it) => it.querySelector('.settings-model-fav'));
+  assert.equal(favBtns[0].textContent, '★');
+  assert.equal(favBtns[0].getAttribute('aria-pressed'), 'true');
+  assert.equal(favBtns[0].getAttribute('aria-label'), '收藏模型');
+  assert.equal(favBtns[1].textContent, '☆');
+  assert.equal(favBtns[1].getAttribute('aria-pressed'), 'false');
+
+  // 点击星标时调用 stopPropagation 且不触发选模型
+  let stopped = false;
+  favBtns[1].dispatchEvent({
+    type: 'click',
+    stopPropagation: () => { stopped = true; },
+  });
+  // 模拟若事件冒泡未阻止（或目标在 favBtn 内）点中外层时的防御
+  items[1].dispatchEvent({ type: 'click', target: favBtns[1] });
+  assert.equal(stopped, true, '点击星标必须调用 stopPropagation');
+  assert.deepEqual(toggled, [{ id: 'm1', prov: 'p1' }]);
+  assert.deepEqual(selected, [], '点击星标绝不能触发选模型');
+});
+
+await t('刷新模型按钮：「语言模型」标题旁提供刷新按钮，支持加载态与防连点节流', async () => {
+  const doc = createMockDocument();
+  const container = doc.createElement('div');
+  let refreshCalls = 0;
+  let resolveRefresh = null;
+
+  const view = createSettingsView({
+    container,
+    document: doc,
+    onRefreshModels: () => {
+      refreshCalls += 1;
+      return new Promise((resolve) => { resolveRefresh = resolve; });
+    },
+  });
+
+  view.render({
+    status: 'loaded',
+    models: [{ id: 'm1', name: 'M1', provider: 'p1' }],
+    currentModelId: 'm1',
+    currentProvider: 'p1',
+    refreshingModels: false,
+    thinkingLevel: 'off',
+    thinkingLevels: ['off'],
+    fontSize: '15px',
+  });
+
+  const refreshBtn = container.querySelector('.settings-refresh-models-btn');
+  assert.ok(refreshBtn, '应渲染刷新模型按钮');
+  assert.equal(refreshBtn.disabled, false);
+
+  refreshBtn.click();
+  refreshBtn.click(); // 在途防连点
+  assert.equal(refreshCalls, 1, '刷新在途连点只能触发一次');
+
+  resolveRefresh?.();
+  await new Promise((r) => setTimeout(r, 0));
+
+  view.render({
+    status: 'loaded',
+    models: [{ id: 'm1', name: 'M1', provider: 'p1' }],
+    currentModelId: 'm1',
+    currentProvider: 'p1',
+    refreshingModels: true,
+    thinkingLevel: 'off',
+    thinkingLevels: ['off'],
+    fontSize: '15px',
+  });
+  const loadingBtn = container.querySelector('.settings-refresh-models-btn');
+  assert.equal(loadingBtn.disabled, true);
+  assert.ok(loadingBtn.textContent.includes('刷新中'));
+});
+
+await t('供应商与测速手风琴：默认折叠且不拉取，展开才调用 onLoadProviders 并展示结果', async () => {
+  const doc = createMockDocument();
+  const container = doc.createElement('div');
+  let loadCount = 0;
+  const tested = [];
+
+  const view = createSettingsView({
+    container,
+    document: doc,
+    onLoadProviders: () => { loadCount += 1; },
+    onTestProvider: (name) => { tested.push(name); },
+  });
+
+  const baseState = {
+    status: 'loaded',
+    models: [{ id: 'm1', name: 'M1', provider: 'openai' }],
+    providerDisplayNames: { openai: 'OpenAI 官方' },
+    currentModelId: 'm1',
+    currentProvider: 'openai',
+    thinkingLevel: 'off',
+    thinkingLevels: ['off'],
+    fontSize: '15px',
+    providersStatus: 'idle',
+    providers: [],
+    providersError: null,
+    testingProvider: null,
+    providerTestResults: {},
+  };
+
+  view.open();
+  view.render(baseState);
+
+  const summaryBtn = container.querySelector('.settings-providers-summary');
+  const provBody = container.querySelector('.settings-providers-body');
+  assert.ok(summaryBtn && provBody, '应渲染供应商与测速手风琴');
+  assert.equal(summaryBtn.getAttribute('aria-expanded'), 'false', '默认必须折叠');
+  assert.equal(provBody.hidden, true, '默认内容必须隐藏');
+  assert.equal(loadCount, 0, '默认折叠不得主动调用 onLoadProviders');
+
+  // 展开手风琴 -> 触发 onLoadProviders
+  summaryBtn.click();
+  assert.equal(summaryBtn.getAttribute('aria-expanded'), 'true');
+  assert.equal(provBody.hidden, false);
+  assert.equal(loadCount, 1, '展开后必须触发一次 onLoadProviders');
+
+  // 渲染脱敏供应商摘要与测试结果
+  view.render({
+    ...baseState,
+    providersStatus: 'ready',
+    providers: [
+      {
+        name: 'openai',
+        api: 'openai-responses',
+        host: 'api.openai.com',
+        modelsCount: 3,
+        configError: null,
+        hasApiKey: true,
+      },
+      {
+        name: 'openai-codex-oauth',
+        displayName: 'OpenAI Codex (OAuth)',
+        api: 'openai-codex-responses',
+        host: 'chatgpt.com',
+        modelsCount: 7,
+        configError: null,
+        hasApiKey: true,
+        enabled: false,
+      },
+      {
+        name: 'badprov',
+        api: 'openai-completions',
+        host: 'bad.example.com',
+        modelsCount: 0,
+        configError: '配置缺失',
+        hasApiKey: false,
+      },
+    ],
+    providerTestResults: {
+      openai: { ok: true, latencyMs: 95, modelsCount: 3, status: 200, error: null },
+      badprov: { ok: false, latencyMs: null, modelsCount: null, status: 401, error: '鉴权失败' },
+    },
+  });
+
+  const cards = container.querySelectorAll('.settings-provider-card');
+  assert.equal(cards.length, 3);
+  assert.ok(cards[0].textContent.includes('OpenAI 官方'));
+  assert.ok(cards[0].textContent.includes('api.openai.com'));
+  assert.ok(cards[0].textContent.includes('可用'));
+  assert.ok(cards[0].textContent.includes('95ms'));
+  assert.ok(cards[1].textContent.includes('OpenAI Codex (OAuth)'));
+  assert.ok(cards[1].textContent.includes('已停用'));
+  assert.ok(cards[2].textContent.includes('配置缺失'));
+  assert.ok(cards[2].textContent.includes('鉴权失败'));
+
+  const testBtn = cards[0].querySelector('.settings-provider-test-btn');
+  testBtn.click();
+  assert.deepEqual(tested, ['openai']);
+
+  // close 后恢复默认折叠
+  view.close();
+  view.open();
+  view.render(baseState);
+  assert.equal(container.querySelector('.settings-providers-summary').getAttribute('aria-expanded'), 'false');
+});
+
 if (bad > 0) {
   console.error(`\nFAILED: ${bad} tests failed.`);
   process.exit(1);

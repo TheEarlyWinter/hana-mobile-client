@@ -20,6 +20,7 @@ import { MIME, isInsideRoot, realpathOrNull, resolveInsideRoots, streamFileRespo
 
 /** 只允许从这些目录下读卡片，别的一概拒绝。 */
 const CARD_ALLOWED_ROOTS = [path.join(HANA_HOME, 'session-files')];
+const MAX_CARD_HTML_BYTES = 8 * 1024 * 1024;
 
 /**
  * 卡片 CSP 里允许的 scheme：对外 scheme 在前。
@@ -34,6 +35,13 @@ const CARD_RUNTIME_URL = new URL('../shared/card-runtime.mjs', import.meta.url);
 const CARD_RUNTIME_FILE = fileURLToPath(CARD_RUNTIME_URL);
 export const CARD_RUNTIME_PATH = '/shared/card-runtime.mjs';
 let cardRuntimePromise = null;
+/**
+ * 加载失败后的冷却窗：运行时不在了（部署窗口、文件被删、模块语法错）时，一次失败不能让
+ * 整个进程钉死在 503 上——修好文件后最多等这么久就能自愈；但也不让每个卡片请求都去重试
+ * 一次 import（一屏卡片同时开就是加载风暴）。
+ */
+const CARD_RUNTIME_RETRY_MS = 5_000;
+let cardRuntimeFailedAt = 0;
 
 /**
  * 卡片 iframe 是 sandbox（opaque origin），子资源带不上 SameSite=Strict Cookie。
@@ -49,7 +57,7 @@ const CARD_TOKEN_TTL_MS = (() => {
 })();
 const CARD_TOKEN_MAX = Math.max(1, Number(process.env.HANA_GW_CARD_TOKEN_MAX) || 1000);
 
-const CARD_RESIZE = `<script>
+export const CARD_RESIZE = `<script>
 (function(){
   var last=-1,tick=0;
   function post(){
@@ -103,14 +111,27 @@ export async function serveSharedCardRuntime(req, res) {
 }
 
 /** 懒加载 shared runtime：缺失时只在真正要渲染卡片时 503，不拖垮网关启动。 */
-async function loadCardRuntimeScript() {
+export async function loadCardRuntimeScript() {
+  // 冷却窗内直接按失败处理：不推进 import，也不把失败留成永久状态。
+  if (cardRuntimeFailedAt && Date.now() - cardRuntimeFailedAt < CARD_RUNTIME_RETRY_MS) {
+    throw new Error('card runtime unavailable (retry cooling down)');
+  }
   if (!cardRuntimePromise) {
-    cardRuntimePromise = import(CARD_RUNTIME_URL.href).then((mod) => {
-      if (typeof mod.CARD_RUNTIME_SCRIPT !== 'string' || !mod.CARD_RUNTIME_SCRIPT.trim()) {
-        throw new Error('CARD_RUNTIME_SCRIPT missing');
-      }
-      return mod.CARD_RUNTIME_SCRIPT;
-    });
+    cardRuntimePromise = import(CARD_RUNTIME_URL.href)
+      .then((mod) => {
+        if (typeof mod.CARD_RUNTIME_SCRIPT !== 'string' || !mod.CARD_RUNTIME_SCRIPT.trim()) {
+          throw new Error('CARD_RUNTIME_SCRIPT missing');
+        }
+        cardRuntimeFailedAt = 0;
+        return mod.CARD_RUNTIME_SCRIPT;
+      })
+      .catch((err) => {
+        // 失败的 Promise 绝不能留在 cardRuntimePromise 里：留着就再也不会重试，文件修好
+        // 也得重启网关。并发调用者共享同一个 Promise，所以置空不会造成重复加载。
+        cardRuntimePromise = null;
+        cardRuntimeFailedAt = Date.now();
+        throw err;
+      });
   }
   return cardRuntimePromise;
 }
@@ -142,7 +163,7 @@ function validatedCardHost(req) {
 }
 
 /** 卡片 CSP：只允许本卡 token/目录前缀、data/blob 与 inline，禁止外网和嵌套。 */
-function cardCsp(req, routeBase, token) {
+export function cardCsp(req, routeBase, token) {
   if (token && !CARD_TOKEN_RE.test(token)) return '';
   const host = validatedCardHost(req);
   if (!host) return '';
@@ -170,7 +191,7 @@ function cardCsp(req, routeBase, token) {
 }
 
 /** 在 <head> 开头（无 head 则 doctype/html 后）注入 runtime，保证早于所有业务脚本。 */
-function injectCardRuntime(html, runtimeScript) {
+export function injectCardRuntime(html, runtimeScript) {
   const script = String(runtimeScript).replace(/<\/script/gi, '<\\/script');
   const tag = `<script>\n${script}\n</script>`;
   if (/<head\b[^>]*>/i.test(html)) {
@@ -422,17 +443,29 @@ export async function serveCardDirectory(req, res, { routeBase, resourcePath, re
     return;
   }
 
-  // HTML 卡片必须完整读取：runtime 注入与源版本都依赖原始正文，不能流式直发。
-  let buf;
+  // 注入需要完整源码。先检查打开的文件，再按该大小读取，文件在读取期间增长也不会突破预算。
+  let file;
+  let source;
   try {
-    buf = await fsp.readFile(realTarget);
+    file = await fsp.open(realTarget, 'r');
+    const stat = await file.stat();
+    if (!stat.isFile()) return plain(res, 404, '404');
+    if (stat.size > MAX_CARD_HTML_BYTES) return plain(res, 413, 'card HTML too large');
+    const bytes = Buffer.alloc(stat.size);
+    let offset = 0;
+    while (offset < bytes.length) {
+      const { bytesRead } = await file.read(bytes, offset, bytes.length - offset, offset);
+      if (!bytesRead) break;
+      offset += bytesRead;
+    }
+    source = bytes.toString('utf8', 0, offset);
   } catch {
-    res.writeHead(404, { 'content-type': 'text/plain; charset=utf-8' }).end('404');
-    return;
+    return plain(res, 404, '404');
+  } finally {
+    if (file) await file.close().catch(() => {});
   }
 
   // 源版本必须对原始 index.html 的 UTF8 字符串计算；runtime/resize 注入发生在之后。
-  const source = buf.toString('utf8');
   const sourceVersion = `sha256:${createHash('sha256').update(source, 'utf8').digest('hex')}`;
 
   let html = source;
@@ -440,13 +473,11 @@ export async function serveCardDirectory(req, res, { routeBase, resourcePath, re
   html = html.includes('</body>')
     ? html.replace('</body>', `${CARD_RESIZE}</body>`)
     : html + CARD_RESIZE;
-  buf = Buffer.from(html, 'utf8');
-
-  headers['content-length'] = buf.length;
+  headers['content-length'] = Buffer.byteLength(html, 'utf8');
   headers['x-hana-card-source-version'] = sourceVersion;
   res.writeHead(200, headers);
   if (req.method === 'HEAD') res.end();
-  else res.end(buf);
+  else res.end(html, 'utf8');
 }
 
 /**

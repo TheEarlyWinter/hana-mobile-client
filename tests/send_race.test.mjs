@@ -93,6 +93,8 @@ globalThis.addEventListener = () => {};
 globalThis.document = {
   getElementById: getEl,
   createElement: (tag) => makeEl(tag),
+  // app.js 装配的技能面板会往 body 挂浮层：夹具补一个标准 body，不改任何原断言。
+  body: makeEl('div', 'body'),
   documentElement: { style: { setProperty() {} } },
   addEventListener: () => {},
 };
@@ -589,6 +591,8 @@ await t('sendFromHome in-flight 防重：请求在途期间重复触发只应发
     ws.open();
 
     await waitFor('主页 prompt 已发送', () => promptFrame(ws));
+    homeInput.value = '继续';
+    homeInput.dispatchEvent('input');
     await waitFor('主页按钮已重新启用', () => btnHomeSend.disabled === false);
 
     assert.equal(sessionNewCalls, 1, `期望只调用 1 次 /api/sessions/new，实际调用了 ${sessionNewCalls} 次`);
@@ -654,6 +658,8 @@ await t('主页 Enter 忽略 isComposing / keyCode 229：输入法组合输入�
     ws = MockWebSocket.instances[socketBase];
     ws.open();
     await waitFor('IME 正向对照 prompt 已发送', () => promptFrame(ws));
+    homeInput.value = '继续';
+    homeInput.dispatchEvent('input');
     await waitFor('IME 正向对照按钮已重新启用', () => btnHomeSend.disabled === false);
 
     assert.equal(sessionNewCalls, 1, `普通 Enter 应发起 1 次会话创建，实际 ${sessionNewCalls} 次`);

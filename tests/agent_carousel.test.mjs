@@ -356,6 +356,28 @@ t('再次 render：旧 pill 被清掉、旧监听不再生效，也不会重复�
   assert.equal(state.selections.length, selections, '点已经摘掉的旧 pill 不能再换助手');
 });
 
+t('头像包：已就绪就用打包地址，没命中仍回落 agents 接口地址（不白撞 404）', () => {
+  const { panel, state } = makeHarness({ packed: { cat: 'data:image/png;base64,AAA' } });
+  const agents = [
+    { id: 'cat', name: '猫娘', hasAvatar: true },
+    { id: 'dog', name: '修狗', hasAvatar: true },
+    { id: 'plain', name: '无头像' },
+  ];
+
+  panel.render({ agents, currentAgent: agents[0], agentName: agents[0].name, homeFolder: 'ws' });
+
+  assert.deepEqual(
+    state.paintCalls.map((call) => call.url),
+    [
+      'data:image/png;base64,AAA',   // pill cat：头像包命中
+      '/api/agents/dog/avatar',      // pill dog：包未命中，回落 agents 接口地址
+      null,                          // pill plain：没头像就不拼地址
+      'data:image/png;base64,AAA',   // hero：与 pill 同口径
+    ],
+    'hero 与 pill 都要先问头像包，再退到 agent 自己的地址',
+  );
+});
+
 /* ------------------------------------------------------------------ */
 
 let failed = 0;

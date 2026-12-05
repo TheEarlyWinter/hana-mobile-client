@@ -28,12 +28,188 @@ function escapeHtml(str) {
   }[c]));
 }
 
+const INTERNAL_BRACKET_OPENERS = [
+  '[hana_reference]',
+  '[hana_context]',
+  '[hana_reminder]',
+  '[hana_app_context]',
+  '[/hana_reference]',
+  '[/hana_context]',
+  '[/hana_reminder]',
+  '[/hana_app_context]',
+  '[attached_image:',
+  '[attached_file:',
+  '[sessionfile]',
+];
+
+const INTERNAL_ANGLE_TAGS = [
+  '<mood>',
+  '</mood>',
+  '<pulse>',
+  '</pulse>',
+  '<reflect>',
+  '</reflect>',
+  '<system-reminder>',
+  '</system-reminder>',
+];
+
+function isPrefixOfAny(stem, candidates) {
+  const lower = stem.toLowerCase();
+  if (lower.length < 2) return false;
+  return candidates.some((tag) => tag.startsWith(lower));
+}
+
+function stripTrailingTruncatedTag(text) {
+  let out = text;
+
+  const lastBracket = out.lastIndexOf('[');
+  if (lastBracket !== -1 && out.indexOf(']', lastBracket) === -1) {
+    const stem = out.slice(lastBracket).replace(/(?:\.\.\.|…)\s*$/, '').trimEnd();
+    if (/^\[attached_image\s*:/i.test(stem)) {
+      out = `${out.slice(0, lastBracket)} [图片]`;
+    } else if (/^\[(?:attached_file|file)\s*:/i.test(stem)) {
+      out = `${out.slice(0, lastBracket)} [文件]`;
+    } else if (/^\[sessionfile\]/i.test(stem)) {
+      out = `${out.slice(0, lastBracket)} ${/"mime"\s*:\s*"image\//i.test(stem) ? '[图片]' : '[文件]'}`;
+    } else if (
+      /^\[\/?hana_(?:reference|context|reminder|app_context)(?:\]|\s|$)/i.test(stem)
+      || isPrefixOfAny(stem, INTERNAL_BRACKET_OPENERS)
+    ) {
+      out = out.slice(0, lastBracket);
+    }
+  }
+
+  const lastAngle = out.lastIndexOf('<');
+  if (lastAngle !== -1 && out.indexOf('>', lastAngle) === -1) {
+    const stem = out.slice(lastAngle).replace(/(?:\.\.\.|…)\s*$/, '').trimEnd();
+    if (
+      /^<\/?(?:mood|pulse|reflect|system-reminder)(?:\s|$)/i.test(stem)
+      || isPrefixOfAny(stem, INTERNAL_ANGLE_TAGS)
+    ) {
+      out = out.slice(0, lastAngle);
+    }
+  }
+
+  return out;
+}
+
+/**
+ * 清洗搜索摘要与标题中的系统内部标记（附件路径、会话文件 JSON、引用块、情绪/脉冲标签等）。
+ * 仅用于面板列表展示，不修改传回 onSelect 的原始命中对象，以免破坏定位原文锚点。
+ *
+ * @param {string} raw
+ * @returns {string}
+ */
+export function sanitizeSearchSnippet(raw) {
+  let text = String(raw == null ? '' : raw);
+  if (!text) return '';
+
+  // 0. 头部从标签中间截断的残留（宿主在截断摘要前会带 ... / …）：
+  //    如 `...image: C:\Users\...\x.png] ...`、`...SessionFile] {...}`、`...hana_reference] ...`
+  text = text.replace(/^(?:\s*(?:\.\.\.|…)\s*)[a-z_]*image\s*:[^\]]*(?:\]|$)/i, ' [图片] ');
+  text = text.replace(/^(?:\s*(?:\.\.\.|…)\s*)[a-z_]{1,14}\s*:\s*(?:[a-zA-Z]:\\|\/)[^\]]*\.(?:png|jpe?g|webp|gif|avif|bmp)\s*(?:\]|$)/i, ' [图片] ');
+  text = text.replace(/^[a-z_]*image\s*:[^\]]*\]/i, ' [图片] ');
+  text = text.replace(/^(?:\s*(?:\.\.\.|…)\s*)[a-z_]*file\s*:[^\]]*(?:\]|$)/i, ' [文件] ');
+  text = text.replace(/^[a-z_]*(?:attached_file|file)\s*:[^\]]*\]/i, ' [文件] ');
+  text = text.replace(
+    /^(?:\s*(?:\.\.\.|…)\s*)?[a-z]*SessionFile\]\s*(?:\{(?:[^{}]|\{[^{}]*\})*(?:\}|$))?/i,
+    (match) => (/"mime"\s*:\s*"image\//i.test(match) ? ' [图片] ' : ' [文件] '),
+  );
+  text = text.replace(
+    /^(?:\s*(?:\.\.\.|…)\s*)?\{[^}]*"(?:fileId|mime)"[^}]*(?:\}|$)/i,
+    (match) => (/"mime"\s*:\s*"image\//i.test(match) ? ' [图片] ' : ' [文件] '),
+  );
+  text = text.replace(
+    /^(?:\s*(?:\.\.\.|…)\s*)?[a-z_]*(?:hana_reference|hana_context|hana_reminder|hana_app_context)\][\s\S]*?(?:\[\/hana_(?:reference|context|reminder|app_context)\]|$)/i,
+    ' ',
+  );
+
+  // 1. 整块或半截截断的系统注入标签
+  text = text.replace(
+    /\[hana_(?:reference|context|reminder|app_context)\][\s\S]*?(?:\[\/hana_(?:reference|context|reminder|app_context)\]|$)/gi,
+    ' ',
+  );
+  // 命中靠后导致开标签被宿主截掉、只剩前半截内容 + 闭标签时，一并剥离闭标签前残留
+  text = text.replace(
+    /^[\s\S]*?\[\/hana_(?:reference|context|reminder|app_context)\]/i,
+    ' ',
+  );
+  text = text.replace(
+    /\[\/hana_(?:reference|context|reminder|app_context)\]/gi,
+    ' ',
+  );
+
+  text = text.replace(
+    /<(mood|pulse|reflect|system-reminder)(?:\s[^>]*)?>[\s\S]*?(?:<\/\1>|$)/gi,
+    ' ',
+  );
+  text = text.replace(
+    /^[\s\S]*?<\/(?:mood|pulse|reflect|system-reminder)>/i,
+    ' ',
+  );
+  text = text.replace(/<\/(?:mood|pulse|reflect|system-reminder)>/gi, ' ');
+
+  // 2. 附件标记 -> 简短中文占位
+  text = text.replace(/\[attached_image\s*:[^\]]*(?:\]|$)/gi, ' [图片] ');
+  text = text.replace(/\[(?:attached_file|file)\s*:[^\]]*(?:\]|$)/gi, ' [文件] ');
+
+  // 3. [SessionFile] {...}（含跨块截断）-> [图片] / [文件]
+  text = text.replace(/\[SessionFile\]\s*\{(?:[^{}]|\{[^{}]*\})*(?:\}|$)/gi, (match) => {
+    const jsonText = match.replace(/^\[SessionFile\]\s*/i, '');
+    try {
+      const parsed = JSON.parse(jsonText);
+      const mime = typeof parsed?.mime === 'string' ? parsed.mime : '';
+      if (mime.startsWith('image/')) return ' [图片] ';
+    } catch {
+      if (/"mime"\s*:\s*"image\//i.test(jsonText)) return ' [图片] ';
+    }
+    return ' [文件] ';
+  });
+  text = text.replace(/\[SessionFile\]/gi, ' [文件] ');
+
+  // 4. 兜底剥离本机绝对路径 / file URI，避免把 Windows 目录结构暴露给用户
+  text = text.replace(/file:\/\/\/[^\s"'<>)\]]+/gi, ' [文件] ');
+  text = text.replace(/(?:[a-zA-Z]:\\|\\\\[^\s\\/"'<>]+\\)[^\s"'<>)\]]*/g, ' [文件] ');
+
+  // 5. 尾部因宿主截断加 `...` / `…` 留下的未闭合开/闭标签（如 `[hana_refere...`、`[h...`、`<mo...`）
+  text = stripTrailingTruncatedTag(text);
+
+  return text.replace(/[ \t\r\n]+/g, ' ').trim();
+}
+
+/**
+ * 命中高亮：在**原文**上切分，命中段与未命中段各自 escapeHtml，只有命中段再包 mark。
+ * 不能先 escape 再对转义后的字符串跑正则：`&` `<` `>` `"` `'` 会被转成实体，关键词里有这些
+ * 字符就永远比不中；而「amp」「quot」这类词又会命中实体内部，把 `&amp;` 切成
+ * `&<mark>amp</mark>;`，结果列表直接乱码（见 tests/message_search.test.mjs）。
+ *
+ * @param {string} text 正文原文
+ * @param {string} query 搜索词
+ * @returns {string} 可以安全赋给 innerHTML 的 HTML
+ */
 function highlightSnippet(text, query) {
-  const safe = escapeHtml(text || '');
-  const q = String(query || '').trim();
-  if (!q) return safe;
+  const source = String(text == null ? '' : text);
+  const q = String(query == null ? '' : query).trim();
+  if (!q) return escapeHtml(source);
   const escaped = q.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
-  return safe.replace(new RegExp(escaped, 'gi'), (m) => `<mark class="search-highlight">${m}</mark>`);
+  const pattern = new RegExp(escaped, 'gi');
+  let out = '';
+  let last = 0;
+  let match = pattern.exec(source);
+  while (match) {
+    // 空匹配理论上不可能（q 非空），防御一下，别把页面卡在死循环里。
+    if (!match[0]) {
+      pattern.lastIndex += 1;
+      match = pattern.exec(source);
+      continue;
+    }
+    out += escapeHtml(source.slice(last, match.index));
+    out += `<mark class="search-highlight">${escapeHtml(match[0])}</mark>`;
+    last = match.index + match[0].length;
+    match = pattern.exec(source);
+  }
+  out += escapeHtml(source.slice(last));
+  return out;
 }
 
 function formatTime(val) {
@@ -73,6 +249,7 @@ function formatError(err) {
  *
  * @param {object} [options]
  * @param {Document} [options.document] DOM 容器所在的文档对象
+ * @param {Window|null} [options.window] 视口窗口对象（默认 doc.defaultView）
  * @param {HTMLElement} [options.container] 搜索面板挂载的父容器（默认 document.body）
  * @param {(query: string) => Promise<Array<{sessionTitle?: string, snippet?: string, path: string, sessionId?: string, timestamp?: number|string}>>} [options.onSearch] 搜索异步回调
  * @param {(result: object) => void} [options.onSelect] 选中单项搜索结果的回调
@@ -178,7 +355,7 @@ export function createMessageSearch({
 
       const titleSpan = doc.createElement('span');
       titleSpan.className = 'message-search-item-title';
-      titleSpan.textContent = item.sessionTitle || item.title || '未命名会话';
+      titleSpan.textContent = sanitizeSearchSnippet(item.sessionTitle || item.title || '') || '未命名会话';
 
       const timeSpan = doc.createElement('span');
       timeSpan.className = 'message-search-item-time';
@@ -190,7 +367,8 @@ export function createMessageSearch({
 
       const snippetDiv = doc.createElement('div');
       snippetDiv.className = 'message-search-item-snippet';
-      snippetDiv.innerHTML = highlightSnippet(item.snippet || item.firstMessage || '', query);
+      const displaySnippet = sanitizeSearchSnippet(item.snippet || item.firstMessage || '');
+      snippetDiv.innerHTML = highlightSnippet(displaySnippet, query);
       li.appendChild(snippetDiv);
 
       li.addEventListener('click', () => {

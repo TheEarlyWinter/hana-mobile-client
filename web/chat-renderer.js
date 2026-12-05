@@ -106,8 +106,10 @@
 
 import { el } from './dom.js';
 import { createScrollPin } from './scroll-pin.js';
-import { renderMarkdown } from './md.js';
-import { splitUserContent, imagesFromAttachments } from './attach.js';
+// 回到最新按钮：显隐与滚动订阅都在这个模块里，渲染器只装配（见下面 jumpToBottom）。
+import { createScrollToBottom, createInitialBottomSettler } from './scroll-to-bottom.js';
+import { renderMarkdown, splitStableMarkdown } from './md.js';
+import { splitUserContent, extractUseSkills, imagesFromAttachments } from './attach.js';
 import { contentBlocks, blockText, splitMoodBlock, cleanMoodText } from './protocol.js';
 import { renderFileCard, fileCardsOf, setFileCardHref } from './file-card.js';
 import { renderReferenceCard } from './reference-block.js';import { openFilePreview } from './file-preview.js';
@@ -118,6 +120,8 @@ import { describeToolOp } from './tool-ops.js';
 // 纯文案与纯计算同样搬出闭包：流式热路径上每次重画尾注/摘要都会走到它们。
 import { prettyToolName, toolMark, toolStateText } from './tool-line.js';
 import { clockText, countOf, footStatsText, speedOf, thinkLabel } from './renderer-stats.js';
+// 实时思考的五花播放器：纯装饰，渲染器持有唯一实例（见 startThinking / endThinking）。
+import { createPixelBloom } from './pixel-bloom.js';
 
 /** 消息里引用的会话文件（sf_…）→ 资源内容地址。 */
 const resourceUrl = resourceContentUrl;
@@ -233,10 +237,12 @@ export function findTurnByText(container, query) {
  * @param {(fn: Function, ms: number) => any} [options.setTimer] 防呆计时器（占位块的 30 秒），
  *   默认 globalThis.setTimeout。留成可注入的只是为了让假时钟测试能断言时长。
  * @param {(handle: any) => void} [options.clearTimer] 与 setTimer 配套，默认 globalThis.clearTimeout。
+ * @param {() => number} [options.now] 时钟函数（流式节流统计用，测试可注入假时钟）
+ * @param {number} [options.streamThrottleMs=75] 流式增量重绘节流间隔（ms）
  * @param {((stats: {thinkingCount: number, opCount: number, failedCount: number, streaming: boolean}) => string)|null} [options.formatSereneSummary]
  *   沉静视图的摘要文案，装配时由 app.js 注入（turn-summary.js 的 sereneSummary）。
  *   功能模块之间互不 import，所以这里只接函数，不认识 turn-summary。
- * @param {((entry: object) => boolean)|null} [options.renderSubagent]
+ * @param {((entry: object, opts?: {host?: Element|null}) => boolean)|null} [options.renderSubagent]
  *   子代理（分身）卡片的历史回放，装配时注入 subagent-view.js 的 render。
  *   同样是「只接函数、不 import」：没注入就照旧跳过这种 entry。
  * @param {((node: Element) => void)|null} [options.onBlocksRendered] 每次有新节点上屏后补交互
@@ -262,6 +268,8 @@ export function createChatRenderer({
   renderSubagent = null,
   setTimer = (fn, ms) => globalThis.setTimeout(fn, ms),
   clearTimer = (handle) => globalThis.clearTimeout(handle),
+  now = () => Date.now(),
+  streamThrottleMs = 75,
   // 每次有节点上屏或流式重绘后回调一次，用来补交互（代码块复制按钮）。
   // 渲染器不认识复制模块，只把节点交出去。
   onBlocksRendered = null,
@@ -271,6 +279,22 @@ export function createChatRenderer({
   if (!state) throw new TypeError('createChatRenderer requires { state }');
   // 应用级字段（会话、身份、署名）从哪读：装配层注入 S；没注入就是 state 自己。
   const app = appState || state;
+
+  /**
+   * 本轮实时思考的花。渲染器只持有一个播放器：反复 startThinking 不会叠出第二条循环，
+   * endThinking / 正文 / 工具 / 段结束 / reset 都收口到这里。
+   */
+  const bloom = createPixelBloom({
+    document: typeof document !== 'undefined' ? document : undefined,
+    window: typeof window !== 'undefined' ? window : undefined,
+  });
+  /** 当前是否应显示思考花（只有实时思考；历史回放永远不置真）。 */
+  let thinkingLive = false;
+  /** 只有 thinking_start、还没有任何 delta 时，临时显示摘要行的那个 .turn-meta。 */
+  let placeholderMeta = null;
+  const THINKING_PLACEHOLDER_TEXT = '正在思考';
+  /** 沉静摘要里「当前步骤」是思考块时的文案（与宿主同一句人话，不报秒数、不报块数）。 */
+  const SERENE_THINKING_LABEL = '思考了一阵';
 
   // 历史回放专用：当前正在合并的那一轮（连续的 assistant 条目合成一个气泡）。
   // 实时路径不用它——实时本来就是一条流。
@@ -282,6 +306,22 @@ export function createChatRenderer({
    * 只在本页内有效，页边界清空，绝不回退到实时 state 或整份 transcript 的最后一个 assistant。
    */
   let pageBody = null;
+
+  /**
+   * 历史页内最近一条助手轮的 `.turn-body` 落点。
+   * 用于 `subagent` 历史块（只在助手轮里渲染），避免翻出更早一页时 `subagentView.render`
+   * 误按整份 transcript 尾部的最新一轮插卡，也避免把分身卡错放进 `.turn.user`。
+   */
+  let pageAssistantBody = null;
+
+  /**
+   * 攒着还没落地的嘀咕文本（mood 相关，见 ensureMoodEl / startAssistantTurn）。
+   *
+   * mood 事件可以早于本轮的第一次正文 / 思考 / 工具调用到达（那时还没有实时轮），
+   * 那时没有任何 DOM 落脚点，只能先存在这里。声明放在这里而不是 MOOD 那一节，
+   * 是为了不给 resetTurnState / startAssistantTurn 留一个“先调用后声明”的 TDZ 空洞。
+   */
+  let pendingMood = '';
 
   /**
    * 「实时轮指针」的完整清单，连同清空时该写回的取值。
@@ -306,12 +346,24 @@ export function createChatRenderer({
     ['replaying', false],
   ];
 
+  let liveMutationSeq = 0;
+  /** @type {string[]} */
+  let liveTurnPrevSegments = [];
+  let lastUserRawText = '';
+  /** @type {string[]} */
+  let lastUserSkills = [];
+  /** @type {{ text: string, prevUserText: string, prevUserSkills: string[], hasCard: boolean, fileCount: number, imageCount: number, subagentCount: number, at: number } | null} */
+  let lastFinishedTurn = null;
+
   /**
    * 清掉「实时轮」的全部指针，但不动占位块、也不通知输入区。
    * 历史页开始/结束时用：历史轮已经上屏，但它不是 live turn，不能让 event-router
    * 的 delta / status:true / turn_end 把历史轮当成本轮接着写（改正文、改尾注、发通知）。
    */
   function clearLiveTurn() {
+    cancelScheduledStreamRender();
+    resetStreamDomState();
+    liveTurnPrevSegments = [];
     for (const [key, empty] of LIVE_TURN_FIELDS) state[key] = empty;
   }
 
@@ -327,6 +379,12 @@ export function createChatRenderer({
     // 已经有暂存就不覆盖：此刻 state 已经被上一次 begin 清空了，再抄一遍只会把真正的
     // 实时轮指针换成一片 null。
     if (stashedLiveTurn) return;
+    if (state.textEl && (renderPending || streamTimer)) {
+      cancelScheduledStreamRender();
+      const { mood, body } = splitMoodBlock(state.streamingRaw);
+      if (mood !== null) setMood(mood, state.turn);
+      paintStreamingBody(state.textEl, body, { finalize: false });
+    }
     const snap = {};
     for (const [key] of LIVE_TURN_FIELDS) snap[key] = state[key];
     stashedLiveTurn = snap;
@@ -339,9 +397,66 @@ export function createChatRenderer({
    */
   let historyPageActive = false;
 
+  /**
+   * 首屏历史尾部的「不活动候选」：只记身份与节点，不是 live state。
+   *
+   * 冷开路径是「先取历史、再 connect」，历史页结束会把活动轮指针全部清掉；宿主又按模型步
+   * 换 streamId、普通 stream_resume 只回当前模型步的缓存，于是同一逻辑回复的第 5 段会因为
+   * hasTurn()===false 另起一条气泡（实测见
+   * tests/artifacts/serene-process-investigation/probe-report.md）。
+   *
+   * 这里只留「页尾那条历史助手轮 + 它的 turnInputEntryId + 它画出来的原始正文」，等续流帧
+   * 带着同样的身份来认领（见 resumeHistoryTail）。没有权威身份就不记，绝不按相邻位置猜。
+   *
+   * rawSegments 存的是**原始 Markdown**（绘制当时的块文本），不是渲染后的 DOM 文本：
+   * renderMarkdown 会丢掉 `##`、链接目标、围栅这些标记与段落边界，而收尾快照要拿去和
+   * 历史正文逐字比对（silent-sync），不能拿半成品。
+   *
+   * @type {{turn: HTMLElement, turnInputEntryId: string, rawSegments: string[]}|null}
+   */
+  let historyTailCandidate = null;
+
+  /**
+   * 本页正在回放的最后一条助手轮。
+   *
+   * 组身份必须**整组严格一致**：一轮回答在历史里常被拆成多条 assistant 消息，只要其中任一条
+   * 缺 / 空 / 非 string 的 turnInputEntryId，或者任一条与组首不同，整组就永久不可恢复——
+   * 后面的条目再补上“看起来对”的值也不能翻案。
+   *
+   * @type {{turn: HTMLElement, turnInputEntryId: string|null, poisoned: boolean}|null}
+   */
+  let historyPageTail = null;
+
+  /**
+   * 本页每个助手轮画出来的原始正文（Markdown 原文，按绘制顺序）。
+   * 页边界清空；只给尾部候选取用，不做通用正文缓存。
+   * @type {Map<HTMLElement, string[]>}
+   */
+  let historyPageTexts = new Map();
+
+  /** 本页是不是「生成中前插更早一页」：prepend 不生成、也不覆盖尾部候选。 */
+  let historyPagePrepend = false;
+
+  /**
+   * 历史消息的可靠分支/子对话 target（仅存当前会话已渲染历史轮）。
+   * 整页替换（普通 beginHistoryPage）时重建，避免旧会话节点残留；prepend 保留。
+   * @typedef {{ role: 'user', entryId: string } | { role: 'assistant_turn', turnInputEntryId: string }} ForkTarget
+   * @type {WeakMap<HTMLElement, ForkTarget|null>}
+   */
+  let forkTargets = new WeakMap();
+
+  /**
+   * 合并助手轮的组身份状态：首条有效且后续每条均有相同 turnInputEntryId 才保持有效；
+   * 任一条缺失、非字符串或冲突即永久失效，不能被后续有效值补救。
+   * @type {WeakMap<HTMLElement, { turnInputEntryId: string|null, poisoned: boolean }>}
+   */
+  let assistantForkGroup = new WeakMap();
+
   /** 原样还原暂存的实时轮指针：delta / 思考 / 工具继续写回原来那一轮。 */
   function restoreLiveTurn(snap) {
     if (!snap) return;
+    cancelScheduledStreamRender();
+    resetStreamDomState();
     for (const [key] of LIVE_TURN_FIELDS) state[key] = snap[key];
     // replaying 是页级标志，不是实时轮字段：还原时一律归 False，不能把回放态钉在实时轮上
     state.replaying = false;
@@ -361,14 +476,37 @@ export function createChatRenderer({
    *   原样还原。不带参时行为与以前完全一致。
    */
   function beginHistoryPage({ preserveLiveTurn = false } = {}) {
-    if (preserveLiveTurn) stashLiveTurn();
-    // 普通 begin 一律丢掉暂存：只 begin 不 end 的 preserve（中途抛错、调用方忘了配对）
-    // 不能留下永久脏状态，下一次普通页边界就回到默认语义。
-    else stashedLiveTurn = null;
+    // 页内记账从零开始：尾部候选只属于刚刚结束的那一页。
+    historyPagePrepend = Boolean(preserveLiveTurn);
+    historyPageTail = null;
+    historyPageTexts = new Map();
+    // 普通页边界（切会话 / 首屏 / 整页替换）作废旧候选；prepend 是往上看更早的内容，
+    // 既不能生成也不能覆盖尾部候选。
+    if (!preserveLiveTurn) {
+      historyTailCandidate = null;
+      forkTargets = new WeakMap();
+      assistantForkGroup = new WeakMap();
+    }
+    // preserveLiveTurn 是「生成中前插更早一页」：暂存实时轮，实时思考还在跑，不能误杀。
+    if (preserveLiveTurn) {
+      stashLiveTurn();
+    } else {
+      // 普通 page 边界（切会话 / 整页替换）会换掉整块消息区，上一轮的花必须当场停掉。
+      endThinking();
+      // 普通 begin 一律丢掉暂存：只 begin 不 end 的 preserve（中途抛错、调用方忘了配对）
+      // 不能留下永久脏状态，下一次普通页边界就回到默认语义。
+      stashedLiveTurn = null;
+      lastFinishedTurn = null;
+      clearEmptyHint();
+    }
     historyPageActive = true;
     replayTurn = null;
     pageBody = null;
+    pageAssistantBody = null;
     clearLiveTurn();
+    // 整页替换（切会话 / 首屏重载）之后旧几何全失效：先把按钮收起来，下一帧按新内容重判。
+    // 往更早翻页（preserveLiveTurn）不算——那正是用户在看历史的时候，按钮得留着。
+    if (!preserveLiveTurn) jumpToBottom?.reset();
   }
 
   /**
@@ -385,8 +523,155 @@ export function createChatRenderer({
     stashedLiveTurn = null;
     replayTurn = null;
     pageBody = null;
+    pageAssistantBody = null;
     clearLiveTurn();
     restoreLiveTurn(stash);
+    // 首屏（非 prepend）页尾的助手轮记成候选：整组身份严格一致才记，否则宁可不记。
+    // prepend 一律不碰——更早一页的尾巴不是「当前对话的尾巴」。
+    if (!historyPagePrepend) {
+      const tail = historyPageTail;
+      historyTailCandidate = tail && tail.turn && !tail.poisoned && tail.turnInputEntryId
+        ? {
+          turn: tail.turn,
+          turnInputEntryId: tail.turnInputEntryId,
+          rawSegments: (historyPageTexts.get(tail.turn) || []).slice(),
+        }
+        : null;
+    }
+    historyPageTail = null;
+    historyPageTexts.clear();
+    return true;
+  }
+
+  /**
+   * 历史 entry 上的输入身份：宿主把 turnInputEntryId 写在 assistant DTO 顶层，
+   * 旧形状（entry.message 嵌套）写在 message 里。两条都认，但没有就不猜。
+   *
+   * @param {any} entry
+   * @param {any} msg 本条目对应的消息对象（entry.message || entry）
+   * @returns {string|null}
+   */
+  function historyInputId(entry, msg) {
+    const raw = entry?.turnInputEntryId ?? msg?.turnInputEntryId ?? null;
+    if (typeof raw !== 'string' || !raw.trim()) return null;
+    return raw;
+  }
+
+  /**
+   * 历史 user entry 的原始 JSONL 节点 ID（独立于显示序号 id）。
+   * @param {any} entry
+   * @param {any} msg
+   * @returns {string|null}
+   */
+  function historyEntryId(entry, msg) {
+    const raw = entry?.entryId ?? msg?.entryId ?? null;
+    if (typeof raw !== 'string' || !raw.trim()) return null;
+    return raw;
+  }
+
+  /**
+   * 同步更新消息轮的可靠分支 target 与尾注分支按钮的弱态标记。
+   * @param {HTMLElement|null|undefined} turn
+   * @param {ForkTarget|null} target
+   */
+  function setTurnForkTarget(turn, target) {
+    if (!turn) return;
+    forkTargets.set(turn, target);
+    const branchBtn = turn.querySelector?.('.turn-foot-btn-branch');
+    if (branchBtn && branchBtn.classList) {
+      if (target) branchBtn.classList.remove('is-muted');
+      else branchBtn.classList.add('is-muted');
+    }
+  }
+
+  /**
+   * 读取某条消息气泡的可靠宿主 target；实时消息、缺失/污染组或已离树/旧会话节点返回 null。
+   * @param {HTMLElement|null|undefined} turn
+   * @returns {ForkTarget|null}
+   */
+  function getForkTarget(turn) {
+    if (!turn || typeof turn !== 'object') return null;
+    if (!mountedInTranscript(turn)) return null;
+    return forkTargets.get(turn) ?? null;
+  }
+
+  /** 候选轮还挂在消息区上吗：DOM 被整页换掉 / 节点被移除就当没有。 */
+  function mountedInTranscript(node) {
+    const box = container();
+    if (!node || !box) return false;
+    let cur = node.parentNode;
+    while (cur) {
+      if (cur === box) return true;
+      cur = cur.parentNode;
+    }
+    return false;
+  }
+
+  /**
+   * 按权威续流身份把首屏历史尾部恢复成活动轮。
+   *
+   * 这是外部恢复元数据的**单次校验边界**：只接受非空字符串 ID、大于 1 的整数模型步、
+   * 非请求级 checkpoint（宿主唯一的表示是顶层 checkpoint:true）、身份与候选严格相等且候选
+   * 仍挂载，且当前没有活动轮。任一条件不满足就返回 false——调用方拿到 false 时行为与没有
+   * 这个 API 完全一致（另起一轮是旧语义）。
+   *
+   * 恢复只动指针、不搬 DOM：原历史正文节点与文本逐字保留，当前新正文另起段，收尾快照
+   * （finishTurn 的 lastFinishedTurn）用当时绘制的原始 Markdown，仍包含整段已恢复的正文。
+   *
+   * 为什么必须看 modelStep：宿主每个模型步换 streamId 并递增 modelStep，第 1 步就是新请求
+   * 的第一段——那时历史尾部不是「还没来得及收尾的同一轮」。streamId 一律不参与判定。
+   *
+   * @param {{turnInputEntryId?: any, modelStep?: any, checkpoint?: any}} [resume]
+   * @returns {boolean} 是否真的把历史尾部恢复成了活动轮
+   */
+  function resumeHistoryTail({ turnInputEntryId, modelStep, checkpoint } = {}) {
+    const inputId = typeof turnInputEntryId === 'string' ? turnInputEntryId : '';
+    if (!inputId.trim()) return false;
+    if (!Number.isInteger(modelStep) || modelStep <= 1) return false;
+    // 请求级 checkpoint 装着整个请求的前缀事件，拼到已上屏的历史尾部上就是重复一遍历史。
+    if (checkpoint === true) return false;
+    // 已经有活动轮：续流本来就该续进它，这里不抢。
+    if (state.turn) return false;
+    const candidate = historyTailCandidate;
+    if (!candidate) return false;
+    if (candidate.turnInputEntryId !== inputId) return false;
+
+    const turn = candidate.turn;
+    const body = turn ? turn.querySelector('.turn-body') : null;
+    if (!turn || !body || !mountedInTranscript(turn)) {
+      // 候选已经离树：清掉，别留着等下一次误判。
+      historyTailCandidate = null;
+      return false;
+    }
+    // 纯正文尾部可能还没有过程行：允许 null，后面的 thinking / tool 由 ensureMeta 按需建。
+    const meta = body.querySelector('.turn-meta');
+    // 这一轮自己的心情条：不写回就是空，后来的短心情会把历史长心情覆盖短。
+    const moodEl = turn.querySelector('.mood-strip');
+    const moodRaw = moodEl ? String(moodEl.querySelector('.mood-body')?.textContent ?? '').trim() : '';
+
+    clearLiveTurn();
+    state.turn = turn;
+    state.turnBody = /** @type {any} */ (body);
+    state.turnMeta = meta || null;
+    state.turnFootEl = /** @type {any} */ (turn.querySelector('.turn-foot'));
+    state.thinkAt = 0;
+    // 新正文从空开始：历史正文节点原样留在这一轮里，不被覆写。
+    state.textEl = null;
+    state.streamingRaw = '';
+    state.replaying = false;
+    state.moodEl = moodEl || null;
+    state.moodRaw = moodRaw;
+    // 历史正文的原始 Markdown 逐段带回：新正文另起段，收尾快照仍含整段原文。
+    liveTurnPrevSegments = candidate.rawSegments.slice();
+    turn.classList.add('streaming');
+    // 恢复为实时流式轮后，在重新载入权威历史前不再视作稳定历史节点。
+    forkTargets.set(turn, null);
+    assistantForkGroup.set(turn, { turnInputEntryId: null, poisoned: true });
+    // 与 startAssistantTurn 对齐：屏上多了一条活着的轮，旁路同步不能当成「没变化」。
+    liveMutationSeq += 1;
+    // 单次使用：同一帧再来一次也不会把计数再算一遍。
+    historyTailCandidate = null;
+    if (meta) paintMeta(meta);
     return true;
   }
 
@@ -401,7 +686,30 @@ export function createChatRenderer({
     // 历史里作为独立 entry 锚在 afterIndex 上。渲染器不认识它的形状，也不 import
     // 那个模块——装配时注入 renderSubagent，没注入就跳过（保持原来的行为）。
     if (entry.type === 'subagent') {
-      return typeof renderSubagent === 'function' && Boolean(renderSubagent(entry));
+      if (typeof renderSubagent !== 'function') return false;
+      const hadEmptyHint = Boolean(liveEmptyHint()) || emptySessionExpected;
+      clearEmptyHint();
+      let host = pageAssistantBody && (typeof pageAssistantBody.isConnected !== 'boolean' || pageAssistantBody.isConnected)
+        ? pageAssistantBody
+        : null;
+      // 翻更早页/分页切片时若当前页还没有助手轮，先包一层非流式助手轮，
+      // 保证分身卡落在当前历史页锚点位置，既不跑到页尾最新轮，也不退到消息区根上。
+      if (!host && historyPageActive) {
+        const turn = startAssistantTurn();
+        turn.classList.remove('streaming');
+        const ts = entry.timestamp ? Date.parse(entry.timestamp) : NaN;
+        const timeEl = turn.querySelector('.foot-time');
+        if (timeEl) timeEl.textContent = clockText(Number.isFinite(ts) ? ts : Date.now());
+        replayTurn = turn;
+        assistantForkGroup.set(turn, { turnInputEntryId: null, poisoned: true });
+        forkTargets.set(turn, null);
+        pageBody = state.turnBody;
+        pageAssistantBody = pageBody;
+        host = pageAssistantBody;
+      }
+      const rendered = Boolean(renderSubagent(entry, host ? { host } : undefined));
+      if (!rendered) restoreEmptyHintIfNeeded(hadEmptyHint);
+      return rendered;
     }
     // 宿主历史把 show_card 投影成独立 block（canonical 形状），不是 toolResult 消息。
     // 原样交给 cardController：receipt/cardId/sessionId 都是宿主给的值，不从 toolCall.id 补；
@@ -440,17 +748,25 @@ export function createChatRenderer({
     if (role === 'user') {
       // 用户消息是轮次边界：上一条 assistant 长轮到此为止。
       replayTurn = null;
+      // 页尾已经不是助手轮了，不能再当尾部候选（续流不会认领一条中间轮）。
+      historyPageTail = null;
       const raw = msg.content ?? msg.text ?? blocks;
-      const { text, images, files } = splitUserContent(raw, { fileUrl: fileUrlFor, resourceUrl });
+      const { text, images, files, skills } = splitUserContent(raw, { fileUrl: fileUrlFor, resourceUrl });
+      const mergedSkills = mergeSkillNames(skills, msg.skills);
       const extra = imagesFromAttachments(msg.attachments, { fileUrl: fileUrlFor });
       const merged = images.length ? images : extra;
-      if (!text && !merged.length && !files.length) return false;
+      if (!text && !merged.length && !files.length && !mergedSkills.length) return false;
       // 历史回放：用消息自己的时间。以前这里没传，每条用户消息都显示成「当前时间」
       const ts = entry.timestamp ? Date.parse(entry.timestamp) : NaN;
-      const userTurn = appendUser(text, merged, files, Number.isFinite(ts) ? ts : Date.now());
+      const userTurn = appendUser(text, merged, files, Number.isFinite(ts) ? ts : Date.now(), [], mergedSkills);
       if (userTurn && msgId != null) markTurn(userTurn, msgId);
+      if (userTurn) {
+        const entryId = historyEntryId(entry, msg);
+        setTurnForkTarget(userTurn, entryId ? Object.freeze({ role: 'user', entryId }) : null);
+      }
       // 本页之后的 file 块可以挂在这条 user 气泡上（宿主的 file 锚点常常就在 user 后面）。
       pageBody = userTurn ? userTurn.querySelector('.turn-body') : null;
+      pageAssistantBody = null;
       return true;
     }
 
@@ -460,17 +776,56 @@ export function createChatRenderer({
       // 一轮回答常常有十几条。如果每条都 startAssistantTurn，重新进会话后会变成
       // 十几个独立气泡、十几个「1 次思考 · 1 项操作」，跟实时看到的完全不是一回事。
       const resumed = Boolean(replayTurn);
+      const hadEmptyHint = !resumed && (Boolean(liveEmptyHint()) || emptySessionExpected);
       const turn = replayTurn || startAssistantTurn();
+      // 历史回放不是流式活轮：必须在渲染 thinking/tool 块之前摘掉 startAssistantTurn
+      // 挂上的 streaming 类，否则它们内部的 paintMeta 会把已完成的轮标成「正在进行」。
+      turn.classList.remove('streaming');
       replayTurn = turn;
       // 合并进来的后续消息不重新打标：一轮只认开头那一条的身份。
       if (!resumed && msgId != null) markTurn(turn, msgId);
+      // 记下本页最后一条助手轮的身份：宿主把 turnInputEntryId 写在 DTO 顶层。
+      // 组身份必须整组严格一致：组首缺 / 空 / 非 string 就整组作废，后面再补也不算。
+      const inputId = historyInputId(entry, msg);
+      if (!resumed) {
+        historyPageTail = { turn, turnInputEntryId: inputId, poisoned: inputId === null };
+        if (inputId) {
+          assistantForkGroup.set(turn, { turnInputEntryId: inputId, poisoned: false });
+          setTurnForkTarget(turn, Object.freeze({ role: 'assistant_turn', turnInputEntryId: inputId }));
+        } else {
+          assistantForkGroup.set(turn, { turnInputEntryId: null, poisoned: true });
+          setTurnForkTarget(turn, null);
+        }
+      } else {
+        if (historyPageTail && historyPageTail.turn === turn && !historyPageTail.poisoned) {
+          // 任一条缺 ID 或与组首不同 → 整组永久不可恢复（不覆盖成后面的值）。
+          if (inputId === null || inputId !== historyPageTail.turnInputEntryId) historyPageTail.poisoned = true;
+        }
+        const group = assistantForkGroup.get(turn);
+        if (!group) {
+          assistantForkGroup.set(turn, { turnInputEntryId: null, poisoned: true });
+          setTurnForkTarget(turn, null);
+        } else if (!group.poisoned && (inputId === null || inputId !== group.turnInputEntryId)) {
+          group.poisoned = true;
+          setTurnForkTarget(turn, null);
+        }
+      }
       // 历史回放：思考时长是假的，只写「思考」不写秒数
       state.replaying = true;
       for (const b of blocks) {
         if (!b) continue;
         if (b.type === 'thinking' || b.type === 'reasoning') {
           const t = b.thinking || b.text || '';
-          if (t.trim()) { addThinking(t, turn); drew = true; }
+          if (t.trim()) {
+            addThinking(t, turn);
+            // 历史里的每条 thinking block 作为独立思考段收口，避免连续多块或跨消息合并成同一块
+            const meta = turn.querySelector?.('.turn-meta');
+            if (meta) {
+              meta._thinkOpen = false;
+              meta._activeThinkEl = null;
+            }
+            drew = true;
+          }
           continue;
         }
         if (b.type === 'toolCall' || b.type === 'tool_use' || b.type === 'tool_call') {
@@ -487,13 +842,31 @@ export function createChatRenderer({
           continue;
         }
         const t = blockText(b);
-        if (t.trim()) { addAssistantText(t, turn, { append: false }); drew = true; }
+        if (t.trim()) {
+          addAssistantText(t, turn, { append: false });
+          // 快照要用原始 Markdown：渲染后的 DOM 文本已经丢了标记与段落边界，
+          // 而 append:false 也不会维护 state.streamingRaw，回收不到原文。
+          const segs = historyPageTexts.get(turn);
+          if (segs) segs.push(t);
+          else historyPageTexts.set(turn, [t]);
+          drew = true;
+        }
       }
-      if (!drew) { state.replaying = false; if (!resumed) { turn.remove(); resetTurnState(); } return false; }
+      if (!drew) {
+        state.replaying = false;
+        if (!resumed) {
+          forkTargets.delete(turn);
+          assistantForkGroup.delete(turn);
+          turn.remove();
+          resetTurnState();
+          restoreEmptyHintIfNeeded(hadEmptyHint);
+        }
+        return false;
+      }
       state.replaying = false;
-      // 本页后续的 file 块挂到这一轮：只认本页的落点，不靠整份 transcript 反查。
+      // 本页后续的 file / subagent 块挂到这一轮：只认本页的落点，不靠整份 transcript 反查。
       pageBody = turn.querySelector('.turn-body');
-      turn.classList.remove('streaming');
+      pageAssistantBody = pageBody;
       const ts = entry.timestamp ? Date.parse(entry.timestamp) : NaN;
       const timeEl = turn.querySelector('.foot-time');
       if (timeEl) timeEl.textContent = clockText(Number.isFinite(ts) ? ts : Date.now());
@@ -515,6 +888,34 @@ export function createChatRenderer({
   const scrollPin = createScrollPin({ getElement: container, threshold: 160 });
   // 尽量早绑：绑不上（容器还没上屏）就在后面每次用时再试。
   scrollPin.attach();
+
+  /**
+   * 「回到最新」按钮（web/scroll-to-bottom.js）。显隐规则、滚动订阅、按钮 DOM 全在那个
+   * 模块里，这里只交两样东西：量几何用的滚动容器，和点下去要做的动作。
+   *
+   * 挂载点是 #composer（输入岛）而不是消息容器：切会话会 transcript.innerHTML = ''，
+   * 挂在里面的按钮会跟着没掉；浮在输入岛上沿也顺着键盘、输入框高度一起走。
+   * 声明先留空位——beginHistoryPage 在源码里更早，运行期却可能先被调用（清屏重置按钮）。
+   * @type {ReturnType<typeof createScrollToBottom>|null}
+   */
+  let jumpToBottom = null;
+
+  jumpToBottom = createScrollToBottom({
+    getContainer: container,
+    mount: typeof getElement === 'function' ? getElement('composer') : null,
+    // 强制贴底：点按钮的意图就是「我要看最新的」，不需要再问一次贴底判定。
+    onJump: () => scrollToBottom(true),
+  });
+  jumpToBottom.attach();
+
+  /** 首屏贴底守卫：进入长会话尾巴后，卡片异步撑高时在用户未手动上滑前补滚到底并同步隐藏 ↓。 */
+  const bottomSettler = createInitialBottomSettler({
+    getContainer: container,
+    scrollToBottom: (force) => scrollToBottom(force),
+    onSettled: () => {
+      jumpToBottom?.sync?.();
+    },
+  });
 
   /**
    * 这一行的呈现方式。默认沉静（与 chat-view-mode.js 的 DEFAULT_VIEW_MODE 一致），
@@ -597,13 +998,37 @@ export function createChatRenderer({
     }
   }
 
-  function mountTurn(node) {    const view = typeof getHistoryView === 'function' ? getHistoryView() : null;
+  /**
+   * 历史容器：没注入、装配时取不到、或者干脆返回 null，一律当「没有」处理。
+   * 工厂参数表里 getHistoryView 是可选的，所以每个调用点都必须能空跑。
+   */
+  function currentHistoryView() {
+    const view = typeof getHistoryView === 'function' ? getHistoryView() : null;
+    return view || null;
+  }
+
+  /** 这一帧该不该插到锚点前。拿不到历史容器时按「不是更早页」处理。 */
+  function isPrepending() {
+    const view = currentHistoryView();
+    return Boolean(view && typeof view.isPrepending === 'function' && view.isPrepending());
+  }
+
+  /** 挂一帧节点：有历史容器走它的 append（prepend 时插到锚点前），否则退回容器末尾。 */
+  function appendNode(node) {
+    if (node && !isEmptyHintNode(node)) {
+      clearEmptyHint({ preserveEmptyExpected: turnHasClass(node, 'pending-tip') });
+    }
+    const view = currentHistoryView();
     if (view && typeof view.append === 'function') {
       view.append(node);
-    } else {
-      const box = container();
-      if (box) box.appendChild(node);
+      return;
     }
+    const box = container();
+    if (box) box.appendChild(node);
+  }
+
+  function mountTurn(node) {
+    appendNode(node);
     // 上屏之后再补「装饰」。装饰失败不能让消息渲染失败，所以这里吃掉异常，
     // 也不改变原有的挂载语义。
     decorateBlocks(node);
@@ -616,7 +1041,10 @@ export function createChatRenderer({
 
   function scrollToBottom(force = false) {
     scrollPin.attach();
-    scrollPin.follow({ force: Boolean(force) });
+    // 没跟随就别报备：报备是「我刚写了滚动位置」的声明。未跟随（用户在上翻看历史）时
+    // 既没写位置，也不该让补偿窗口把紧随其后的 scroll 事件当成程序化写入。
+    // 契约见 docs/superpowers/specs/2026-12-01-follow-scroll-report-design.md。
+    if (!scrollPin.follow({ force: Boolean(force) })) return;
     // 贴底是程序化写入：报给视图，别在补偿窗口里被当成用户滚动
     const view = typeof getHistoryView === 'function' ? getHistoryView() : null;
     view?.noteProgrammaticScroll?.();
@@ -637,11 +1065,104 @@ export function createChatRenderer({
     return head;
   }
 
-  /** 尾注：时间 + 本轮的耗能数字（首响 / 速度）。 */
-  function turnFoot(ts, parts = []) {
+  const FOOT_SVG_NS = 'http://www.w3.org/2000/svg';
+  /** @type {Record<string, Array<[string, Record<string, string>]>>} */
+  const FOOT_ICON_SHAPES = {
+    copy: [
+      ['rect', { x: '9', y: '9', width: '13', height: '13', rx: '2' }],
+      ['path', { d: 'M5 15H4a2 2 0 0 1-2-2V4a2 2 0 0 1 2-2h9a2 2 0 0 1 2 2v1' }],
+    ],
+    check: [
+      ['path', { d: 'M20 6L9 17l-5-5' }],
+    ],
+    branch: [
+      ['circle', { cx: '6', cy: '6', r: '2.5' }],
+      ['circle', { cx: '18', cy: '6', r: '2.5' }],
+      ['circle', { cx: '6', cy: '18', r: '2.5' }],
+      ['path', { d: 'M6 8.5v7' }],
+      ['path', { d: 'M18 8.5c0 4-3 5.5-12 5.5' }],
+    ],
+    retry: [
+      ['path', { d: 'M3 12a9 9 0 1 0 3-6.7L3 8' }],
+      ['path', { d: 'M3 3v5h5' }],
+    ],
+    more: [
+      ['circle', { cx: '5', cy: '12', r: '1.5' }],
+      ['circle', { cx: '12', cy: '12', r: '1.5' }],
+      ['circle', { cx: '19', cy: '12', r: '1.5' }],
+    ],
+  };
+
+  /**
+   * 构造尾注轻量矢量图标；假 DOM 无 createElementNS 时回落为空 span，绝不注入文本。
+   * @param {string} kind
+   * @param {string} [extraClass]
+   */
+  function footIcon(kind, extraClass = '') {
+    const cls = extraClass ? `foot-icon-svg ${extraClass}` : 'foot-icon-svg';
+    const shapes = FOOT_ICON_SHAPES[kind];
+    if (!shapes || typeof document?.createElementNS !== 'function') {
+      const span = el('span', cls);
+      span.setAttribute('aria-hidden', 'true');
+      return span;
+    }
+    const svg = document.createElementNS(FOOT_SVG_NS, 'svg');
+    svg.setAttribute('class', cls);
+    svg.setAttribute('width', '14');
+    svg.setAttribute('height', '14');
+    svg.setAttribute('viewBox', '0 0 24 24');
+    svg.setAttribute('fill', 'none');
+    svg.setAttribute('stroke', 'currentColor');
+    svg.setAttribute('stroke-width', '1.9');
+    svg.setAttribute('stroke-linecap', 'round');
+    svg.setAttribute('stroke-linejoin', 'round');
+    svg.setAttribute('aria-hidden', 'true');
+    for (const [tag, attrs] of shapes) {
+      const node = document.createElementNS(FOOT_SVG_NS, tag);
+      for (const [k, v] of Object.entries(attrs)) node.setAttribute(k, v);
+      svg.appendChild(node);
+    }
+    return svg;
+  }
+
+  /**
+   * 尾注单枚极轻图标按钮（纯 SVG，无文本节点，不污染 turn.textContent）。
+   * @param {'copy'|'branch'|'retry'|'more'} action
+   * @param {string} label
+   * @param {string} [extraClass]
+   */
+  function footActionButton(action, label, extraClass = '') {
+    const btn = /** @type {HTMLButtonElement} */ (el('button', `turn-foot-btn turn-foot-btn-${action}${extraClass ? ` ${extraClass}` : ''}`));
+    btn.type = 'button';
+    btn.title = label;
+    btn.setAttribute('aria-label', label);
+    btn.setAttribute('data-foot-action', action);
+    if (action === 'copy') {
+      btn.appendChild(footIcon('copy', 'foot-icon-default'));
+      btn.appendChild(footIcon('check', 'foot-icon-done'));
+    } else {
+      btn.appendChild(footIcon(action));
+    }
+    return btn;
+  }
+
+  /** 尾注：时间 + 本轮的耗能数字（首响 / 速度）+ 极轻快捷图标栏。 */
+  function turnFoot(ts, parts = [], role = 'assistant') {
     const foot = el('div', 'turn-foot');
     foot.appendChild(el('span', 'foot-time', clockText(ts)));
     foot.appendChild(el('span', 'foot-stats', parts.length ? ` · ${parts.join(' · ')}` : ''));
+    const actions = el('span', 'turn-foot-actions');
+    actions.setAttribute('role', 'group');
+    actions.setAttribute('aria-label', '消息快捷操作');
+    if (role === 'user') {
+      actions.appendChild(footActionButton('more', '更多操作'));
+    } else {
+      actions.appendChild(footActionButton('copy', '复制全文'));
+      actions.appendChild(footActionButton('branch', '子对话或分叉', 'is-muted'));
+      actions.appendChild(footActionButton('retry', '重试本轮'));
+      actions.appendChild(footActionButton('more', '更多操作'));
+    }
+    foot.appendChild(actions);
     return foot;
   }
 
@@ -686,9 +1207,10 @@ export function createChatRenderer({
       im.src = img.src;
       im.alt = img.name || '图片';
       // 不能用 lazy：容器在图片加载前是 0×0，浏览器判定「不在视口」就永远不开始加载，
-      // 于是一直 0×0——死锁。聊天里的图片本来就该直接加载。
+      // 于是一直 0×0——死锁。聊天里的图片本来就该直接加载；内存 data: URL 同步解码，
+      // 避免右对齐 flex/grid 容器在异步解码前把图片宽度按 0px 收紧。
       im.loading = 'eager';
-      im.decoding = 'async';
+      im.decoding = typeof img.src === 'string' && img.src.startsWith('data:') ? 'sync' : 'async';
       im.addEventListener('error', () => {
         const broken = el('div', 'media-broken', img.name || '图片打不开');
         im.replaceWith(broken);
@@ -712,7 +1234,7 @@ export function createChatRenderer({
 
   function openLightbox(src) {
     const box = getElement('lightbox');
-    const img = getElement('lightboxImg');
+    const img = /** @type {HTMLImageElement|null} */ (getElement('lightboxImg'));
     if (!box || !img) return;
     img.src = src;
     box.hidden = false;
@@ -724,13 +1246,13 @@ export function createChatRenderer({
   const transcriptRoot = typeof container === 'function' ? container() : null;
   if (transcriptRoot && typeof transcriptRoot.addEventListener === 'function') {
     transcriptRoot.addEventListener('click', (event) => {
-      const target = event.target;
+      const target = /** @type {Element|null} */ (event.target);
       if (!target || typeof target.closest !== 'function') return;
-      const img = target.closest('img.md-img');
+      const img = /** @type {HTMLImageElement|null} */ (target.closest('img.md-img'));
       if (!img || !img.src) return;
       const scope = (typeof img.closest === 'function' && img.closest('.turn-body')) || transcriptRoot;
       const nodes = typeof scope.querySelectorAll === 'function'
-        ? Array.from(scope.querySelectorAll('img.md-img'))
+        ? Array.from(/** @type {NodeListOf<HTMLImageElement>} */ (scope.querySelectorAll('img.md-img')))
         : [img];
       const list = nodes
         .filter((node) => node && node.src)
@@ -740,11 +1262,128 @@ export function createChatRenderer({
     });
   }
 
+  const EMPTY_HINT_TEXT = '这个会话还没有消息。';
+  const EMPTY_HINT_CLASS = 'msg-empty-hint';
+  let emptyHintNode = null;
+  // 记录「当前空白是因为刚渲染成空会话」：仅用于 showPending 在无实质内容时退回空态，切会话/已发消息时立刻清零。
+  let emptySessionExpected = false;
+
+  function isEmptyHintNode(node) {
+    if (!node) return false;
+    if (node === emptyHintNode) return true;
+    if (node.dataset && node.dataset.emptyHint === '1') return true;
+    return turnHasClass(node, EMPTY_HINT_CLASS);
+  }
+
+  function liveEmptyHint(box = container()) {
+    if (!box) return null;
+    const kids = box.children;
+    if (kids && typeof kids.length === 'number') {
+      for (let i = 0; i < kids.length; i += 1) {
+        if (isEmptyHintNode(kids[i])) return kids[i];
+      }
+      return null;
+    }
+    if (emptyHintNode && emptyHintNode.parentNode === box) return emptyHintNode;
+    return null;
+  }
+
+  function isChromeOrEmptyNode(node) {
+    if (!node) return true;
+    if (isEmptyHintNode(node)) return true;
+    return turnHasClass(node, 'history-pagination-bar')
+      || turnHasClass(node, 'history-pagination-anchor');
+  }
+
+  function hasTranscriptContent(box = container()) {
+    if (!box) return false;
+    const kids = box.children || box.childNodes || [];
+    for (let i = 0; i < kids.length; i += 1) {
+      const child = kids[i];
+      if (!child) continue;
+      if (child.nodeType === 8) continue;
+      if (child.nodeType === 3) {
+        if (String(child.textContent || '').trim()) return true;
+        continue;
+      }
+      if (!isChromeOrEmptyNode(child)) return true;
+    }
+    return false;
+  }
+
+  function removeDomNode(node, fallbackParent = null) {
+    if (!node) return;
+    if (node.parentNode && typeof node.parentNode.removeChild === 'function') {
+      node.parentNode.removeChild(node);
+    } else if (typeof node.remove === 'function') {
+      node.remove();
+    } else if (fallbackParent && typeof fallbackParent.removeChild === 'function') {
+      fallbackParent.removeChild(node);
+    }
+  }
+
+  /** @param {{ preserveEmptyExpected?: boolean }} [options] */
+  function clearEmptyHint({ preserveEmptyExpected = false } = {}) {
+    if (!preserveEmptyExpected) emptySessionExpected = false;
+    const box = container();
+    let removedAny = false;
+    if (box) {
+      const kids = box.children;
+      if (kids && typeof kids.length === 'number') {
+        for (let i = kids.length - 1; i >= 0; i -= 1) {
+          const child = kids[i];
+          if (isEmptyHintNode(child)) {
+            removeDomNode(child, box);
+            removedAny = true;
+          }
+        }
+      } else if (typeof box.querySelectorAll === 'function') {
+        const matches = box.querySelectorAll(`.${EMPTY_HINT_CLASS}`);
+        for (let i = 0; i < matches.length; i += 1) {
+          removeDomNode(matches[i], box);
+          removedAny = true;
+        }
+      }
+    }
+    if (!removedAny && emptyHintNode && (!box || !box.children) && emptyHintNode.parentNode === box) {
+      removeDomNode(emptyHintNode, box);
+    }
+    emptyHintNode = null;
+  }
+
+  function showEmptyHint(text = EMPTY_HINT_TEXT) {
+    const box = container();
+    if (!box || isPrepending()) return null;
+    if (hasTranscriptContent(box)) {
+      clearEmptyHint();
+      return null;
+    }
+    emptySessionExpected = true;
+    const existing = liveEmptyHint(box);
+    if (existing) {
+      if (text !== undefined && existing.textContent !== String(text)) {
+        existing.textContent = String(text);
+      }
+      emptyHintNode = existing;
+      return existing;
+    }
+    const node = el('div', `msg-system ${EMPTY_HINT_CLASS}`, text);
+    if (node.dataset) node.dataset.emptyHint = '1';
+    emptyHintNode = node;
+    box.appendChild(node);
+    return node;
+  }
+
+  function restoreEmptyHintIfNeeded(shouldRestore = emptySessionExpected) {
+    if (shouldRestore && !hasTranscriptContent()) showEmptyHint();
+  }
+
   function systemLine(text, isError = false) {
     return el('div', `msg-system${isError ? ' error' : ''}`, text);
   }
 
   function appendSystem(text, isError = false) {
+    clearEmptyHint();
     container().appendChild(systemLine(text, isError));
     scrollToBottom(true);
   }
@@ -765,8 +1404,47 @@ export function createChatRenderer({
     return box;
   }
 
-  function appendUser(text, images = [], files = [], ts = Date.now(), references = []) {
+  /** 合并多处技能列表并去重保序。 */
+  function mergeSkillNames(...lists) {
+    /** @type {string[]} */
+    const out = [];
+    for (const list of lists) {
+      if (!Array.isArray(list)) continue;
+      for (const item of list) {
+        const name = typeof item === 'string' ? item.trim() : '';
+        if (name && !out.includes(name)) out.push(name);
+      }
+    }
+    return out;
+  }
+
+  /** 技能胶囊：将宿主前缀 `[Use skill: ...]` 呈现为气泡上方轻盈的胶囊标签 */
+  function skillChips(skills) {
+    const box = el('div', 'user-skill-chips');
+    box.setAttribute('role', 'list');
+    box.setAttribute('aria-label', '使用的技能');
+    for (const name of skills) {
+      const chip = el('span', 'user-skill-chip');
+      chip.setAttribute('role', 'listitem');
+      chip.title = `使用技能：${name}`;
+      chip.innerHTML = '<svg viewBox="0 0 24 24" width="11" height="11" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M12 3C12.9 8.1 15.9 11.1 21 12C15.9 12.9 12.9 15.9 12 21C11.1 15.9 8.1 12.9 3 12C8.1 11.1 11.1 8.1 12 3Z"/></svg>';
+      chip.appendChild(el('span', 'user-skill-chip-name', name));
+      box.appendChild(chip);
+    }
+    return box;
+  }
+
+  function appendUser(text, images = [], files = [], ts = Date.now(), references = [], skills = []) {
     resetTurnState();
+    const rawStr = typeof text === 'string' ? text : '';
+    const extracted = extractUseSkills(rawStr);
+    const cleanText = extracted.skills.length ? extracted.text : rawStr;
+    const mergedSkills = mergeSkillNames(skills, extracted.skills);
+    if (!historyPageActive) {
+      liveMutationSeq += 1;
+      lastUserRawText = cleanText.trim();
+      lastUserSkills = mergedSkills.slice();
+    }
     const { turn, main, body } = newTurn('user', app.userName);
 
     // 宿主注入的引用块（[hana_reference] 等）以前被整段剔掉，桌面看得到的引用手机上完全看不到。
@@ -779,16 +1457,17 @@ export function createChatRenderer({
     }
     if (images.length) body.appendChild(mediaGrid(images));
     if (files.length) body.appendChild(fileChips(files));
-    if (text) {
+    if (mergedSkills.length) body.appendChild(skillChips(mergedSkills));
+    if (cleanText) {
       const bubble = el('div', 'bubble-user');
-      bubble.innerHTML = renderMarkdown(text);
+      bubble.innerHTML = renderMarkdown(cleanText);
       decorateBlocks(bubble);
       body.appendChild(bubble);
     }
-    main.appendChild(turnFoot(ts));
+    main.appendChild(turnFoot(ts, [], 'user'));
 
     // 历史回放（更早页）不能把用户拽到底部；实时消息照旧。
-    if (!getHistoryView().isPrepending()) scrollToBottom(true);
+    if (!isPrepending()) scrollToBottom(true);
     return turn;
   }
 
@@ -842,8 +1521,10 @@ export function createChatRenderer({
     pendingTimer = setTimer(() => {
       pendingTimer = null;
       // 只摘当初那一个：期间可能已经清了又挂了一块新的
-      if (pendingNode === node && node.parentNode) node.parentNode.removeChild(node);
+      const removed = Boolean(pendingNode === node && node.parentNode);
+      if (removed) node.parentNode.removeChild(node);
       if (pendingNode === node) pendingNode = null;
+      if (removed) restoreEmptyHintIfNeeded();
     }, PENDING_TIMEOUT_MS);
   }
 
@@ -854,9 +1535,13 @@ export function createChatRenderer({
    */
   function clearPending() {
     disarmPendingTimer();
+    const wasPinned = scrollPin.isPinned();
     const node = pendingNode;
     pendingNode = null;
-    if (node && node.parentNode) node.parentNode.removeChild(node);
+    const removed = Boolean(node && node.parentNode);
+    if (removed) node.parentNode.removeChild(node);
+    if (removed) restoreEmptyHintIfNeeded();
+    if (removed && !historyPageActive && wasPinned) scrollToBottom();
   }
 
   /**
@@ -872,6 +1557,9 @@ export function createChatRenderer({
     const box = container();
     if (!box) return null;
 
+    if (liveEmptyHint(box) || emptySessionExpected) {
+      clearEmptyHint({ preserveEmptyExpected: true });
+    }
     scrollPin.attach();
     // 插之前量几何：插完 scrollHeight 就变了，再问永远是「不在底部」。
     // 这里要的是「此刻看不看得见底」，不是「用户想不想跟」——后者才用 isPinned()。
@@ -912,10 +1600,20 @@ export function createChatRenderer({
   /* ---- 助手消息 ---- */
 
   function startAssistantTurn() {
+    cancelScheduledStreamRender();
+    resetStreamDomState();
+    liveTurnPrevSegments = [];
+    if (!historyPageActive) {
+      // 真正的新一轮开出来，首屏历史尾部就不再是「尾部」：旧候选立刻作废。
+      // 历史回放（含生成中 prepend 更早页）也会走这里，那不是新 live 轮，不能动候选——
+      // 否则「已有候选 → prepend」会把续流身份的唯一依据抹掉。
+      historyTailCandidate = null;
+      liveMutationSeq += 1;
+    }
     const { turn, main, body } = newTurn('assistant', agentLabel());
     turn.classList.add('streaming');
     // 尾注先挂上，性能数字边跑边补
-    const foot = turnFoot();
+    const foot = turnFoot(undefined, [], 'assistant');
     main.appendChild(foot);
 
     state.turn = turn;
@@ -925,16 +1623,30 @@ export function createChatRenderer({
     state.thinkAt = 0;
     state.textEl = null;
     state.streamingRaw = '';
+    // 嘀咕条属于「这一轮」：上一轮的容器指针绝不能带过来，否则 mood 会写进上一条气泡。
+    // moodEl 在这里清掉之后，由 ensureMoodEl 在本轮正文里重建。
+    state.moodEl = null;
+    state.moodRaw = '';
+    // mood_start / mood_text 可能早于本轮任何正文、思考、工具事件到达（见 ensureMoodEl）。
+    // 那一刻没有落脚点，只能先攒着；本轮开出来的这一刻就是它的落地时机——否则嘀咕条
+    // 永远等不到下一颗 mood 事件，整段内容白攒。回放页里不落地，免得写进历史轮。
+    if (pendingMood && !historyPageActive) setMood(pendingMood, turn);
+    if (!historyPageActive) scrollToBottom();
     return turn;
   }
 
   function addAssistantText(text, turn = state.turn, { append = true } = {}) {
+    // 正文开始就是这一段思考的终点：停花，但摘要与计数照旧保留。
+    if (turn === state.turn && !state.replaying && !historyPageActive) endThinking();
     const body = turn === state.turn && state.turnBody ? state.turnBody : turn.querySelector('.turn-body');
     if (!body) return;
     if (append && turn === state.turn && state.textEl) {
       state.streamingRaw += text;
       scheduleStreamRender();
       return;
+    }
+    if (turn === state.turn && state.textEl && state.streamingRaw) {
+      liveTurnPrevSegments.push(state.streamingRaw);
     }
     freezeThinkLabel();
     const { mood, body: bodyText } = splitMoodBlock(text);
@@ -944,6 +1656,8 @@ export function createChatRenderer({
     decorateBlocks(node);
     body.appendChild(node);
     if (append && turn === state.turn) {
+      cancelScheduledStreamRender();
+      resetStreamDomState();
       state.textEl = node;
       state.streamingRaw = text;
     }
@@ -951,18 +1665,172 @@ export function createChatRenderer({
   }
 
   let renderPending = false;
-  function scheduleStreamRender() {
+  let streamRafId = null;
+  let streamTimer = null;
+  let lastStreamRenderAt = 0;
+  /** @type {any} */
+  let streamTargetEl = null;
+  /** @type {any} */
+  let streamStableEl = null;
+  /** @type {any} */
+  let streamTailEl = null;
+  let streamStableText = '';
+
+  function resetStreamDomState() {
+    streamTargetEl = null;
+    streamStableEl = null;
+    streamTailEl = null;
+    streamStableText = '';
+    lastStreamRenderAt = 0;
+  }
+
+  function cancelScheduledStreamRender() {
+    if (streamTimer != null) {
+      clearTimer(streamTimer);
+      streamTimer = null;
+    }
+    if (streamRafId != null && typeof cancelAnimationFrame === 'function') {
+      cancelAnimationFrame(streamRafId);
+      streamRafId = null;
+    }
+    renderPending = false;
+  }
+
+  /**
+   * 渲染流式正文到 textEl：
+   *  - finalize=true（分段结束/整轮收尾）写入扁平直属子节点并清掉增量包装，与历史回放 DOM 100% 一致；
+   *  - finalize=false（流式进行中）仅增量追加新闭合的稳定块到 .md-stream-stable，只重绘 .md-stream-tail。
+   */
+  function paintStreamingBody(textEl, body, { finalize = false } = {}) {
+    if (!textEl) return;
+    if (finalize) {
+      const canUnwrap = streamTargetEl === textEl
+        && streamStableEl
+        && streamTailEl
+        && streamStableEl.parentNode === textEl
+        && streamTailEl.parentNode === textEl
+        && typeof textEl.insertBefore === 'function';
+      if (canUnwrap) {
+        const { stable, tail } = splitStableMarkdown(body);
+        if (stable.startsWith(streamStableText)) {
+          if (stable.length > streamStableText.length) {
+            const deltaStable = stable.slice(streamStableText.length);
+            const deltaHtml = renderMarkdown(deltaStable);
+            if (deltaHtml) {
+              const holder = el('div');
+              holder.innerHTML = deltaHtml;
+              decorateBlocks(holder);
+              while (holder.firstChild) streamStableEl.appendChild(holder.firstChild);
+            }
+          }
+          if (tail) {
+            streamTailEl.innerHTML = renderMarkdown(tail);
+            decorateBlocks(streamTailEl);
+          } else if (streamTailEl.innerHTML !== '') {
+            streamTailEl.innerHTML = '';
+          }
+          while (streamStableEl.firstChild) {
+            textEl.insertBefore(streamStableEl.firstChild, streamStableEl);
+          }
+          while (streamTailEl.firstChild) {
+            textEl.insertBefore(streamTailEl.firstChild, streamTailEl);
+          }
+          if (typeof streamStableEl.remove === 'function') streamStableEl.remove();
+          else textEl.removeChild?.(streamStableEl);
+          if (typeof streamTailEl.remove === 'function') streamTailEl.remove();
+          else textEl.removeChild?.(streamTailEl);
+          resetStreamDomState();
+          return;
+        }
+      }
+      resetStreamDomState();
+      textEl.innerHTML = renderMarkdown(body);
+      decorateBlocks(textEl);
+      return;
+    }
+    const canIncremental = typeof document !== 'undefined'
+      && typeof document.createElement === 'function'
+      && typeof textEl.appendChild === 'function';
+    if (!canIncremental) {
+      textEl.innerHTML = renderMarkdown(body);
+      decorateBlocks(textEl);
+      return;
+    }
+    const { stable, tail } = splitStableMarkdown(body);
+    if (!stable) {
+      if (streamTargetEl === textEl) resetStreamDomState();
+      textEl.innerHTML = renderMarkdown(body);
+      if (body) decorateBlocks(textEl);
+      return;
+    }
+
+    const canReuse = streamTargetEl === textEl
+      && streamStableEl
+      && streamTailEl
+      && streamStableEl.parentNode === textEl
+      && streamTailEl.parentNode === textEl
+      && stable.startsWith(streamStableText);
+
+    if (!canReuse) {
+      textEl.innerHTML = '';
+      streamTargetEl = textEl;
+      streamStableEl = el('div', 'md-stream-stable');
+      streamTailEl = el('div', 'md-stream-tail');
+      textEl.appendChild(streamStableEl);
+      textEl.appendChild(streamTailEl);
+      streamStableText = '';
+    }
+
+    if (stable.length > streamStableText.length) {
+      const deltaStable = stable.slice(streamStableText.length);
+      const deltaHtml = renderMarkdown(deltaStable);
+      if (deltaHtml) {
+        const holder = el('div');
+        holder.innerHTML = deltaHtml;
+        decorateBlocks(holder);
+        while (holder.firstChild) streamStableEl.appendChild(holder.firstChild);
+      }
+      streamStableText = stable;
+    }
+
+    if (tail) {
+      streamTailEl.innerHTML = renderMarkdown(tail);
+      decorateBlocks(streamTailEl);
+    } else if (streamTailEl.innerHTML !== '') {
+      streamTailEl.innerHTML = '';
+    }
+  }
+
+  function flushStreamRender() {
+    renderPending = false;
+    streamRafId = null;
+    if (!state.textEl) return;
+    lastStreamRenderAt = now();
+    const { mood, body } = splitMoodBlock(state.streamingRaw);
+    if (mood !== null) setMood(mood, state.turn);
+    paintStreamingBody(state.textEl, body, { finalize: false });
+    scrollToBottom();
+  }
+
+  function queueStreamRaf() {
     if (renderPending) return;
     renderPending = true;
-    requestAnimationFrame(() => {
-      renderPending = false;
-      if (!state.textEl) return;
-      const { mood, body } = splitMoodBlock(state.streamingRaw);
-      if (mood !== null) setMood(mood, state.turn);
-      state.textEl.innerHTML = renderMarkdown(body);
-      decorateBlocks(state.textEl);
-      scrollToBottom();
-    });
+    streamRafId = requestAnimationFrame(flushStreamRender);
+  }
+
+  function scheduleStreamRender() {
+    if (renderPending || streamTimer != null) return;
+    const throttle = Math.max(0, Number(streamThrottleMs) || 0);
+    const elapsed = lastStreamRenderAt > 0 ? now() - lastStreamRenderAt : throttle;
+    if (throttle > 0 && elapsed >= 0 && elapsed < throttle) {
+      streamTimer = setTimer(() => {
+        streamTimer = null;
+        if (!state.textEl) return;
+        queueStreamRaf();
+      }, throttle - elapsed);
+      return;
+    }
+    queueStreamRaf();
   }
 
   /* ---- 折叠条：思考与工具调用并成一行，点开才看详情 ---- */
@@ -993,8 +1861,80 @@ export function createChatRenderer({
   function setClass(node, name, on) {
     const cl = node && node.classList;
     if (!cl) return;
-    if (on) { if (typeof cl.add === 'function') cl.add(name); }
-    else if (typeof cl.remove === 'function') cl.remove(name);
+    if (on) {
+      if (typeof cl.contains === 'function' && cl.contains(name)) return;
+      if (typeof cl.add === 'function') cl.add(name);
+    } else if (typeof cl.remove === 'function') {
+      if (typeof cl.contains === 'function' && !cl.contains(name)) return;
+      cl.remove(name);
+    }
+  }
+
+  /** 找到包含当前元信息条的 .turn-body 容器（沿着父链找，不依赖 Element.closest）。 */
+  function turnBodyOf(node) {
+    let cur = node;
+    while (cur) {
+      if (cur.classList && typeof cur.classList.contains === 'function' && cur.classList.contains('turn-body')) {
+        return cur;
+      }
+      cur = cur.parentNode;
+    }
+    return null;
+  }
+
+  /**
+   * 思考摘要（.turn-meta）与内心嘀咕（.mood-strip）共享的顶部横条。
+   * 放在 .turn-body 最前面：流式先到 mood_start 与历史重放 [mood] 块保持同一顺序，
+   * 两者都隐藏或未建出时整条置 hidden，普通短回复顶部不留多余空白。
+   */
+  function ensureMetaRow(body) {
+    if (!body) return null;
+    let row = typeof body.querySelector === 'function' ? body.querySelector('.turn-meta-row') : null;
+    if (!row) {
+      row = el('div', 'turn-meta-row');
+      row.hidden = true;
+      if (typeof body.insertBefore === 'function') {
+        body.insertBefore(row, body.firstChild || null);
+      } else if (typeof body.appendChild === 'function') {
+        body.appendChild(row);
+      }
+    }
+    return row;
+  }
+
+  /**
+   * 同步 .turn-body / .turn-meta-row / .turn-meta / .mood-strip 上的紧凑修饰类与显隐。
+   * 没有可见内容时收起整条；仅思考无工具时双方都走紧凑胶囊，有工具时自动让位。
+   */
+  function syncTurnMetaRow(body) {
+    if (!body || typeof body.querySelector !== 'function') return;
+    const row = body.querySelector('.turn-meta-row');
+    const meta = body.querySelector('.turn-meta');
+    const mood = body.querySelector('.mood-strip');
+    const hasMeta = Boolean(meta && !meta.hidden);
+    const hasMood = Boolean(mood && !mood.hidden);
+    const hasOps = Boolean(hasMeta && toolCount(meta) > 0);
+    const hasBoth = hasMeta && hasMood;
+
+    setClass(body, 'has-turn-meta', hasMeta || hasMood);
+    setClass(body, 'has-mood', hasMood);
+
+    if (row) {
+      row.hidden = !(hasMeta || hasMood);
+      setClass(row, 'has-meta', hasMeta);
+      setClass(row, 'has-mood', hasMood);
+      setClass(row, 'has-pair', hasBoth);
+      setClass(row, 'has-ops', hasOps);
+    }
+    if (meta) {
+      setClass(meta, 'has-ops', hasOps);
+      setClass(meta, 'is-compact', hasMeta && !hasOps);
+      setClass(meta, 'has-mood-sibling', hasBoth);
+    }
+    if (mood) {
+      setClass(mood, 'is-compact', hasMood);
+      setClass(mood, 'has-meta-sibling', hasBoth);
+    }
   }
 
   function applyMetaMode(d) {
@@ -1036,6 +1976,7 @@ export function createChatRenderer({
     if (live && state.turnMeta) return state.turnMeta;
     const body = live && state.turnBody ? state.turnBody : turn.querySelector('.turn-body');
     if (!body) return null;
+    const row = ensureMetaRow(body);
     let d = body.querySelector('.turn-meta');
     if (!d) {
       d = document.createElement('details');
@@ -1043,25 +1984,211 @@ export function createChatRenderer({
       d.hidden = true;
       d.appendChild(document.createElement('summary'));
       d.appendChild(el('div', 'meta-body'));
-      body.insertBefore(d, body.firstChild);
+      if (row && typeof row.insertBefore === 'function') {
+        row.insertBefore(d, row.firstChild || null);
+      } else {
+        (row || body).appendChild(d);
+      }
     }
     bindMetaToggle(d);
     // 沉静默认收着（CSS 只露最后一条操作）；经典一进来就是展开的逐条样式。
     applyMetaMode(d);
+    syncTurnMetaRow(body);
     if (live) state.turnMeta = d;
     return d;
+  }
+
+  /**
+   * 只在实时轮上启动思考花。历史回放（页边界或 replaying）一律不启动。
+   *
+   * 持久连接的回放（event-router 的 stream_resume）不是 historyPageActive，
+   * 所以路由层还会用 { animate: false } 显式压掉；这里保留自己的判据，
+   * 让直接 renderEntry / 页内回放也不会误开花。
+   *
+   * @param {{animate?: boolean}} [options]
+   * @returns {boolean} 是否真的启动了播放器
+   */
+  function startThinking({ animate = true } = {}) {
+    if (!animate) return false;
+    if (!state.turn || state.replaying || historyPageActive) return false;
+    const d = ensureMeta(state.turn);
+    const summaryEl = d && d.querySelector('summary');
+    if (!summaryEl) return false;
+    thinkingLive = true;
+    bloom.mount(summaryEl);
+    // thinking_start 可能比第一个 delta 早好几秒：摘要行不能一直 hidden，否则
+    // 用户在最需要反馈的萌芽段看不到花。这里只放临时文案，不增加 _thinkCount。
+    showThinkingPlaceholder(d);
+    return true;
+  }
+
+  /** 统计摘要内真实非空的思考块数量（与展开区实际可见的 .meta-think 严格对齐）。 */
+  function validThinkCount(d) {
+    if (!d) return 0;
+    if (typeof d.querySelectorAll !== 'function') return countOf(d._thinkCount);
+    const blocks = Array.from(d.querySelectorAll('.meta-think'));
+    let nonEmpty = 0;
+    for (const block of blocks) {
+      if (String(block?.textContent || '').trim()) nonEmpty += 1;
+    }
+    return nonEmpty;
+  }
+
+  /** 这一行是否已经有真实过程内容（思考或工具）。 */
+  function hasMetaContent(d) {
+    if (!d) return false;
+    if (viewMode === 'classic') return Boolean(d._think) || validThinkCount(d) > 0 || Boolean(d._tools && d._tools.size);
+    return validThinkCount(d) > 0 || toolCount(d) > 0;
+  }
+
+  /**
+   * 只收到 thinking_start、尚无 delta 时，让摘要行以「正在思考」露面。
+   * 不写 _thinkCount / _thinkOpen / _think，endThinking 时若无真实内容就原样隐藏。
+   */
+  function showThinkingPlaceholder(d) {
+    if (!d || hasMetaContent(d)) return;
+    const summaryEl = d.querySelector('summary');
+    if (!summaryEl) return;
+    placeholderMeta = d;
+    d.hidden = false;
+    if (viewMode === 'serene') {
+      const { labelEl, countsEl } = ensureSereneSummary(summaryEl);
+      if (labelEl) {
+        labelEl.textContent = THINKING_PLACEHOLDER_TEXT;
+        labelEl.hidden = false;
+      }
+      if (countsEl) countsEl.textContent = '';
+    } else {
+      summaryEl.textContent = THINKING_PLACEHOLDER_TEXT;
+    }
+    if (thinkingLive) bloom.mount(summaryEl);
+    syncTurnMetaRow(turnBodyOf(d));
+    if (!historyPageActive) scrollToBottom();
+  }
+
+  /**
+   * 沉静摘要的两个子节点：左边「当前步骤」、右边「累计计数」。
+   *
+   * 幂等：已经有就原样复用（重画不能复制节点，也不能把像素花赶走）。
+   * 缺了才建——建之前先把经典模式的纯文本 / 占位文案清掉，否则两套文案会叠在一起。
+   *
+   * @param {any} summaryEl
+   * @returns {{labelEl: any, countsEl: any}}
+   */
+  function ensureSereneSummary(summaryEl) {
+    if (!summaryEl) return { labelEl: null, countsEl: null };
+    let labelEl = summaryEl.querySelector('.meta-summary-label');
+    let countsEl = summaryEl.querySelector('.meta-summary-counts');
+    if (!labelEl || !countsEl) {
+      summaryEl.textContent = '';
+      if (!labelEl) {
+        labelEl = el('span', 'meta-summary-label');
+        summaryEl.appendChild(labelEl);
+      }
+      if (!countsEl) {
+        countsEl = el('span', 'meta-summary-counts');
+        summaryEl.appendChild(countsEl);
+      }
+    }
+    return { labelEl, countsEl };
+  }
+
+  /**
+   * 活跃轮的「当前步骤」：只看这一个 meta 里最后一个真实过程块。
+   *
+   * 最后一块是思考 → 「思考了一阵」；是工具 → 直接用该行已有的 `.op-verb` 人话动词
+   * （不重复工具名、不塞原始参数）。没有真实内容就返回空。
+   *
+   * 只查本 meta，不扫整份 transcript：已经结束的轮不需要步骤文案，并行/插话都不会串。
+   *
+   * @param {any} d 本轮的 .turn-meta
+   * @returns {string}
+   */
+  function lastProcessLabel(d) {
+    const body = d && typeof d.querySelector === 'function' ? d.querySelector('.meta-body') : null;
+    const kids = body && body.children ? Array.from(body.children) : [];
+    for (let i = kids.length - 1; i >= 0; i -= 1) {
+      const node = kids[i];
+      if (!node || !node.classList) continue;
+      if (node.classList.contains('meta-think')) {
+        if (String(node.textContent || '').trim()) return SERENE_THINKING_LABEL;
+        continue;
+      }
+      if (node.classList.contains('meta-tool')) {
+        const verb = node.querySelector('.op-verb');
+        const text = verb ? String(verb.textContent || '').trim() : '';
+        if (text) return text;
+      }
+    }
+    return '';
+  }
+
+  /** 停掉思考花（幂等）。真实摘要与计数不动；只有临时占位行会被收回。 */
+  function endThinking() {
+    const d = placeholderMeta;
+    placeholderMeta = null;
+    thinkingLive = false;
+    bloom.stop();
+    // 结束仍没有真实内容：把临时行收回去，不留下空摘要；有内容时 paintMeta 已经接管。
+    if (d && !hasMetaContent(d)) {
+      const summaryEl = d.querySelector('summary');
+      if (summaryEl) {
+        if (viewMode === 'serene') {
+          const { labelEl, countsEl } = ensureSereneSummary(summaryEl);
+          if (labelEl) {
+            labelEl.textContent = '';
+            labelEl.hidden = true;
+          }
+          if (countsEl) countsEl.textContent = '';
+        } else {
+          summaryEl.textContent = '';
+        }
+      }
+      d.hidden = true;
+      syncTurnMetaRow(turnBodyOf(d));
+    }
+  }
+
+  /** 摘要每次都是 textContent = '...'，会把图标一起清掉；还在思考时才把它复挂回去。 */
+  function paintThinkingIcon(d, summaryEl) {
+    if (!thinkingLive || !summaryEl) return;
+    if (d !== state.turnMeta || state.replaying || historyPageActive) return;
+    bloom.mount(summaryEl);
   }
 
   /**
    * 把这一轮的摘要画到那一行上。
    *
    * classic：思考时长 + 工具名×次数，与加沉静视图之前逐字一致；
-   * serene：只报数（交给注入的 formatSereneSummary），不出现工具名。
+   * serene：一行两段——活跃轮的「当前步骤」label + 原 formatter 的累计计数 counts，
+   *   不出现工具名，也不动计数来源。
    * 两种模式都遵守同一条：本轮没有任何过程内容时整行隐藏。
    */
   function paintMeta(d) {
     if (!d) return;
     const summaryEl = d.querySelector('summary');
+
+    // 只有 thinking_start、还没有任何 delta：保持临时「正在思考」，不能因为重绘又藏起来。
+    if (placeholderMeta === d) {
+      if (hasMetaContent(d)) placeholderMeta = null;
+      else {
+        d.hidden = false;
+        if (summaryEl) {
+          if (viewMode === 'serene') {
+            const { labelEl, countsEl } = ensureSereneSummary(summaryEl);
+            if (labelEl) {
+              labelEl.textContent = THINKING_PLACEHOLDER_TEXT;
+              labelEl.hidden = false;
+            }
+            if (countsEl) countsEl.textContent = '';
+          } else {
+            summaryEl.textContent = THINKING_PLACEHOLDER_TEXT;
+          }
+        }
+        paintThinkingIcon(d, summaryEl);
+        return;
+      }
+    }
 
     if (viewMode === 'classic') {
       const parts = [];
@@ -1074,23 +2201,30 @@ export function createChatRenderer({
       }
       if (summaryEl) summaryEl.textContent = parts.join(' · ');
       d.hidden = parts.length === 0;
+      paintThinkingIcon(d, summaryEl);
       return;
     }
 
-    const thinkingCount = countOf(d._thinkCount);
+    const thinkingCount = validThinkCount(d);
     const opCount = toolCount(d);
     const failedCount = countOf(d._failed);
     const turn = turnOfMeta(d);
-    const text = summaryOf({
-      thinkingCount,
-      opCount,
-      failedCount,
-      // 是否还在流式：以这一轮自己的 .streaming 为准，不看全局游标
-      streaming: Boolean(turn && turn.classList.contains('streaming')),
-    });
-    if (summaryEl) summaryEl.textContent = text;
+    // 是否还在流式：以这一轮自己的 .streaming 为准，不看全局游标
+    const streaming = Boolean(turn && turn.classList.contains('streaming'));
+    // 计数文案仍然只来自注入的 formatter（含失败数与「正在进行」），一个字节都不改。
+    const text = summaryOf({ thinkingCount, opCount, failedCount, streaming });
+    const { labelEl, countsEl } = ensureSereneSummary(summaryEl);
+    // 步骤文案只属于活跃轮：已完成/历史轮只留累计数字。
+    const label = streaming ? lastProcessLabel(d) : '';
+    if (labelEl) {
+      labelEl.textContent = label;
+      labelEl.hidden = !label;
+    }
+    if (countsEl) countsEl.textContent = text;
     d.hidden = thinkingCount === 0 && opCount === 0;
     markLastTool(d);
+    paintThinkingIcon(d, summaryEl);
+    syncTurnMetaRow(turnBodyOf(d));
   }
 
   /**
@@ -1115,46 +2249,97 @@ export function createChatRenderer({
    */
   function endSegment() {
     if (!state.turn) return;
+    if (state.textEl && (renderPending || streamTimer != null || streamTargetEl === state.textEl)) {
+      cancelScheduledStreamRender();
+      const { mood, body } = splitMoodBlock(state.streamingRaw);
+      if (mood !== null) setMood(mood, state.turn);
+      paintStreamingBody(state.textEl, body, { finalize: true });
+    } else {
+      cancelScheduledStreamRender();
+      resetStreamDomState();
+    }
+    // 一段流结束也只是停花：整轮还开着，后续工具/正文照旧写进同一轮。
+    endThinking();
     freezeThinkLabel();
+    if (state.turnMeta) {
+      state.turnMeta._thinkOpen = false;
+      state.turnMeta._activeThinkEl = null;
+    }
     paintMeta(state.turnMeta);
   }
 
   /**
-   * 插话：用户中途插进来的那句，当场画在正文里。
+   * 插话：用户中途插进来的那句（可带图片/文件），当场画在正文里。
    *
    * 不能直接用 appendUser：它开头就 resetTurnState，会把正在跑的这一轮拆成两段。
    * 做法是把当前这一段收尾（摘掉 streaming、定住思考时长），再把用户气泡接在它下面；
    * 后面若还有内容，路由层看到 state.turn 为空会另起一段（.cont），仍属于同一轮。
+   *
+   * @param {string} text
+   * @param {Array<any>|number} [imagesOrTs]
+   * @param {Array<any>} [files]
+   * @param {number} [ts]
+   * @param {Array<string>} [skills]
    */
-  function appendInterjection(text, ts = Date.now()) {
-    const content = String(text ?? '').trim();
-    if (!content) return null;
+  function appendInterjection(text, imagesOrTs = [], files = [], ts = Date.now(), skills = []) {
+    const images = Array.isArray(imagesOrTs) ? imagesOrTs : [];
+    const fileList = Array.isArray(files) ? files : [];
+    const stamp = typeof imagesOrTs === 'number' ? imagesOrTs : ts;
+    const rawStr = String(text ?? '');
+    const extracted = extractUseSkills(rawStr);
+    const content = (extracted.skills.length ? extracted.text : rawStr).trim();
+    const mergedSkills = mergeSkillNames(skills, extracted.skills);
+    if (!content && !images.length && !fileList.length && !mergedSkills.length) return null;
     if (state.turn) finishTurn(Date.now());
+    if (!historyPageActive) {
+      // 真实的插话是人真的又插了一句：插话之前的尾部不再是「当前对话的尾巴」，
+      // 旧候选必须作废。否则后续同身份的续流会接回插话之前那条过期轮。
+      historyTailCandidate = null;
+      liveMutationSeq += 1;
+      lastUserRawText = content;
+      lastUserSkills = mergedSkills.slice();
+    }
     const built = newTurn('user', app.userName);
-    const bubble = el('div', 'bubble-user');
-    bubble.innerHTML = renderMarkdown(content);
-    decorateBlocks(bubble);
-    built.body.appendChild(bubble);
-    built.main.appendChild(turnFoot(ts));
+    if (images.length) built.body.appendChild(mediaGrid(images));
+    if (fileList.length) built.body.appendChild(fileChips(fileList));
+    if (mergedSkills.length) built.body.appendChild(skillChips(mergedSkills));
+    if (content) {
+      const bubble = el('div', 'bubble-user');
+      bubble.innerHTML = renderMarkdown(content);
+      decorateBlocks(bubble);
+      built.body.appendChild(bubble);
+    }
+    built.main.appendChild(turnFoot(stamp, [], 'user'));
     scrollToBottom(true);
     return built.turn;
   }
 
-  function addThinking(text, turn = state.turn) {
+  function addThinking(text, turn = state.turn, { animate = true } = {}) {
+    const rawText = typeof text === 'string' ? text : String(text ?? '');
+    if (!rawText) return;
     if (!turn) return;
     const d = ensureMeta(turn);
     if (!d) return;
+    // 纯空白思考片段在未进入思考段时不计数、不建空块，避免虚报「n 次思考」
+    if (!d._thinkOpen && !rawText.trim()) return;
+    // 只有实时轮的思考才开花；首段 delta 没有 thinking_start 时也在这里兜底。
+    // 回放（页内或 stream_resume）只保留文本与计数，不启动视觉播放。
+    if (animate && turn === state.turn && !state.replaying && !historyPageActive && !thinkingLive) {
+      startThinking();
+    }
     if (turn === state.turn && !state.replaying && !state.thinkAt) state.thinkAt = performance.now();
 
-    let pre = d.querySelector('.meta-think');
-    if (!pre) {
+    const metaBody = d.querySelector('.meta-body');
+    let pre = d._thinkOpen ? d._activeThinkEl : null;
+    if (!pre || (metaBody && pre.parentNode !== metaBody)) {
       pre = el('div', 'meta-think');
-      d.querySelector('.meta-body').appendChild(pre);
+      if (metaBody) metaBody.appendChild(pre);
+      d._activeThinkEl = pre;
     }
-    pre.textContent += text;
+    pre.textContent += rawText;
 
-    // 思考按「段」计数：thinking_delta 是逐块推的，同一个持续段里每个 delta 都调一次
-    // 这里，按调用次数累加会数成几十上百次。只有上一件事不是思考时才算新的一段。
+    // 思考按「段」计数：同一持续段内的增量 delta 写入当前思考块；经过工具或正文隔断后新开下一块，
+    // 展开时每段思考各自独立展示在对应操作时间序位置。
     if (!d._thinkOpen) {
       d._thinkCount = countOf(d._thinkCount) + 1;
       d._thinkOpen = true;
@@ -1176,6 +2361,7 @@ export function createChatRenderer({
     if (!d) return;
     // 正文来了就是这一段思考的终点，后面再有思考算新的一段。
     d._thinkOpen = false;
+    d._activeThinkEl = null;
     if (!state.thinkAt) return;
     // 累加而不是覆盖：经典视图报的是这一轮的总思考时长
     d._thinkTotal = (d._thinkTotal || 0) + (performance.now() - state.thinkAt) / 1000;
@@ -1207,12 +2393,15 @@ export function createChatRenderer({
    */
   function addTool(name, turn = state.turn, toolState = '运行中', toolCallId = null, args = null) {
     if (!turn) return null;
+    // 工具开始同样收口思考花；只影响装饰，_thinkOpen / 计数 / 工具行语义不变。
+    if (turn === state.turn && !state.replaying && !historyPageActive) endThinking();
     const d = ensureMeta(turn);
     if (!d) return null;
     if (!d._tools) d._tools = new Map();
     d._tools.set(name, (d._tools.get(name) || 0) + 1);
     // 工具调用把上一段思考收尾：之后再有思考就算新的一段。
     d._thinkOpen = false;
+    d._activeThinkEl = null;
 
     const op = describeToolOp(name, args);
     // 历史回放直接传「完成」：这一行天生就是收尾态，动词也得用完成式。
@@ -1298,27 +2487,62 @@ export function createChatRenderer({
   }
 
   function finishTurn(ts = Date.now()) {
+    cancelScheduledStreamRender();
+    endThinking();
     if (state.turn) {
+      const finishedTurn = state.turn;
       freezeThinkLabel();
-      state.turn.classList.remove('streaming');
-      // 流式标记已摘掉：重画一次摘要，沉静视图的「正在进行」要跟着消失。
-      paintMeta(state.turnMeta);
+      let finalBody = '';
       if (state.textEl) {
         const { mood, body } = splitMoodBlock(state.streamingRaw);
-        if (mood !== null) setMood(mood, state.turn);
-        state.textEl.innerHTML = renderMarkdown(body);
-        decorateBlocks(state.textEl);
+        if (mood !== null) setMood(mood, finishedTurn);
+        paintStreamingBody(state.textEl, body, { finalize: true });
+        finalBody = body;
       }
       const foot = state.turnFootEl;
       if (foot) {
         const t = foot.querySelector('.foot-time');
         if (t) t.textContent = clockText(ts);
       } else {
-        const main = state.turn.querySelector('.turn-main');
-        if (main) main.appendChild(turnFoot(ts));
+        const main = finishedTurn.querySelector('.turn-main');
+        if (main) main.appendChild(turnFoot(ts, [], 'assistant'));
+      }
+      finishedTurn.classList.remove('streaming');
+      // 流式标记已摘掉：重画一次摘要，沉静视图的「正在进行」要跟着消失。
+      paintMeta(state.turnMeta);
+      if (!historyPageActive) {
+        // 补一拍非强制贴底：收尾正文或时间脚新撑出高度且用户仍贴底时立刻跟住，不拖拽翻历史的人。
+        scrollToBottom();
+        const segTexts = liveTurnPrevSegments
+          .map((seg) => splitMoodBlock(seg).body)
+          .filter(Boolean);
+        if (finalBody) segTexts.push(finalBody);
+        const fullText = segTexts.join('');
+        const hasCard = Boolean(
+          finishedTurn.querySelector?.('.card-controller-wrapper')
+          || finishedTurn.querySelector?.('.card-frame'),
+        );
+        const fileCount = finishedTurn.querySelectorAll?.('.file-card')?.length || 0;
+        let imageCount = 0;
+        for (const grid of Array.from(finishedTurn.querySelectorAll?.('.media-grid') || [])) {
+          imageCount += grid.querySelectorAll?.('img')?.length || 0;
+        }
+        const subagentCount = (finishedTurn.querySelectorAll?.('.subagent-card')?.length || 0)
+          + (finishedTurn.querySelectorAll?.('.subagent-pill')?.length || 0);
+        lastFinishedTurn = {
+          text: fullText,
+          prevUserText: lastUserRawText,
+          prevUserSkills: lastUserSkills.slice(),
+          hasCard,
+          fileCount,
+          imageCount,
+          subagentCount,
+          at: Date.now(),
+        };
+        liveMutationSeq += 1;
       }
     }
-    resetTurnState();
+    resetTurnState({ keepFinishedSnapshot: true });
     onBusyChange(false);
   }
 
@@ -1330,6 +2554,11 @@ export function createChatRenderer({
    * 不清就会永久停在「正在进行」。
    */
   function endStaleStreamingTurns() {
+    // 权威空闲 = 这一轮已经跑完（或从来没有在本地活着）：首屏历史尾部不能再被续流认领。
+    historyTailCandidate = null;
+    historyPageTail = null;
+    // 「宿主说已经空闲」也意味着上一轮的花没有继续转的理由（尤其没有活动轮可收尾时）。
+    endThinking();
     const box = container();
     if (!box) return;
     for (const turn of Array.from(box.querySelectorAll('.streaming'))) {
@@ -1339,16 +2568,28 @@ export function createChatRenderer({
     }
   }
 
-  function resetTurnState() {
+  function resetTurnState({ keepFinishedSnapshot = false } = {}) {
     // 轮次重置：回放里的「连续 assistant 合并」也到此为止。
     replayTurn = null;
     clearLiveTurn();
+    // 攒着还没落地的嘀咕属于上一轮（切会话 / 清屏 / 收尾），不能带到下一轮。
+    pendingMood = '';
     // 历史页回放里的 user 条目也会走到这里：这时只能结束合并、不能收占位块、不能报 busy。
     // 否则生成中 prepend 一页就会把「正在生成」误报成「空闲」，发送键变回来、
     // open/重载的 busy 保护也一起失效。
     if (historyPageActive) return;
+    // 真正的整轮重置（切会话 / 收尾 / 回列表）：首屏历史尾部的候选一并作废。
+    historyTailCandidate = null;
+    historyPageTail = null;
+    if (!keepFinishedSnapshot) lastFinishedTurn = null;
+    pageBody = null;
+    pageAssistantBody = null;
+    // 只有真正的整轮重置才收思考花；历史页回放不算（preserveLiveTurn 时实时轮还在跑）。
+    endThinking();
     // 真正的一轮重置（切会话 / 退出登录 / 回列表）：暂存里如果还握着上一份实时轮，一并丢掉
     stashedLiveTurn = null;
+    // 真正整轮重置（切会话 / 退出登录 / 回列表）放弃“刚才是空会话”的恢复期待，避免 clearPending 把空提示挂到新/离屏会话上。
+    emptySessionExpected = false;
     // 一轮结束/重置也意味着「不用再等了」。这一步还顺带盖住了所有无事件可接的
     // 切会话路径（conversation-controller 的 openSession / backToList 都会调这里），
     // 不会把上一个会话的占位块带到下一个会话。
@@ -1358,41 +2599,67 @@ export function createChatRenderer({
 
   /* ---- MOOD ---- */
 
+  /**
+   * 嘀咕条的落脚点。
+   *
+   * turn 为空（本轮还没开出来）时**没有落脚点**：既不能把 live 判成真（那会让下面回退到
+   * 消息区根节点，条子跑到所有气泡外面），也不能拿 container() 去找既有条——
+   * 那会把上一轮气泡里的 .mood-strip 搜出来，本轮的嘀咕直接写进上一条回复。
+   * 这里返回 null，由 setMood 先攒着，等 startAssistantTurn 开轮之后再落地。
+   */
   function ensureMoodEl(turn = state.turn) {
-    const live = turn === state.turn;
+    const live = Boolean(turn) && turn === state.turn;
     if (live && state.moodEl) return state.moodEl;
-    const host = (live && state.turnBody ? state.turnBody : turn?.querySelector('.turn-body')) || container();
+    // 落点只认本轮正文（或调用方指定的那一轮正文）：没有就不建，绝不回退到消息区根节点。
+    const host = live ? state.turnBody : turn?.querySelector('.turn-body');
+    if (!host) return null;
     let d = host.querySelector('.mood-strip');
     if (d) {
+      syncTurnMetaRow(host);
       if (live) state.moodEl = d;
       return d;
     }
+    const row = ensureMetaRow(host);
     d = document.createElement('details');
     d.className = 'mood-strip';
     const s = document.createElement('summary');
     s.textContent = '心里的嘀咕';
     d.appendChild(s);
     d.appendChild(el('div', 'mood-body'));
-    host.appendChild(d);
+    (row || host).appendChild(d);
+    syncTurnMetaRow(host);
     if (live) { state.moodEl = d; state.moodRaw = ''; }
     return d;
   }
 
-  /** 写入 mood 内容。两条来源（服务端 mood 事件 / 正文里的块）取更完整的那个。 */
+  /**
+   * 写入 mood 内容。两条来源（服务端 mood 事件 / 正文里的块）取更完整的那个。
+   *
+   * 还没有落脚点时（本轮 turn 未开）先攒进 pendingMood：mood 早到是常态，
+   * 丢掉就等于「这一轮的嘀咕整段看不见」。
+   */
   function setMood(text, turn = state.turn) {
     const inner = cleanMoodText(text);
     if (!inner) return;
     const d = ensureMoodEl(turn);
+    if (!d) {
+      if (inner.length >= pendingMood.length) pendingMood = inner;
+      return;
+    }
     const box = d.querySelector('.mood-body');
     if (!box) return;
+    // 攒下的那份可能比这次到的更完整（先到的整段 vs 后到的片段），取长的那个。
+    const wanted = pendingMood.length > inner.length ? pendingMood : inner;
     const prev = turn === state.turn ? state.moodRaw : box.textContent;
-    if (prev && inner.length < prev.length) return;
-    box.textContent = inner;
-    if (turn === state.turn) state.moodRaw = inner;
+    if (prev && wanted.length < prev.length) { pendingMood = ''; return; }
+    box.textContent = wanted;
+    if (turn === state.turn) state.moodRaw = wanted;
+    pendingMood = '';
   }
 
   function appendMood(text) {
-    setMood(`${state.moodRaw}${text}`);
+    // 还没落地时：（state.moodRaw 还是空）续写要接在攒下的那段后面，否则每段都会互相覆盖。
+    setMood(`${state.moodRaw || pendingMood}${text}`);
     scrollToBottom();
   }
 
@@ -1461,7 +2728,11 @@ export function createChatRenderer({
    */
   function appendFileCards(files, host = null) {
     const drew = drawFileCards(files, host || state.turnBody || lastAssistantBody());
-    if (drew && !getHistoryView().isPrepending()) scrollToBottom(true);
+    if (drew) {
+      if (!historyPageActive) liveMutationSeq += 1;
+      clearEmptyHint();
+      if (!isPrepending()) scrollToBottom(true);
+    }
     return drew;
   }
 
@@ -1475,14 +2746,17 @@ export function createChatRenderer({
   function appendHistoryFileCards(files) {
     if (pageBody) {
       const drew = drawFileCards(files, pageBody);
-      if (drew && !getHistoryView().isPrepending()) scrollToBottom(true);
+      if (drew) {
+        clearEmptyHint();
+        if (!isPrepending()) scrollToBottom(true);
+      }
       return drew;
     }
     const box = el('div', 'turn-body history-file-cards');
     if (!drawFileCards(files, box)) return false;
     // 走 historyView.append：prepend 时插在锚点前，位置就是本页该在的位置。
-    getHistoryView().append(box);
-    if (!getHistoryView().isPrepending()) scrollToBottom(true);
+    appendNode(box);
+    if (!isPrepending()) scrollToBottom(true);
     return true;
   }
 
@@ -1493,8 +2767,10 @@ export function createChatRenderer({
       agentId: app.session?.agentId || null,
     };
     const cardNode = cardController.render(ev, sessionSnapshot, { sessionFiles });
-    getHistoryView().append(cardNode);
-    if (!getHistoryView().isPrepending()) scrollToBottom(true);
+    appendNode(cardNode);
+    if (!historyPageActive) liveMutationSeq += 1;
+    bottomSettler.observe(cardNode);
+    if (!isPrepending()) scrollToBottom(true);
   }
 
 
@@ -1541,11 +2817,16 @@ export function createChatRenderer({
     container,
     nearBottom,
     scrollToBottom,
+    armInitialBottomSettle: () => bottomSettler.arm(),
+    disarmInitialBottomSettle: () => bottomSettler.disarm(),
+    noteCardLayout: (node) => bottomSettler.notifyLayoutGrowth(node),
     clockText,
     // 用户 / 系统
     appendUser,
     appendInterjection,
     appendSystem,
+    showEmptyHint,
+    clearEmptyHint,
     // 占位块（E4：点发送到模型出字之间的「正在思考」）
     showPending,
     clearPending,
@@ -1574,6 +2855,10 @@ export function createChatRenderer({
     // 一页历史的回放边界（见 beginHistoryPage / endHistoryPage）
     beginHistoryPage,
     endHistoryPage,
+    // 按权威续流身份把首屏历史尾部恢复成活动轮（见 resumeHistoryTail）
+    resumeHistoryTail,
+    // 读取历史轮的可靠分支/子对话 target（见 getForkTarget）
+    getForkTarget,
     // 尾注数字
     clearStats,
     paintFootStats,
@@ -1585,17 +2870,31 @@ export function createChatRenderer({
     // 事件路由 / 会话控制 / 输入区从这里读和写，不再直接碰 state 的内部字段。
     // 只加不改——上面那些方法的签名与语义都没动。
     hasTurn: () => Boolean(state.turn),
+    /** 若当前没有活动助手轮则新开一轮，返回其 `.turn-body`；专供早到的实时旁路块（subagent）落脚。 */
+    ensureAssistantBody: () => {
+      if (!state.turn) startAssistantTurn();
+      return state.turnBody;
+    },
     paintCurrentMeta: () => (state.turnMeta ? paintMeta(state.turnMeta) : undefined),
+    // 实时思考花：router 只在 thinking_start / thinking_end 传递；正文、工具、段结束与 reset
+    // 由渲染器自己收口。历史回放不会启动（replayDepth 回放由路由显式传 animate:false）。
+    startThinking,
+    endThinking,
     noteChars: (n) => {
       state.charCount += Number(n) || 0;
     },
     currentStreamingRaw: () => state.streamingRaw,
+    isPinned: () => scrollPin.isPinned(),
+    liveMutationSeq: () => liveMutationSeq,
+    lastFinishedTurnSnapshot: () => lastFinishedTurn,
+    clearFinishedTurnSnapshot: () => { lastFinishedTurn = null; },
     noteSendStart: () => {
       state.turnStart = performance.now();
     },
     clearMood: () => {
       state.moodEl = null;
       state.moodRaw = '';
+      pendingMood = '';
     },
     // 调试/测试常用的两个
     mediaGrid,

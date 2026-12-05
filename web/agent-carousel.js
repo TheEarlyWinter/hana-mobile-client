@@ -21,6 +21,8 @@
  * （bugs_regression 有一条 DOM XSS 用例盯着 hero 头像这条路径）。
  */
 
+import { formatModelDisplayName } from './model-picker.js';
+
 /** 滑轨里一个 Agent 的展示名：app 里两处（pill 与 hero 兜底）都用这套。 */
 function pillNameOf(agent) {
   return agent.name || agent.agentName || '助手';
@@ -68,6 +70,11 @@ export function createAgentCarousel({
 
   /* 建出来的 pill：[{ agent, pill, onClick }]。切 active 只遍历它，不重建、不查询。 */
   let entries = [];
+  let observedBox = null;
+  let scrollCleanup = null;
+  let resizeCleanup = null;
+  let resizeObserver = null;
+  let overflowRaf = 0;
 
   /*
    * hero 的三份输入（当前 Agent / 主 Agent 名 / 工作区名）。
@@ -75,6 +82,92 @@ export function createAgentCarousel({
    * 记住是为了「updateHeroCompanion() 无参调用」这类补画入口不必再传一遍。
    */
   const hero = { currentAgent: null, agentName: '', homeFolder: '' };
+
+  function setOverflowClasses(box, left, right) {
+    const targets = [box, box?.parentNode].filter((n) => n && n.classList && typeof n.classList.toggle === 'function');
+    for (const target of targets) {
+      target.classList.toggle('has-overflow-left', Boolean(left));
+      target.classList.toggle('has-overflow-right', Boolean(right));
+    }
+  }
+
+  function syncOverflow(box = getElement('agentCarousel')) {
+    if (!box) return;
+    const clientW = Number(box.clientWidth) || 0;
+    const scrollW = Number(box.scrollWidth) || 0;
+    if (!(clientW > 0) || !(scrollW > 0)) {
+      setOverflowClasses(box, false, false);
+      return;
+    }
+    const scrollLeft = Number(box.scrollLeft) || 0;
+    const hasLeft = scrollLeft > 4;
+    const hasRight = (scrollW - clientW - scrollLeft) > 4;
+    setOverflowClasses(box, hasLeft, hasRight);
+  }
+
+  function cancelOverflowRaf() {
+    if (!overflowRaf) return;
+    if (typeof cancelAnimationFrame === 'function') cancelAnimationFrame(overflowRaf);
+    overflowRaf = 0;
+  }
+
+  function scheduleOverflowSync() {
+    syncOverflow();
+    cancelOverflowRaf();
+    if (typeof requestAnimationFrame === 'function') {
+      overflowRaf = requestAnimationFrame(() => {
+        overflowRaf = 0;
+        syncOverflow();
+      });
+    }
+  }
+
+  function detachOverflowListeners() {
+    cancelOverflowRaf();
+    if (scrollCleanup) {
+      scrollCleanup();
+      scrollCleanup = null;
+    }
+    if (resizeCleanup) {
+      resizeCleanup();
+      resizeCleanup = null;
+    }
+    if (resizeObserver) {
+      try { resizeObserver.disconnect(); } catch {}
+      resizeObserver = null;
+    }
+    observedBox = null;
+  }
+
+  function attachOverflowListeners(box) {
+    if (!box) return;
+    if (observedBox === box) return;
+    detachOverflowListeners();
+    observedBox = box;
+
+    if (typeof box.addEventListener === 'function' && typeof box.removeEventListener === 'function') {
+      const onScroll = () => syncOverflow(box);
+      box.addEventListener('scroll', onScroll, { passive: true });
+      scrollCleanup = () => box.removeEventListener('scroll', onScroll);
+    }
+
+    const win = doc?.defaultView || (typeof window !== 'undefined' ? window : null);
+    if (win && typeof win.addEventListener === 'function' && typeof win.removeEventListener === 'function') {
+      const onResize = () => syncOverflow(box);
+      win.addEventListener('resize', onResize, { passive: true });
+      resizeCleanup = () => win.removeEventListener('resize', onResize);
+    }
+
+    if (typeof ResizeObserver === 'function') {
+      try {
+        const ro = new ResizeObserver(() => syncOverflow(box));
+        ro.observe(box);
+        resizeObserver = ro;
+      } catch {
+        resizeObserver = null;
+      }
+    }
+  }
 
   /* ---------------------------------------------------------------- */
   /* 小工具                                                            */
@@ -109,6 +202,20 @@ export function createAgentCarousel({
   /* 陪伴大屏                                                          */
   /* ---------------------------------------------------------------- */
 
+  /**
+   * 首页头像地址：头像包命中优先（省一次往返），没命中就退到 agent 自己的地址。
+   *
+   * 故意不复用 avatarUrlFor(id)：它会给任何带 id 的 Agent 拼 /api/agents/<id>/avatar，
+   * 而没头像的 Agent 本来是该直接画首字的（agentAvatarUrl 会返回 null）。
+   * 也不新增依赖：packed 未就绪时结果与改动前逐字一样。
+   */
+  function packedOrAgentAvatarUrl(agent) {
+    if (!agent) return null;
+    const id = agent.id || agent.agentId;
+    const packed = id ? packedAvatarUrlOf(id) : null;
+    return packed || agentAvatarUrl(agent);
+  }
+
   /** 只写三个节点；节点缺失（旧页面 / 测试夹具）就跳过，别的什么都不碰。 */
   function paintHero() {
     const { currentAgent, agentName, homeFolder } = hero;
@@ -116,7 +223,7 @@ export function createAgentCarousel({
     const avatarEl = getElement('heroAgentAvatar');
     if (avatarEl) {
       paintAvatar(avatarEl, {
-        url: agentAvatarUrl(currentAgent),
+        url: packedOrAgentAvatarUrl(currentAgent),
         name: currentAgent?.name || agentName,
         fallback: currentAgent?.name || agentName,
       });
@@ -124,7 +231,9 @@ export function createAgentCarousel({
 
     const modelEl = getElement('homeModelName');
     if (modelEl) {
-      modelEl.textContent = modelLabel(currentAgent?.chatModel) || fallbackModelName;
+      const rawLabel = modelLabel(currentAgent?.chatModel);
+      const formatted = rawLabel ? formatModelDisplayName(rawLabel) : '';
+      modelEl.textContent = formatted || fallbackModelName;
     }
 
     const wsEl = getElement('homeWorkspaceName');
@@ -147,7 +256,7 @@ export function createAgentCarousel({
 
     const avatarBox = doc.createElement('span');
     avatarBox.className = 'agent-pill-avatar';
-    paintAvatar(avatarBox, { url: agentAvatarUrl(agent), name: pillNameOf(agent) });
+    paintAvatar(avatarBox, { url: packedOrAgentAvatarUrl(agent), name: pillNameOf(agent) });
     pill.appendChild(avatarBox);
 
     const nameSpan = doc.createElement('span');
@@ -166,6 +275,8 @@ export function createAgentCarousel({
   /**
    * 整轨重画：清空 → 按 agents 建 pill → 刷新 hero。
    * 没有 agents 时只给 hero 容器加 no-carousel（不加 pill，也不动 hero 内容）。
+   *
+   * @param {{ agents?: object[], currentAgent?: object|null, agentName?: string, homeFolder?: string }} [state]
    */
   function render({ agents = [], currentAgent, agentName, homeFolder } = {}) {
     const box = getElement('agentCarousel');
@@ -179,11 +290,15 @@ export function createAgentCarousel({
     if (!list.length) {
       const heroEl = getElement('companionHero');
       if (heroEl && heroEl.classList) heroEl.classList.add('no-carousel');
+      setOverflowClasses(box, false, false);
+      detachOverflowListeners();
       return;
     }
 
     for (const agent of list) box.appendChild(buildPill(agent));
     paintHero();
+    attachOverflowListeners(box);
+    scheduleOverflowSync();
   }
 
   /**
@@ -217,7 +332,8 @@ export function createAgentCarousel({
     if (!id) return null;
     const packed = packedAvatarUrlOf(id);
     if (packed) return packed;
-    const agent = (agentsOf() || []).find((a) => a && (a.id === id || a.agentId === id));
+    const agentList = /** @type {Array<{ id?: string, agentId?: string }>} */ (agentsOf() || []);
+    const agent = agentList.find((a) => a && (a.id === id || a.agentId === id));
     if (agent) return agentAvatarUrl(agent);
     return `/api/agents/${encodeURIComponent(id)}/avatar`;
   }
@@ -226,9 +342,10 @@ export function createAgentCarousel({
   /* 销毁                                                              */
   /* ---------------------------------------------------------------- */
 
-  /** 摘掉 pill 上的 click 监听；幂等，摘完再点不会被当成换助手。 */
+  /** 摘掉 pill 上的 click 监听并清理滚动/尺寸观察；幂等。 */
   function dispose() {
     detachPills();
+    detachOverflowListeners();
   }
 
   return {

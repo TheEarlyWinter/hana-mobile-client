@@ -79,7 +79,7 @@ export function resolveTheme(mode, prefersDark) {
  *   2. dataset 不可写时退回 setAttribute（保证「只读 dataset」的实现也不崩）；
  *   3. 两样都没有就安静返回——外观没落地也不该抛。
  *
- * @param {{ dataset?: object, setAttribute?: Function } | null | undefined} root
+ * @param {{ dataset?: Record<string, string | undefined>, setAttribute?: Function } | null | undefined} root
  * @param {'light' | 'dark' | unknown} resolved
  * @returns {'light' | 'dark'} 实际写入的值（非 'dark' 一律按 light）
  */
@@ -151,7 +151,7 @@ function safeSetItem(storage, key, value) {
  *
  * @param {object} [options]
  * @param {{ getItem: (k: string) => any, setItem: (k: string, v: string) => void }} [options.storage]
- * @param {{ dataset?: object, setAttribute?: Function } | null} [options.root] 根节点，缺省 documentElement
+ * @param {{ dataset?: Record<string, string | undefined>, setAttribute?: Function } | null} [options.root] 根节点，缺省 documentElement
  * @param {{ matches?: boolean, addEventListener?: Function, removeEventListener?: Function,
  *           addListener?: Function, removeListener?: Function } | null} [options.media]
  *        系统深浅查询对象，缺省 window.matchMedia('(prefers-color-scheme: dark)')
@@ -167,11 +167,14 @@ export function createThemeController({
   const store = resolveStorage(customStorage);
 
   // 模式是偏好，落库的那个值；resolved 只是它的派生结果，不单独存。
+  /** @type {'auto' | 'light' | 'dark'} */
   let mode = DEFAULT_THEME_MODE;
 
   // 上一次通知出去的状态：用来判断「这次到底变没变」。
   // null 表示还没落下过，第一次 commit 一定通知一次，让调用方拿到初值。
+  /** @type {'auto' | 'light' | 'dark' | null} */
   let lastMode = null;
+  /** @type {'light' | 'dark' | null} */
   let lastResolved = null;
 
   // media 只在需要时解析一次：注入优先；没注入才去问 window.matchMedia。

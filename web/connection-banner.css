@@ -30,7 +30,7 @@
   gap: var(--space-6, 6px);
   box-sizing: border-box;
   /* 顶部让开刘海/状态栏：细条自己吃 safe-area，不靠 body 留白（留白会改布局高度） */
-  padding: calc(env(safe-area-inset-top, 0px) + var(--space-4, 4px)) var(--space-14, 14px)
+  padding: calc(var(--safe-top, 0px) + var(--space-4, 4px)) var(--space-14, 14px)
     var(--space-6, 6px);
   font-family: var(--font-ui);
   font-size: var(--fs-caption, 0.78rem);

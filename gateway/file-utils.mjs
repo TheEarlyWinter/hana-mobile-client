@@ -153,3 +153,36 @@ export async function resolveInsideRoots(requested, roots, deniedMessage) {
   }
   return { realPath: realTarget };
 }
+
+/**
+ * 构造会话 `.jsonl` 的同步指纹读取器（`size:mtimeMs`），仅允许读取 `rootDir` 白名单内的普通文件。
+ *
+ * 用于尾部快照校验：桌面端直接追加 `.jsonl` 而不经过移动网关时，凭 1 次 stat 就能发现
+ * 磁盘已前进并绕开过期快照；不泄漏白名单之外的任意路径存在性。
+ *
+ * @param {{ rootDir?: string }} [options]
+ * @returns {(sessionPath: string) => (string | null)}
+ */
+export function createSessionStat({ rootDir = '' } = {}) {
+  if (typeof rootDir !== 'string' || !rootDir.trim()) {
+    return () => null;
+  }
+  const baseRoot = rootDir.trim();
+  return (sessionPath) => {
+    if (typeof sessionPath !== 'string') return null;
+    const trimmed = sessionPath.trim();
+    if (!trimmed) return null;
+    if (path.extname(trimmed).toLowerCase() !== '.jsonl') return null;
+    if (!isInsideRoot(trimmed, baseRoot)) return null;
+    try {
+      const realRoot = fs.realpathSync(baseRoot);
+      const realTarget = fs.realpathSync(trimmed);
+      if (!isInsideRoot(realTarget, realRoot)) return null;
+      const st = fs.statSync(realTarget);
+      if (!st.isFile()) return null;
+      return `${st.size}:${st.mtimeMs}`;
+    } catch {
+      return null;
+    }
+  };
+}

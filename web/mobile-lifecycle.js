@@ -14,20 +14,24 @@
 
 /**
  * @param {object} [options]
- * @param {object} [options.state] 共享状态对象
+ * @param {{ session?: unknown, principal?: unknown }} [options.state] 共享状态对象
  * @param {Document} [options.document]
- * @param {Window} [options.window]
- * @param {(id: string) => Element|null} [options.getElement]
- * @param {object} [options.renderer] chat-renderer 实例
+ * @param {Window & { ResizeObserver?: typeof ResizeObserver, MutationObserver?: typeof MutationObserver }} [options.window]
+ * @param {(id: string) => HTMLElement|null} [options.getElement]
+ * @param {{ nearBottom: () => boolean, scrollToBottom: (force?: boolean) => void, container?: () => Element|null }} [options.renderer] chat-renderer 实例
  * @param {() => void} [options.connectWS] 重连（app 的薄入口）
+ * @param {(() => boolean)|null} [options.isConnectInFlight]
+ *   是否已有一个刚发起、仍在握手的连接。为真时前台恢复不重建连接（旧行为会把在途握手
+ *   打断，慢网络下连续前台事件能把它拖得永远建不起来），但照旧跑 onForegroundResume。
+ *   不传就退成原先的无条件重建。
  * @param {(() => void)|null} [options.onForegroundResume]
  *   前台恢复真的跑起来（重连已发起）之后通知一次装配层。app 用它开一个短的对账窗口，
  *   等一段时间看有没有任何事件到来；本模块只管「什么时候」，判断与收尾不在这一层。
  * @param {(() => void)|null} [options.onForegroundSuspend]
  *   进后台 / 失焦 / 文档卸载时通知：前台恢复与它的对账窗口一起作废。
- * @param {object|null} [options.actionConfirmation]
- * @param {object} [options.sessionListController]
- * @param {object} [options.namespaceTabs]
+ * @param {{ cancelAll?: () => void } | null} [options.actionConfirmation]
+ * @param {{ dispose: () => void }} [options.sessionListController]
+ * @param {{ dispose: () => void }} [options.namespaceTabs]
  * @param {string} [options.probeBuild] 布局探针的构建标记
  * @param {string} [options.probeModuleUrl] 探针要报告的入口脚本 URL（默认本模块）
  * @param {boolean} [options.debug]
@@ -39,6 +43,7 @@ export function createMobileLifecycle({
   getElement,
   renderer,
   connectWS,
+  isConnectInFlight = null,
   onForegroundResume = null,
   onForegroundSuspend = null,
   actionConfirmation = null,
@@ -101,7 +106,7 @@ export function createMobileLifecycle({
       : 'missing';
     const refresh = () => {
       const vv = window.visualViewport;
-      const screenInfo = window.screen || {};
+      const screenInfo = /** @type {Partial<Screen>} */ (window.screen || {});
       const rootStyle = window.getComputedStyle ? window.getComputedStyle(root) : null;
       const viewChatRect = rectOf(chatView);
       const btnAttachRect = rectOf(attachButton);
@@ -258,7 +263,17 @@ export function createMobileLifecycle({
       if (state.session !== session || (state.principal ?? null) !== principal) return;
       // 已经又转回后台：等下一次真正回到前台再说。
       if (document.visibilityState === 'hidden') return;
-      connectWS();
+      // 已经有一条刚发起、还在握手的连接：再拆一次只会把正在跑的握手打断。
+      // 不重建不等于不恢复：它 open 后的回调自己会重报 attention 并续流，下面那一步照旧。
+      let inFlight = false;
+      if (typeof isConnectInFlight === 'function') {
+        try {
+          inFlight = Boolean(isConnectInFlight());
+        } catch (err) {
+          console.error('[hana] isConnectInFlight error:', err);
+        }
+      }
+      if (!inFlight) connectWS();
       // 对账窗口从「重连已发起」开始算，而不是等 socket open：
       // 底层连接没醒过来时窗口照样会到期，那正是最需要拿历史对账的情形。
       // 回包晚到只会多取一次历史，不会误伤正在跑的流（收尾前还要再比一次事件计数）。

@@ -346,6 +346,55 @@ await t('登出 reset 也会清空输入框里的草稿', async () => {
   assert.equal(input.value === '' && root.hidden === true, true, 'reset 应同时关掉面板');
 });
 
+await t('返回键优先关通话记录抽屉，不退出闲聊', async () => {
+  const btn = nodeById('btnCasual');
+  assert.ok(btn, '应存在闲聊入口');
+  btn.dispatchEvent('click');
+  await sleep(20);
+
+  const root = nodeByClass('casual-view');
+  assert.ok(root, '闲聊面板应已装配');
+  await h.waitFor(() => root.hidden === false, '面板应打开');
+
+  // 走真实 store 事件链推一条通话回执（actor: system）
+  const store = hana.casual.getStore();
+  const changed = store.applyEvent({
+    type: 'casual_entry',
+    agentId: store.getState().agentId,
+    entry: {
+      id: 'e-call',
+      sourceEntryId: 's-call',
+      actor: 'system',
+      occurredAt: '2026-11-04T04:00:00.000Z',
+      item: {
+        kind: 'call',
+        callId: 'call_1',
+        durationMs: 61_000,
+        summaryStatus: 'pending',
+        turns: [{ role: 'user', text: '你好' }],
+        cards: [],
+      },
+    },
+  });
+  assert.equal(changed, true, `通话回执应合并进列表（agentId=${store.getState().agentId}）`);
+  await sleep(10);
+
+  const receipt = root.querySelector('.casual-call-receipt');
+  const kinds = hana.casual.getStore().getState().entries.map((e) => (e.item && e.item.kind) || 'none');
+  assert.ok(receipt, `应渲染出通话回执（当前条目：${JSON.stringify(kinds)}）`);
+  root.querySelector('.casual-list').dispatchEvent({ type: 'click', target: receipt });
+
+  const drawer = root.querySelector('.casual-call-drawer');
+  assert.equal(drawer.hidden, false, '点击回执应打开抽屉');
+
+  assert.equal(hana.casual.back(), true, 'back 应先关抽屉');
+  assert.equal(drawer.hidden, true, '抽屉要关掉');
+  assert.equal(root.hidden, false, '关抽屉不能跟着退出闲聊');
+
+  assert.equal(hana.casual.back(), true, '再按一次才退出闲聊');
+  assert.equal(root.hidden, true);
+});
+
 console.log(bad === 0 ? '\nALL PASS' : `\n${bad} FAILED`);
 process.exit(bad === 0 ? 0 : 1);
 

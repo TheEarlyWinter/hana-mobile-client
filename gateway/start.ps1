@@ -1,4 +1,4 @@
-# ---------------------------------------------------------------------
+﻿# ---------------------------------------------------------------------
 # 启动网关守护（无可见窗口），按接入方式决定监听地址。
 #
 # 受控启动链：
@@ -293,26 +293,42 @@ if ($existingListeners.Count -gt 0 -or (Test-TcpListening $gwPort)) {
   Fail "端口 $gwPort 已被 PID $pids 占用，且不是本项目守护；拒绝启动，也不会生成重试守护或停止占用者。"
 }
 
-# ---- WMI 起守护（set 链带环境变量，call 保住放到批处理） ----
-$created = Invoke-CimMethod -ClassName Win32_Process -MethodName Create -Arguments @{ CommandLine = $commandLine }
+# ---- WMI 起守护（set 链带环境变量，call 保住放到批处理；创建时即以 SW_HIDE 隐藏窗口） ----
+$createArgs = @{ CommandLine = $commandLine }
+$hiddenAtBirth = $false
+try {
+  $startupInfo = New-CimInstance -ClassName Win32_ProcessStartup -Namespace 'root\cimv2' -Property @{ ShowWindow = [uint16]0 } -ClientOnly -ErrorAction Stop
+  if ($startupInfo) {
+    $createArgs['ProcessStartupInformation'] = $startupInfo
+    $hiddenAtBirth = $true
+  }
+} catch {}
+
+$created = Invoke-CimMethod -ClassName Win32_Process -MethodName Create -Arguments $createArgs
 if ($created.ReturnValue -ne 0 -or -not $created.ProcessId) {
   Fail "WMI 起守护进程失败：ReturnValue=$($created.ReturnValue)"
 }
 
-# 只隐藏本次创建的 PID；不扫描其它窗口。
-try {
-  Add-Type @"
+# 兜底隐藏：若运行环境未走 Win32_ProcessStartup，轮询等窗口句柄就绪后再 SW_HIDE。
+if (-not $hiddenAtBirth) {
+  try {
+    Add-Type @"
 using System;
 using System.Runtime.InteropServices;
 public class WindowHide {
   [DllImport("user32.dll")] public static extern bool ShowWindow(IntPtr hWnd, int nCmdShow);
 }
 "@ -ErrorAction SilentlyContinue
-  $p = Get-Process -Id $created.ProcessId -ErrorAction SilentlyContinue
-  if ($p -and $p.MainWindowHandle -ne 0) {
-    [WindowHide]::ShowWindow($p.MainWindowHandle, 0) | Out-Null
-  }
-} catch {}
+    for ($h = 0; $h -lt 10; $h++) {
+      $p = Get-Process -Id $created.ProcessId -ErrorAction SilentlyContinue
+      if ($p -and $p.MainWindowHandle -ne 0) {
+        [WindowHide]::ShowWindow($p.MainWindowHandle, 0) | Out-Null
+        break
+      }
+      Start-Sleep -Milliseconds 50
+    }
+  } catch {}
+}
 
 $ready = $null
 for ($i = 0; $i -lt 40; $i++) {

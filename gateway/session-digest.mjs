@@ -19,7 +19,7 @@
 
 import http from 'node:http';
 import { UPSTREAM } from './config.mjs';
-import { loadLocalOwner, resolveHanaHome } from './local-owner.mjs';
+import { isEligibleOwnerPrincipal, loadLocalOwner, resolveHanaHome } from './local-owner.mjs';
 import { checkReadAuth, denyRead } from './upstream-access.mjs';
 
 /** 网关自己的端点：放在 /gw 下，不会被反代吃掉。 */
@@ -72,6 +72,19 @@ export function normalizeDigest(rows, limit = MAX_DIGEST_SESSIONS) {
   }
   out.sort((a, b) => b.messageCount - a.messageCount);
   return out.slice(0, Math.max(1, limit));
+}
+
+/**
+ * 本机 owner 记录。摘要问的是「owner 的会话」，所以调用方必须是 owner 本人，
+ * 而「是不是他」只能拿本机 server-info 里的 server/studio 去对。
+ * 每次读一遍文件（KB 级，带 stat）；不吃摘要的 2 秒缓存——权限判断不应被缓存推迟。
+ */
+function defaultLoadOwner() {
+  return loadLocalOwner({
+    hanaHome: resolveHanaHome(),
+    upstreamHost: UPSTREAM.host,
+    upstreamPort: UPSTREAM.port,
+  });
 }
 
 /** 用 owner 令牌问本机会话列表；失败一律返回 null，让端点回 502 而不是挂住。 */
@@ -135,6 +148,11 @@ function defaultFetchRows() {
           }
         });
         res.on('error', () => done(null));
+        // 上游没读完就断开时不会有 'end'，也不保证一定先来一条 'error'：
+        // 缺这条兜底就会让 inflight 永不 settle，之后每个请求都 await 同一个死 promise。
+        res.on('close', () => {
+          if (!res.complete) done(null);
+        });
       },
     );
     req.on('timeout', () => {
@@ -151,6 +169,7 @@ function defaultFetchRows() {
  * @param {() => Promise<Array|null>} [options.fetchRows] 测试注入假上游
  * @param {number} [options.ttlMs]
  * @param {() => number} [options.now]
+ * @param {() => {ok: boolean, info?: object}} [options.loadOwner] 测试注入本机 owner 记录
  */
 export function createSessionDigest({
   fetchRows = defaultFetchRows,
@@ -159,6 +178,7 @@ export function createSessionDigest({
   limit = MAX_DIGEST_SESSIONS,
   checkAuth = checkReadAuth,
   deny = denyRead,
+  loadOwner = defaultLoadOwner,
 } = {}) {
   let cache = null; // { at, body }
   let inflight = null;
@@ -196,6 +216,28 @@ export function createSessionDigest({
     const auth = await checkAuth(req);
     if (!auth?.ok) {
       deny(res, auth);
+      return;
+    }
+    // checkAuth 只证明「登录了」，不证明「是 owner 本人」；而下面 fetchRows 用的是 owner 令牌，
+    // 宿主一旦允许多身份登录，任何账号都能由此读到 owner 的会话标题。所以这里再要一次身份，
+    // 判据复用「代办 owner 会话」那套（server/studio 对得上 + 持 studio.owner scope）。
+    const owner = loadOwner();
+    if (!owner?.ok) {
+      // 读不到本机记录是「没法判」，不是「不许看」：按服务不可用回，前端本来就当拿不到处理。
+      res.writeHead(502, {
+        'content-type': 'application/json; charset=utf-8',
+        'cache-control': 'no-store',
+      });
+      res.end(JSON.stringify({ error: 'digest_unavailable' }));
+      return;
+    }
+    if (!isEligibleOwnerPrincipal(auth.principal, owner.info)) {
+      res.writeHead(403, {
+        'content-type': 'application/json; charset=utf-8',
+        'cache-control': 'no-store',
+        'referrer-policy': 'no-referrer',
+      });
+      res.end(JSON.stringify({ error: 'not_owner' }));
       return;
     }
     const body = await get();

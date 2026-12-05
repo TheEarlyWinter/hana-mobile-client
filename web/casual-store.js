@@ -20,18 +20,44 @@
  *
  * 本地乐观条目在 Entry 形状上额外带：local:true / pending / failed / confirmed / error / payload。
  * 合并规则：按 sourceEntryId 去重、按 occurredAt 再按 id 排序、服务端条目优先于本地 pending。
- *
- * @param {object} options
- * @param {object} options.client casual client（鸭子类型：getAgentId / setAgentId / loadSummary / loadPage / send / markRead）
- * @param {() => number} [options.now]
- * @param {number} [options.pollMs]
- * @param {(fn: Function, ms: number) => any} [options.setTimer]
- * @param {(handle: any) => void} [options.clearTimer]
- * @param {(state: object) => void} [options.onState]
  */
 
 const POLL_ERROR_THRESHOLD = 3;
 
+/**
+ * @typedef {object} CasualStoreClient
+ * @property {() => string|null} getAgentId
+ * @property {(id: string) => string} setAgentId
+ * @property {() => Promise<object>} loadSummary
+ * @property {(options?: { before?: string }) => Promise<object>} loadPage
+ * @property {(message?: object) => Promise<{ entryId?: string, entries?: object[], reset?: boolean }>} send
+ * @property {(entryId: string) => Promise<object>} markRead
+ * @property {(input: { callId?: string, cardId?: string, callEntryId?: string }) => Promise<object>} [saveCallCard]
+ */
+
+/**
+ * @typedef {object} CasualStoreState
+ * @property {string|null} agentId
+ * @property {readonly object[]} entries
+ * @property {boolean} hasMore
+ * @property {boolean} typing
+ * @property {number} unread
+ * @property {object|null} preview
+ * @property {boolean} loading
+ * @property {boolean} loadingEarlier
+ * @property {Error|null} error
+ * @property {Map<string, object>} sending
+ */
+
+/**
+ * @param {object} [options]
+ * @param {CasualStoreClient} [options.client] casual client（鸭子类型：getAgentId / setAgentId / loadSummary / loadPage / send / markRead）
+ * @param {() => number} [options.now]
+ * @param {number} [options.pollMs]
+ * @param {(fn: Function, ms: number) => any} [options.setTimer]
+ * @param {(handle: any) => void} [options.clearTimer]
+ * @param {(state: CasualStoreState) => void} [options.onState]
+ */
 export function createCasualStore({
   client,
   now = () => Date.now(),
@@ -51,10 +77,10 @@ export function createCasualStore({
   if (typeof now !== 'function') throw new TypeError('createCasualStore 的 now 必须是函数');
 
   const setTimerImpl = typeof setTimer === 'function' ? setTimer : (fn, ms) => {
-    const handle = globalThis.setTimeout(fn, ms);
+    const handle = /** @type {number | { unref?: () => void }} */ (globalThis.setTimeout(fn, ms));
     // Node 里让进程在只剩轮询定时器时能退出：否则一个 30 秒的兜底轮询会把测试/脚本挂住。
     // 浏览器里 setTimeout 返回数字，没有 unref，这行等于不存在。
-    if (handle && typeof handle.unref === 'function') handle.unref();
+    if (handle && typeof handle !== 'number' && typeof handle.unref === 'function') handle.unref();
     return handle;
   };
   const clearTimerImpl = typeof clearTimer === 'function' ? clearTimer : (handle) => globalThis.clearTimeout(handle);
@@ -99,6 +125,11 @@ export function createCasualStore({
     return value instanceof Error ? value : new Error(String(value));
   }
 
+  /**
+   * @template T
+   * @param {() => T | PromiseLike<T>} thunk
+   * @returns {Promise<{ ok: true, value: T } | { ok: false, error: unknown }>}
+   */
   function settle(thunk) {
     try {
       return Promise.resolve(thunk()).then(
@@ -240,7 +271,15 @@ export function createCasualStore({
         confirmed.add(entry.clientMessageId);
       }
     }
+    // 正在发（含重试）的那几条不能按「服务端已有同 clientMessageId」收掉：那条服务端条目
+    // 可能是上一次尝试留下的，收掉等于把用户刚点重试的乐观气泡和在途状态一起抹掉。
+    // 它们等真正有结果时再对账；在途期间由下面的 visibleServer 让本地那份顶掉服务端副本。
+    const inFlight = new Set();
+    for (const [clientMessageId, info] of sending) {
+      if (info && info.status === 'sending') inFlight.add(clientMessageId);
+    }
     for (const clientMessageId of confirmed) {
+      if (inFlight.has(clientMessageId)) continue;
       localEntries.delete(clientMessageId);
       sending.delete(clientMessageId);
     }
@@ -265,7 +304,14 @@ export function createCasualStore({
 
     const locals = [];
     for (const entry of localEntries.values()) locals.push(entry);
-    entries = [...serverEntries, ...locals].sort(compareEntries);
+    // 在途那条与它的服务端副本同时存在时只留本地那份：否则重试期间屏幕上会有两条一样的消息。
+    const visibleServer = serverEntries.filter((entry) => !(
+      entry
+      && typeof entry.clientMessageId === 'string'
+      && inFlight.has(entry.clientMessageId)
+      && localEntries.has(entry.clientMessageId)
+    ));
+    entries = [...visibleServer, ...locals].sort(compareEntries);
   }
 
   function earliestServerEntry() {
@@ -276,9 +322,18 @@ export function createCasualStore({
     return earliest;
   }
 
-  function latestAgentEntryId() {
+  /**
+   * 已成功上报过的那几条里最靠后的一条之后还剩几条，就是本地口径的未读数。
+   * 口径必须和 casual-view 的 `entries.length - unread` 一致：视图就是拿它反推第一条未读的。
+   * 一条都没上报过时返回 null，调用方保持服务端摘要给的值。
+   */
+  function unreadAfterReported() {
+    if (!reportedRead.size || !entries.length) return null;
     for (let index = entries.length - 1; index >= 0; index -= 1) {
-      if (entries[index].actor === 'agent') return entries[index].id;
+      const id = entries[index] && entries[index].id;
+      if (typeof id === 'string' && reportedRead.has(id)) {
+        return Math.max(0, entries.length - 1 - index);
+      }
     }
     return null;
   }
@@ -304,6 +359,109 @@ export function createCasualStore({
     typing = page.typing === true;
     // 已经翻过更早的历史时，第一页的 hasMore 不能把状态改回「还有更多」。
     if (!first || !loadedEarlier) hasMore = page.hasMore === true;
+  }
+
+  /* ---------------- 通话回执同步 ---------------- */
+
+  /**
+   * 把接口返回的条目并入列表。
+   *
+   * 「保存通话卡片」「抽屉手动刷新」这类既不是分页、也不是 WS 推送的来源走这里，
+   * 复用同一套去重/对账/排序，不另写一份合并逻辑。
+   * `mergeServerEntries` 内部已经 rebuild，这里不再重复调。
+   *
+   * @param {object[]} list
+   * @returns {boolean} 是否真的发生了变化
+   */
+  function ingestEntries(list) {
+    if (!Array.isArray(list) || list.length === 0) return false;
+    if (!mergeServerEntries(list)) return false;
+    // 列表比在途的摘要新：推进代次，旧摘要回来时自动作废。
+    bumpSummarySeq();
+    emit();
+    return true;
+  }
+
+  /**
+   * 把某条通话回执里的某张卡片改成「已保存到聊天」。
+   *
+   * 不可变更新：换掉 entry 与其 item.cards，旧对象保持不变（视图靠引用变化决定重绘）。
+   * 找不到对应条目 / 卡片已经保存过时返回 false，不发多余的一次渲染。
+   *
+   * @param {string} callId
+   * @param {string} cardId
+   * @returns {boolean}
+   */
+  function markCallCardSaved(callId, cardId) {
+    if (!callId || !cardId) return false;
+    let changed = false;
+    for (let index = 0; index < serverEntries.length; index += 1) {
+      const entry = serverEntries[index];
+      const item = entry && entry.item;
+      if (!item || item.kind !== 'call' || item.callId !== callId) continue;
+      if (!Array.isArray(item.cards)) continue;
+
+      let cardChanged = false;
+      const cards = item.cards.map((card) => {
+        if (!card || card.cardId !== cardId || card.savedToChat === true) return card;
+        cardChanged = true;
+        return { ...card, savedToChat: true };
+      });
+      if (!cardChanged) continue;
+
+      serverEntries[index] = { ...entry, item: { ...item, cards } };
+      changed = true;
+    }
+    if (!changed) return false;
+    rebuild();
+    emit();
+    return true;
+  }
+
+  /**
+   * 保存通话中的一张卡片。
+   *
+   * 成功后立刻把回执条目并入列表、并把卡片翻成已保存：不等下一轮轮询，
+   * 聊天页与通话中的卡片轨同时看到结果。换 Agent / reset 之后回来的结果直接丢掉。
+   *
+   * @param {{ callId?: string, cardId?: string, callEntryId?: string }} [input]
+   * @returns {Promise<{ ok: boolean, stale?: boolean, error?: Error, entryId?: string, cardId?: string }>}
+   */
+  async function saveCallCard(input = {}) {
+    const { callId, cardId, callEntryId } = input;
+    if (typeof client.saveCallCard !== 'function') {
+      return { ok: false, error: new Error('当前客户端不支持保存通话卡片') };
+    }
+    const agentAtCall = agentId;
+    const epochAtCall = contextEpoch;
+
+    let result;
+    try {
+      result = await client.saveCallCard({
+        callId,
+        cardId,
+        ...(callEntryId ? { callEntryId } : {}),
+      });
+    } catch (cause) {
+      if (epochAtCall !== contextEpoch || agentAtCall !== agentId) return { ok: false, stale: true };
+      return { ok: false, error: toError(cause) };
+    }
+
+    // 上一段会话认领的回执不属于现在这段：静默丢弃，不污染新列表。
+    if (epochAtCall !== contextEpoch || agentAtCall !== agentId) return { ok: false, stale: true };
+
+    if (result && Array.isArray(result.entries) && result.entries.length > 0) {
+      ingestEntries(result.entries);
+    }
+    markCallCardSaved(callId, cardId);
+
+    const ok = !result || result.ok !== false;
+    return {
+      ok,
+      ...(ok ? {} : { error: new Error('宿主未确认卡片已保存') }),
+      ...(result && typeof result.entryId === 'string' ? { entryId: result.entryId } : {}),
+      ...(result && typeof result.cardId === 'string' ? { cardId: result.cardId } : {}),
+    };
   }
 
   /* ---------------- 发送 ---------------- */
@@ -540,7 +698,7 @@ export function createCasualStore({
       // 下一轮就补回来；只挑字段套用会出现「新未读数 + 旧预览」这类错配。
       if (summaryResult.ok && seqAtPoll === summarySeq) {
         applySummary(summaryResult.value);
-      } else if (!summaryResult.ok) {
+      } else if (summaryResult.ok === false) {
         failure = toError(summaryResult.error);
       }
     } catch (cause) {
@@ -549,7 +707,7 @@ export function createCasualStore({
     try {
       if (pageResult.ok) {
         applyPage(pageResult.value, { first: true });
-      } else {
+      } else if (pageResult.ok === false) {
         failure = failure || toError(pageResult.error);
       }
     } catch (cause) {
@@ -669,7 +827,7 @@ export function createCasualStore({
       // 同 pollOnce：发起后本地又变过（WS 推送 / 已读清零）就丢掉这份旧摘要。
       if (summaryResult.ok && seqAtLoad === summarySeq) {
         applySummary(summaryResult.value);
-      } else if (!summaryResult.ok) {
+      } else if (summaryResult.ok === false) {
         failure = toError(summaryResult.error);
       }
     } catch (cause) {
@@ -677,7 +835,7 @@ export function createCasualStore({
     }
     try {
       if (pageResult.ok) applyPage(pageResult.value, { first: true });
-      else failure = failure || toError(pageResult.error);
+      else if (pageResult.ok === false) failure = failure || toError(pageResult.error);
     } catch (cause) {
       failure = failure || toError(cause);
     }
@@ -728,6 +886,11 @@ export function createCasualStore({
     stopTimer();
     loading = false;
     loadingEarlier = false;
+    // 关面板时按「已成功上报到本地哪一条」兜一次底：在途或迟到的摘要可能还是上报前的旧值，
+    // 直接沿用它，入口角标就会把刚读过的那几条又显示出来。只降不升；
+    // 服务端下一份摘要到达时仍然以服务端为准（applySummary 直接覆盖这里算的值）。
+    const floored = unreadAfterReported();
+    if (floored !== null && floored < unread) unread = floored;
     emit();
   }
 
@@ -823,8 +986,12 @@ export function createCasualStore({
         reportedRead.add(entryId);
         // 本地已读比在途摘要新：别让那份摘要把未读又顶回来。
         bumpSummarySeq();
-        if (entryId === latestAgentEntryId()) {
-          unread = 0;
+        // 按「已上报到列表里的哪一条」把本地未读换算下来，而不是只在读完最后一条时清零：
+        // 后者会让打开面板后的未读要等一串轮询才降，关面板时角标还把旧值顶回来。
+        // 只降不升：上报一条更早的条目不该把别处已经降下来的未读又抬上去。
+        const floored = unreadAfterReported();
+        if (floored !== null && floored < unread) {
+          unread = floored;
           emit();
         }
         return true;
@@ -914,6 +1081,9 @@ export function createCasualStore({
     setAgentId,
     applyEvent,
     setPollMs,
+    ingestEntries,
+    markCallCardSaved,
+    saveCallCard,
     isOpen: () => opened,
     getState,
   };

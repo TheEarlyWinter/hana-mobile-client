@@ -21,10 +21,12 @@ npm run build:watch    # 改文件自动重建（开发时用）
 
 | 文件 | 内容 |
 |---|---|
-| `web/dist/app.<8位hex>.js` | 整个模块图（入口 `web/app.js`），ESM，已压缩，带 sourcemap |
-| `web/dist/app.<8位hex>.css` | 20 份样式表按层叠顺序合并，已压缩 |
-| `web/dist/app.<8位hex>.js.map` | 只在开发者工具里拉，手机不会请求 |
-| `web/dist/manifest.json` | `{ js, css, builtAt, hash }`：这一批产物叫什么 |
+| `web/dist/app.<8位hex>.js` | 主入口模块图（入口 `web/app.js`），ESM，已压缩，带 sourcemap |
+| `web/dist/app.<8位hex>.css` | 样式表按层叠顺序合并，已压缩 |
+| `web/dist/chunk-<8位BASE32>.js` | 动态 `import()` 拆出的按需分块（如预览/导出/治理等重模块与 `pdf.js`） |
+| `web/dist/*.{br,gz}` | 对 `>= 1024B` 的哈希 JS/CSS 主产物与分块在构建期预生成的 Brotli / Gzip 文件，由网关按 `Accept-Encoding` 协商直发 |
+| `web/dist/app.<8位hex>.js.map` / `chunk-*.js.map` | 只在开发者工具里拉，手机不会请求 |
+| `web/dist/manifest.json` | `{ js, css, chunks, compressed, builtAt, hash }`：这一批产物、分块与预压缩文件清单 |
 
 `web/dist/` 不进仓库（见 `.gitignore`）。每次构建都会清掉不属于这一批的文件
 （旧的固定名 `app.js` / `app.css`、上一版哈希文件），所以 dist 里永远只有一套。

@@ -287,7 +287,7 @@ function normalizeSteps(list) {
  * @param {object} [options]
  * @param {Document} [options.document] 注入的 document（必填，不读全局）
  * @param {Element} [options.mount] 挂载点，默认 doc.body
- * @param {(target: object) => Promise<Array>} [options.loadTranscript]
+ * @param {(target: object) => Promise<Array|{steps?: Array, stats?: object, task?: object}>} [options.loadTranscript]
  *   取正文的注入点：sheet 自己不发请求；没接就当「没有可读的过程」
  * @param {(agentId: string) => (string|null)} [options.avatarUrlById] 头像地址来源
  * @param {(text: string) => string} [options.renderText] markdown → HTML；只用于 say / ask 两类正文

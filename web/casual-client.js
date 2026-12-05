@@ -23,9 +23,27 @@
 
 const PAGE_LIMIT = 50;
 const RESET_COMMAND = '/reset';
-const ACTORS = new Set(['agent', 'user']);
-const ENTRY_KINDS = new Set(['text', 'card', 'sticker', 'image', 'file', 'approval', 'reset', 'voice']);
-const APPROVAL_STATUSES = new Set(['pending', 'approved', 'denied']);
+// 1.6.20-beta 起闲聊里多了系统回执（通话记录、系统通知）：actor 与 item.kind 都要放行。
+const ACTORS = new Set(['agent', 'user', 'system']);
+const ENTRY_KINDS = new Set([
+  'text',
+  'card',
+  'sticker',
+  'image',
+  'file',
+  'approval',
+  'reset',
+  'voice',
+  'call',
+  'notice',
+]);
+const APPROVAL_STATUSES = new Set(['pending', 'approved', 'denied', 'expired']);
+/** 通话摘要的三种状态：认不出的值一律回 pending（宿主后台摘要未生成时就是这个）。 */
+const CALL_SUMMARY_STATUSES = new Set(['pending', 'ready', 'failed']);
+/** 通话回执里的一条对话轮次。 */
+const CALL_TURN_ROLES = new Set(['user', 'assistant']);
+/** 能力缺口只认这两项；其它字符串一律丢弃，不往下游传未知能力。 */
+const CALL_CAPABILITY_GAPS = new Set(['streaming_asr', 'tts']);
 
 /* ------------------------------------------------------------------ */
 /* 默认 clientMessageId                                                */
@@ -87,6 +105,97 @@ function asIsoTime(value, label) {
   const ms = Date.parse(text);
   if (!Number.isFinite(ms)) throw badShape(`${label}不是合法时间：${text}`);
   return new Date(ms).toISOString();
+}
+
+/* ------------------------------------------------------------------ */
+/* 通话回执与系统通知的字段归一化                                       */
+/* ------------------------------------------------------------------ */
+
+/**
+ * 通话回执里的一轮对话。
+ *
+ * 结构不对的轮次整条丢掉：一段回执里有一两条脏数据，不该让手机端连闲聊都拉不开。
+ * `interrupted` 只在显式 true 时保留（DTO 里缺省就是没被打断）。
+ *
+ * @param {any} raw
+ * @returns {{ role: 'user'|'assistant', text: string, interrupted?: true, at?: string } | null}
+ */
+function normalizeCallTurn(raw) {
+  if (!isPlainObject(raw)) return null;
+  if (!CALL_TURN_ROLES.has(raw.role)) return null;
+  if (typeof raw.text !== 'string') return null;
+  const turn = { role: raw.role, text: raw.text };
+  if (raw.interrupted === true) turn.interrupted = true;
+  if (typeof raw.at === 'string') turn.at = raw.at;
+  return turn;
+}
+
+/**
+ * 通话里提到过的一张卡片。
+ *
+ * `block` 的结构由卡片模块定义（这里原样透传）；`savedToChat` 只在显式 true 时保留，
+ * 和宿主 DTO 一致——没保存过的卡片不该带一个 false 让下游当状态处理。
+ *
+ * @param {any} raw
+ * @returns {{ cardId: string, title: string, block?: any, savedToChat?: true } | null}
+ */
+function normalizeCallCard(raw) {
+  if (!isPlainObject(raw)) return null;
+  if (typeof raw.cardId !== 'string' || raw.cardId.trim() === '') return null;
+  if (typeof raw.title !== 'string') return null;
+  const card = { cardId: raw.cardId, title: raw.title };
+  if (raw.block !== undefined && raw.block !== null) card.block = raw.block;
+  if (raw.savedToChat === true) card.savedToChat = true;
+  return card;
+}
+
+/**
+ * 通话回执（`hana.chat.call`）。
+ *
+ * 逐字段对齐 1.6.20-beta 的 `callItemDtoFromEntry`：
+ *   - `durationMs` 缺失按 0，负数与小数都夹到非负整数；
+ *   - `summaryStatus` 认不出就回 `pending`（后台摘要还没生成时宿主就是这么发的）；
+ *   - `turns` / `cards` 里结构不对的项丢弃，不抛错。
+ *
+ * @param {any} item
+ * @param {string} label
+ */
+function normalizeCallItem(item, label) {
+  const rawDuration = item.durationMs == null ? 0 : item.durationMs;
+  const durationMs =
+    typeof rawDuration === 'number' && Number.isFinite(rawDuration)
+      ? Math.max(0, Math.round(rawDuration))
+      : 0;
+
+  const out = {
+    kind: 'call',
+    callId: asString(item.callId, `${label}的通话 callId`),
+    durationMs,
+    turns: Array.isArray(item.turns) ? item.turns.map(normalizeCallTurn).filter(Boolean) : [],
+    cards: Array.isArray(item.cards) ? item.cards.map(normalizeCallCard).filter(Boolean) : [],
+    summaryStatus: CALL_SUMMARY_STATUSES.has(item.summaryStatus) ? item.summaryStatus : 'pending',
+  };
+
+  const shortSummary = asOptionalString(item.shortSummary, `${label}的通话 shortSummary`);
+  if (shortSummary !== undefined) out.shortSummary = shortSummary;
+  const detailSummary = asOptionalString(item.detailSummary, `${label}的通话 detailSummary`);
+  if (detailSummary !== undefined) out.detailSummary = detailSummary;
+  return out;
+}
+
+/**
+ * 系统通知（`hana.chat.system.notice`）：一句提示文本，可选挂 jobId。
+ * @param {any} item
+ * @param {string} label
+ */
+function normalizeNoticeItem(item, label) {
+  const out = {
+    kind: 'notice',
+    text: asString(item.text, `${label}的系统提示`, { allowEmpty: true }),
+  };
+  const jobId = asOptionalString(item.jobId, `${label}的系统提示 jobId`);
+  if (jobId) out.jobId = jobId;
+  return out;
 }
 
 /* ------------------------------------------------------------------ */
@@ -152,6 +261,24 @@ function normalizeItem(raw, label) {
       const detail = asOptionalString(item.detail, `${label}的审批 detail`);
       if (detail !== undefined) out.detail = detail;
       if (item.source !== undefined && item.source !== null) out.source = item.source;
+      // 1.6.22-beta 闲聊审批条目自带待决元数据与选项：原样保留（仅在存在时挂键，不破坏旧快照契约），
+      // 即使 /ws 暂时断开或未触发水合，闲聊卡片也能直接画出真实按钮。
+      const pendingDecisionId = asOptionalString(item.pendingDecisionId, `${label}的审批 pendingDecisionId`);
+      if (pendingDecisionId) out.pendingDecisionId = pendingDecisionId;
+      const pendingDecisionKind = asOptionalString(item.pendingDecisionKind, `${label}的审批 pendingDecisionKind`);
+      if (pendingDecisionKind) out.pendingDecisionKind = pendingDecisionKind;
+      const confirmKind = asOptionalString(item.confirmKind, `${label}的审批 confirmKind`);
+      if (confirmKind) out.confirmKind = confirmKind;
+      const originNodeId = asOptionalString(item.originNodeId, `${label}的审批 originNodeId`);
+      if (originNodeId) out.originNodeId = originNodeId;
+      const risk = asOptionalString(item.risk, `${label}的审批 risk`);
+      if (risk) out.risk = risk;
+      if (Array.isArray(item.pendingOptions)) out.pendingOptions = item.pendingOptions;
+      if (Array.isArray(item.options)) out.options = item.options;
+      if (item.header && typeof item.header === 'object') out.header = item.header;
+      if (item.content && typeof item.content === 'object') out.content = item.content;
+      if (item.requester && typeof item.requester === 'object') out.requester = item.requester;
+      if (item.reviewNote !== undefined && item.reviewNote !== null) out.reviewNote = item.reviewNote;
       return out;
     }
 
@@ -161,6 +288,12 @@ function normalizeItem(raw, label) {
     case 'voice':
       // 本轮不做语音，但条目必须保留：整对象透传（text / fileId / durationMs 及额外字段）。
       return { ...item };
+
+    case 'call':
+      return normalizeCallItem(item, label);
+
+    case 'notice':
+      return normalizeNoticeItem(item, label);
   }
 
   throw badShape(`${label}的 item.kind 不受支持：${kind}`);
@@ -170,7 +303,7 @@ function normalizeEntry(raw, index) {
   const label = `第 ${index + 1} 条闲聊条目`;
   const entry = asObject(raw, label);
   const actor = entry.actor;
-  if (!ACTORS.has(actor)) throw badShape(`${label}的 actor 只能是 agent 或 user`);
+  if (!ACTORS.has(actor)) throw badShape(`${label}的 actor 只能是 agent、user 或 system`);
   const clientMessageId = asOptionalString(entry.clientMessageId, `${label}的 clientMessageId`);
 
   const out = {
@@ -242,7 +375,46 @@ function normalizeStyle(raw) {
   if (style.appearance != null) {
     appearance = { ...asObject(style.appearance, '闲聊风格的 appearance') };
   }
-  return { stylePackId, appearance };
+  const out = { stylePackId, appearance };
+  // 宿主只在「这个 Agent 关掉了通话入口」时下发 false；缺省与 true 都不加键，
+  // 保持既有 loadStyle() 的 deepEqual 契约不变（见 tests/casual_client.test.mjs）。
+  if (style.showCallButton === false) out.showCallButton = false;
+  return out;
+}
+
+/**
+ * 通话能力探测：宿主必须同时具备流式 ASR 与流式 TTS 才允许拨号。
+ * `missing` 只保留认识的缺口名，未知字符串不往下游传。
+ * @param {any} raw
+ */
+function normalizeCallCapability(raw) {
+  const payload = asObject(raw, '通话能力');
+  if (typeof payload.canStreamRecord !== 'boolean') {
+    throw badShape('通话能力的 canStreamRecord 缺失或不是布尔值');
+  }
+  if (typeof payload.canSpeak !== 'boolean') {
+    throw badShape('通话能力的 canSpeak 缺失或不是布尔值');
+  }
+  const missing = Array.isArray(payload.missing)
+    ? payload.missing.filter((entry) => CALL_CAPABILITY_GAPS.has(entry))
+    : [];
+  return { canStreamRecord: payload.canStreamRecord, canSpeak: payload.canSpeak, missing };
+}
+
+/**
+ * 保存通话卡片的回执。`entryId` / `cardId` 取不到就给空串：调用方本来就有这两个值，
+ * 不该因为回执少一个只用于展示的字段就判定整次保存失败。
+ * @param {any} raw
+ */
+function normalizeSaveCallCard(raw) {
+  const result = asObject(raw, '保存通话卡片回执');
+  if (!Array.isArray(result.entries)) throw badShape('保存通话卡片回执的 entries 不是数组');
+  return {
+    ok: result.ok !== false,
+    entryId: asOptionalString(result.entryId, '保存通话卡片回执的 entryId') || '',
+    cardId: asOptionalString(result.cardId, '保存通话卡片回执的 cardId') || '',
+    entries: result.entries.map(normalizeEntry),
+  };
 }
 
 function normalizeSticker(raw, index) {
@@ -306,6 +478,21 @@ function normalizeAttachments(raw) {
 /* ------------------------------------------------------------------ */
 
 /**
+ * @typedef {object} CasualSticker
+ * @property {string} id
+ * @property {string} url
+ * @property {string} [note]
+ */
+
+/**
+ * @typedef {object} CasualStickerPack
+ * @property {string} id
+ * @property {string} name
+ * @property {boolean} editable
+ * @property {CasualSticker[]} stickers
+ */
+
+/**
  * 创建闲聊通道的 HTTP 客户端。
  *
  * @param {object} [options]
@@ -319,8 +506,10 @@ function normalizeAttachments(raw) {
  *   loadPage: (options?: {before?: string}) => Promise<{entries: object[], hasMore: boolean, typing: boolean}>,
  *   send: (message?: object) => Promise<{entryId: string, entries: object[], reset: boolean}>,
  *   markRead: (entryId: string) => Promise<{ok: boolean, reset: boolean}>,
- *   loadStyle: () => Promise<{stylePackId: string, appearance: object|null}>,
- *   loadStickerPacks: () => Promise<{packs: object[]}>,
+ *   loadStyle: () => Promise<{stylePackId: string, appearance: object|null, showCallButton?: false}>,
+ *   loadCallCapability: (overrideAgentId?: string) => Promise<{canStreamRecord: boolean, canSpeak: boolean, missing: string[]}>,
+ *   saveCallCard: (input: {callId: string, cardId: string, callEntryId?: string}) => Promise<{ok: boolean, entryId: string, cardId: string, entries: object[]}>,
+ *   loadStickerPacks: () => Promise<{packs: CasualStickerPack[]}>,
  *   reset: () => Promise<{entryId: string, entries: object[], reset: boolean}>,
  * }}
  */
@@ -365,6 +554,7 @@ export function createCasualClient({ request, agentId, newId = defaultNewId } = 
     return normalizeSummary(raw);
   }
 
+  /** @param {{ before?: string }} [options] */
   async function loadPage({ before } = {}) {
     const query = new URLSearchParams();
     query.set('limit', String(PAGE_LIMIT));
@@ -378,6 +568,13 @@ export function createCasualClient({ request, agentId, newId = defaultNewId } = 
     return normalizePage(raw);
   }
 
+  /**
+   * @param {object} [message]
+   * @param {string} [message.text]
+   * @param {string} [message.stickerId]
+   * @param {object[]} [message.attachments]
+   * @param {string} [message.clientMessageId]
+   */
   async function send({ text, stickerId, attachments, clientMessageId } = {}) {
     const payload = {};
     let hasContent = false;
@@ -442,6 +639,62 @@ export function createCasualClient({ request, agentId, newId = defaultNewId } = 
     return normalizeStyle(raw);
   }
 
+  /**
+   * 通话能力探测（chat.read）。
+   *
+   * 路由不带 agentId 段，id 走 query；不传 override 就用当前 agent。
+   * 宿主只有同时具备流式 ASR 与流式 TTS 才会说 canStreamRecord / canSpeak 都为 true。
+   *
+   * @param {string} [overrideAgentId] 覆盖当前 agentId（闲聊面板还没切过去时用）
+   * @returns {Promise<{ canStreamRecord: boolean, canSpeak: boolean, missing: string[] }>}
+   */
+  async function loadCallCapability(overrideAgentId) {
+    let targetId = currentAgentId;
+    if (overrideAgentId != null) {
+      if (typeof overrideAgentId !== 'string' || overrideAgentId.trim() === '') {
+        throw inputError('agentId 必须是非空字符串');
+      }
+      targetId = overrideAgentId;
+    }
+    if (!targetId) throw new Error('闲聊客户端尚未设置 agentId，无法请求该接口');
+    const query = new URLSearchParams();
+    query.set('agentId', targetId);
+    const raw = await request(`/api/casual/call-capability?${query.toString()}`, { method: 'GET' });
+    return normalizeCallCapability(raw);
+  }
+
+  /**
+   * 把通话中推送的卡片保存到闲聊记录（chat.write）。
+   *
+   * 回执里的 entries 是宿主重算后的整段列表片段：调用方拿它直接并入闲聊列表，
+   * 不必等下一轮轮询。
+   *
+   * @param {{ callId?: string, cardId?: string, callEntryId?: string }} [input]
+   * @returns {Promise<{ ok: boolean, entryId: string, cardId: string, entries: object[] }>}
+   */
+  async function saveCallCard(input = {}) {
+    const { callId, cardId, callEntryId } = input;
+    if (typeof callId !== 'string' || callId.trim() === '') {
+      throw inputError('callId 必须是非空字符串');
+    }
+    if (typeof cardId !== 'string' || cardId.trim() === '') {
+      throw inputError('cardId 必须是非空字符串');
+    }
+    /** @type {{ callId: string, callEntryId?: string }} */
+    const payload = { callId };
+    if (callEntryId != null) {
+      if (typeof callEntryId !== 'string' || callEntryId.trim() === '') {
+        throw inputError('callEntryId 必须是非空字符串');
+      }
+      payload.callEntryId = callEntryId;
+    }
+    const raw = await request(`${agentBase()}/call-cards/${encodeURIComponent(cardId)}/save`, {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    });
+    return normalizeSaveCallCard(raw);
+  }
+
   async function loadStickerPacks() {
     const raw = await request('/api/casual/stickers', { method: 'GET' });
     return normalizeStickerPacks(raw);
@@ -460,6 +713,8 @@ export function createCasualClient({ request, agentId, newId = defaultNewId } = 
     send,
     markRead,
     loadStyle,
+    loadCallCapability,
+    saveCallCard,
     loadStickerPacks,
     reset,
   };

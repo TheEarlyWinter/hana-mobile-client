@@ -15,7 +15,13 @@
 
 import { splitUserContent, imagesFromAttachments } from './attach.js';
 import { parseReferenceBlocks } from './reference-block.js';
-import { belongsToSession, unwrapReplayEvent } from './protocol.js';
+import {
+  belongsToSession,
+  subagentBlocksFromToolEnd,
+  subagentEventFromAgentActivity,
+  subagentEventFromBackgroundTask,
+  unwrapReplayEvent,
+} from './protocol.js';
 import { fileUrlFor, resourceContentUrl } from './file-urls.js';
 import { createEchoGuard } from './echo-guard.js';
 
@@ -49,13 +55,15 @@ import { createEchoGuard } from './echo-guard.js';
  * @property {() => any} showPending
  * @property {() => boolean} hasTurn 有没有活动轮
  * @property {() => void} startAssistantTurn
+ * @property {(options?: {animate?: boolean}) => boolean} [startThinking] 开始实时思考花
+ * @property {() => void} [endThinking] 结束思考花，不结束整轮
  * @property {(text: string, turn?: any, options?: any) => void} addAssistantText
- * @property {(text: string, turn?: any) => void} addThinking
+ * @property {(text: string, turn?: any, options?: {animate?: boolean}) => void} addThinking
  * @property {(name: string, turn?: any, toolState?: string, toolCallId?: any, args?: any) => any} addTool
  * @property {(callId: any, ok?: boolean, meta?: any) => boolean} finishTool
  * @property {(ev: any, options?: any) => void} appendCard
  * @property {(files: Array<any>, host?: any) => boolean} appendFileCards
- * @property {(text: string, images?: Array<any>, files?: Array<any>, ts?: number, references?: Array<any>) => any} appendUser
+ * @property {(text: string, images?: Array<any>, files?: Array<any>, ts?: number, references?: Array<any>, skills?: Array<string>) => any} appendUser
  * @property {(text: string, isError?: boolean) => void} appendSystem
  * @property {() => any} ensureMoodEl
  * @property {(text: string, turn?: any) => void} appendMood
@@ -67,6 +75,10 @@ import { createEchoGuard } from './echo-guard.js';
  * @property {() => void} finishTurn
  * @property {() => void} endSegment 一段流结束（不是整轮）
  * @property {() => void} endStaleStreamingTurns 把屏上残留的 streaming 收掉
+ * @property {(resume?: {turnInputEntryId?: any, modelStep?: any, checkpoint?: any}) => boolean} [resumeHistoryTail]
+ *   按权威续流身份把首屏历史尾部恢复成活动轮。只在 stream_resume 的 runtimeIsStreaming:true
+ *   时可选调用；返回 true 表示真的恢复成了活动轮，false 表示没动（另起一轮是旧语义）。
+ *   没注入/不是函数时行为与以前完全一致。
  */
 
 /**
@@ -95,7 +107,6 @@ import { createEchoGuard } from './echo-guard.js';
  * 「刚发出去的那条」记账（web/echo-guard.js 的实例）。路由只负责核销。
  * @typedef {object} RouterEchoGuard
  * @property {(inputId: string) => boolean} takeEcho
- * @property {(text: string) => boolean} matchesRecent
  */
 
 /** 消息里引用的会话文件（sf_…）→ 资源内容地址。 */
@@ -124,7 +135,12 @@ const DEFAULT_IDLE_RECONCILE_WINDOW_MS = 2000;
  * 除此之外的任何会话事件（正文/思考/工具/状态/回放/结束）都算「有动静」。
  */
 const RECONCILE_NEUTRAL_EVENTS = new Set([
-  'context_usage', 'notification', 'interlude', 'client_message_deduplicated',
+  'context_usage',
+  'notification',
+  'interlude',
+  'client_message_deduplicated',
+  'agent_activity',
+  'session_background_task',
 ]);
 
 /**
@@ -140,9 +156,11 @@ const RECONCILE_NEUTRAL_EVENTS = new Set([
  * @param {() => void|Promise<void>} [options.loadSessions]
  * @param {() => Promise<void>} [options.loadHistory]
  * @param {(folder: string) => string} [options.chatSubtitle]
- * @param {((ev: object) => boolean)|null} [options.handleSubagentEvent]
+ * @param {((ev: Record<string, any>) => boolean)|null} [options.handleSubagentEvent]
  *   子代理（分身）的实时事件，装配时注入 subagent-view.js 的 handleEvent。
  *   路由只负责「把事件送到」，画法与状态都在被注入的模块里（相互不 import）。
+ * @param {((taskId: string) => void)|null} [options.onSubagentTaskRemoved]
+ *   后台子代理任务移除（session_background_task action=remove）时收掉顶栏对应胶囊。
  * @param {((info: object) => void)|null} [options.onTurnEnd]
  *   一轮回复结束的旁路通知（手机通知之类），装配时注入 notifications.onTurnEnd。
  *   info 只放客观事实：{ sessionId, sessionPath, streamId, aborted, truncated,
@@ -154,6 +172,9 @@ const RECONCILE_NEUTRAL_EVENTS = new Set([
  *   还有没有活动轮。装配层用它补历史；重复触发由消费方防抖合并。它抛错只记日志。
  * @param {((ev: object) => void)|null} [options.onFeedChanged]
  *   全局日报变更广播；必须先于无会话/归属过滤转发，不改变聊天流状态。
+ * @param {((ev: object) => void)|null} [options.onPendingDecisionEvent]
+ *   待决审批事件旁听钩子：先于 belongsToSession 转发给闲聊/通话的审批条，
+ *   但**不 return**——事件仍按原路继续给主聊天的审批卡片。
  * @param {((info: { activityToken: number }) => void)|null} [options.onIdleReconcile]
  *   前台恢复对账窗口到期时的旁路通知（窗口内一条事件都没收到、当前会话还在 busy）。
  *   装配层在这里绕过一次 history-pager 的 busy 门禁取最新一页，再自己判断要不要收尾；
@@ -165,6 +186,9 @@ const RECONCILE_NEUTRAL_EVENTS = new Set([
  * @param {((pct: number|null) => void)|null} [options.setContextPercent]
  *   上下文占用（%）的主人：副标题与数字都在注入方（app 传 conversation-controller 的
  *   setContextPercent），路由只转达。不传就只重画副标题，不记数字。
+ * @param {((ev: Record<string, any>) => boolean|void)|null} [options.onSessionControlEvent]
+ *   会话控制与工具审批事件（压缩状态、plan/权限/访问模式、确认弹窗与 tool_grant），
+ *   由装配层注入 sessionControlsWiring.handleEvent。
  * @param {boolean} [options.debug]
  */
 export function createEventRouter({
@@ -180,13 +204,16 @@ export function createEventRouter({
   loadHistory,
   chatSubtitle,
   handleSubagentEvent = null,
+  onSubagentTaskRemoved = null,
   onTurnEnd = null,
   onSessionIdle = null,
   onFeedChanged = null,
+  onPendingDecisionEvent = null,
   onIdleReconcile = null,
   idleReconcileWindowMs = DEFAULT_IDLE_RECONCILE_WINDOW_MS,
   echoGuard = null,
   setContextPercent = null,
+  onSessionControlEvent = null,
   debug = false,
 } = {}) {
   if (!state) throw new TypeError('createEventRouter requires { state }');
@@ -221,8 +248,9 @@ export function createEventRouter({
     'mood_start', 'mood_text', 'mood_end',
     // 工具
     'tool_start', 'tool_call', 'tool_end', 'tool_result',
-    // 卡片
+    // 卡片与审批
     'card_host_confirm', 'card_host_confirmation',
+    'pending_decision_upserted', 'node_operation_approval',
     'interactive_card', 'interactive_card_pending', 'show_card',
     'plugin_card', 'mcp_app_card', 'suggestion_card', 'interactive_artifact',
     // 收尾与出错
@@ -510,7 +538,34 @@ export function createEventRouter({
       return;
     }
 
-    if (!belongsToSession(ev, state.session)) return;
+    // 待决审批的实时通知：闲聊与通话的审批条要它。这里只**旁听**，不 return——
+    // 事件继续走下面的 belongsToSession → onSessionControlEvent，主聊天的审批卡片零回归。
+    if (ev.type === 'pending_decision_upserted' || ev.type === 'pending_decision_settled') {
+      if (typeof onPendingDecisionEvent === 'function') {
+        try {
+          onPendingDecisionEvent(ev);
+        } catch (err) {
+          console.error('[app] onPendingDecisionEvent error:', err);
+        }
+      }
+    }
+
+    const sessionEvent = (ev.type === 'agent_activity' && ev.entry && typeof ev.entry === 'object')
+      ? {
+          ...ev,
+          ...(ev.sessionId == null && ev.entry.sessionId ? { sessionId: ev.entry.sessionId } : {}),
+          ...(ev.sessionPath == null && ev.entry.sessionPath ? { sessionPath: ev.entry.sessionPath } : {}),
+        }
+      : ((ev.type === 'pending_decision_upserted' || ev.type === 'pending_decision_settled')
+          && ev.decision && typeof ev.decision === 'object')
+        ? {
+            ...ev,
+            ...(ev.sessionId == null && (ev.decision.origin?.localOriginSessionId || ev.decision.origin?.sessionId)
+              ? { sessionId: ev.decision.origin.localOriginSessionId || ev.decision.origin.sessionId }
+              : {}),
+          }
+        : ev;
+    if (!belongsToSession(sessionEvent, state.session)) return;
     const type = ev.type;
 
     // 只要还有会话事件进来，就说明流还活着（或宿主有权威状态要告诉我们）：
@@ -553,7 +608,46 @@ export function createEventRouter({
           renderer.appendFileCards([ev.block]);
           return;
         }
+        if (ev.block?.type === 'session_confirmation'
+          || ev.block?.type === 'node_operation_approval'
+          || ev.block?.type === 'tool_grant') {
+          if (typeof onSessionControlEvent === 'function') onSessionControlEvent(ev);
+          return;
+        }
         break;
+      }
+      case 'compaction_accepted':
+      case 'compaction_result':
+      case 'compaction_lifecycle_start':
+      case 'compaction_lifecycle_end':
+      case 'plan_mode':
+      case 'permission_mode':
+      case 'access_mode':
+      case 'confirmation_resolved':
+      case 'pending_decision_upserted':
+      case 'pending_decision_settled':
+      case 'node_operation_approval':
+      case 'node_operation_approval_resolved':
+      case 'slash_result': {
+        if (typeof onSessionControlEvent === 'function') onSessionControlEvent(ev);
+        return;
+      }
+      case 'agent_activity': {
+        const subEv = subagentEventFromAgentActivity(ev);
+        if (subEv && typeof handleSubagentEvent === 'function') handleSubagentEvent(subEv);
+        return;
+      }
+      case 'session_background_task': {
+        const parsed = subagentEventFromBackgroundTask(ev);
+        if (!parsed) return;
+        if (parsed.kind === 'remove') {
+          if (typeof onSubagentTaskRemoved === 'function') onSubagentTaskRemoved(parsed.taskId);
+          return;
+        }
+        if (parsed.kind === 'upsert' && typeof handleSubagentEvent === 'function') {
+          handleSubagentEvent(parsed.event);
+        }
+        return;
       }
       case 'block_update': {
         // 分身的状态补丁：{ taskId, patch: { streamStatus, summary, streamKey, sessionId, agentName } }。
@@ -580,27 +674,39 @@ export function createEventRouter({
           raisePending();
           return;
         }
-        if (!id && echo.matchesRecent(msgText)) {
-          raisePending();
-          return;
-        }
+        // 没有稳定消息 ID 时无法分辨「本端回显」与另一端刚发的同文消息；宁可显示回显，
+        // 也不能按正文静默吞掉真实消息。明确 ID 仍在上面的 takeEcho 分支去重。
         const parsed = splitUserContent(ev.message?.content ?? '', { fileUrl: fileUrlFor, resourceUrl });
         let files = parsed.files;
         let references = parsed.references || [];
-        // displayMessage 里的文本如果是原样带下来的，标记也要一并抽掉
-        if (msgText && (msgText.includes('[SessionFile]') || msgText.includes('[hana_reference]'))) {
+        /** @type {string[]} */
+        const skills = [];
+        const addSkills = (list) => {
+          if (!Array.isArray(list)) return;
+          for (const item of list) {
+            const name = typeof item === 'string' ? item.trim() : '';
+            if (name && !skills.includes(name)) skills.push(name);
+          }
+        };
+        addSkills(parsed.skills);
+        addSkills(ev.message?.skills);
+        addSkills(ev.skills);
+        // displayMessage 里的文本如果是原样带下来的，标记与技能前缀也要一并抽掉
+        if (msgText && (msgText.includes('[SessionFile]') || msgText.includes('[hana_reference]') || msgText.includes('[Use skill:'))) {
           const extra = splitUserContent(msgText, { fileUrl: fileUrlFor, resourceUrl });
           msgText = extra.text;
           files = files.concat(extra.files);
           // 引用块可能只存在于 displayMessage 里，两条路都要收，否则实时消息会丢引用
           references = references.concat(extra.references || []);
+          addSkills(extra.skills);
         }
         const inline = parsed.images;
         const images = inline.length
           ? inline
           : imagesFromAttachments(ev.message?.attachments, { fileUrl: fileUrlFor });
-        if (msgText || images.length || files.length || references.length) {
-          renderer.appendUser(msgText, images, files, Date.now(), references);
+        if (msgText || images.length || files.length || references.length || skills.length) {
+          if (skills.length) renderer.appendUser(msgText, images, files, Date.now(), references, skills);
+          else renderer.appendUser(msgText, images, files, Date.now(), references);
         }
         // 用户消息画完（或者本来就没东西可画）才挂占位块：顺序反过来会挂在气泡上面
         raisePending();
@@ -620,16 +726,21 @@ export function createEventRouter({
       }
       case 'thinking_start':
         if (!renderer.hasTurn()) renderer.startAssistantTurn();
+        // stream_resume 里的缓存思考只回放文本/计数，不起新动画。
+        renderer.startThinking?.({ animate: replayDepth === 0 });
         return;
       case 'thinking_delta':
       case 'thinking': {
         const d = ev.delta ?? ev.text ?? ev.value ?? '';
         if (!d) return;
         if (!renderer.hasTurn()) renderer.startAssistantTurn();
-        renderer.addThinking(d);
+        renderer.startThinking?.({ animate: replayDepth === 0 });
+        renderer.addThinking(d, undefined, { animate: replayDepth === 0 });
         return;
       }
       case 'thinking_end':
+        // 只收思考动画，不结束整轮；摘要仍按原逻辑重画。
+        renderer.endThinking?.();
         renderer.paintCurrentMeta();
         return;
       case 'mood_start':
@@ -670,6 +781,11 @@ export function createEventRouter({
           status: typeof ev.status === 'string' ? ev.status : null,
         };
         renderer.finishTool(callId, ok, meta);
+        if (typeof handleSubagentEvent === 'function') {
+          for (const block of subagentBlocksFromToolEnd(ev)) {
+            handleSubagentEvent({ type: 'content_block', block });
+          }
+        }
         return;
       }
       case 'stream_turn_end': {
@@ -727,6 +843,22 @@ export function createEventRouter({
       }
       case 'stream_resume': {
         streamState.beginReplay(ev);
+        // 首屏历史尾部按权威身份恢复成活动轮。
+        //
+        // 必须在 beginReplay 之后、内嵌事件派发之前：当前模型步的缓存事件要写回恢复出来的
+        // 那一轮，而不是因为 hasTurn()===false 另起一条。宿主每个模型步都换 streamId（旧
+        // streamId 的事件缓存还会被清），所以 streamId 不能当「新回复」判据；这里只认
+        // turnInputEntryId + modelStep，且只有宿主明确说还在生成时才试。
+        // 是否该恢复全部由 resumeHistoryTail 自己判定（缺字段一律 false）。
+        if (ev.runtimeIsStreaming === true && typeof renderer.resumeHistoryTail === 'function') {
+          const restored = renderer.resumeHistoryTail({
+            turnInputEntryId: ev.turnInputEntryId,
+            modelStep: ev.modelStep,
+            checkpoint: ev.checkpoint,
+          }) === true;
+          // 恢复出来的就是「正在跑的那一轮」：随后同一次回复的 status:true 不能把它收掉。
+          if (restored) lastStatusWasStreaming = true;
+        }
         const events = Array.isArray(ev.events) ? ev.events : [];
         // 外层当前运行态；只有严格的 true 才进入冲突分流。缺字段/非布尔走原处理。
         const replayRuntimeStreaming = ev.runtimeIsStreaming === true;
@@ -789,6 +921,13 @@ export function createEventRouter({
         const msg = ev.message || ev.detail || ev.reason || ev.code || '出错了';
         renderer.appendSystem(String(msg), true);
         renderer.finishTurn();
+        // 这一轮以错误结束，但仍是一轮的收尾：旧段的结束元数据（aborted/truncated/streamId）、
+        // status 锁存和流游标都属于上一轮。不在这里清，下一轮收尾时 endTurn 拿到的
+        // 会是「lastSegmentEnd || turnEndInfo(ev)」里的旧段，通知按旧 streamId 去重或带上旧的
+        // aborted 文案。清理口径与 finishIdleWithoutTurn 一致，只是不发「已完成」通知、不排历史补拉。
+        lastSegmentEnd = null;
+        lastStatusWasStreaming = false;
+        streamState.reset();
         return;
       }
       default:

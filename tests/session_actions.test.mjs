@@ -626,6 +626,46 @@ await t('执行器：commitList 抛异常时不 reject，错误也能返回', as
   assert.equal(result.error.message, '渲染炸了');
 });
 
+await t('复审补测：commitList 返回的回滚闭包抛异常时不 reject，仍返回原请求错误', async () => {
+  const requestError = new Error('改名请求炸了');
+  let undoCalls = 0;
+  let optimisticCommits = 0;
+  const holder = { list: makeList() };
+
+  const actions = createSessionActions({
+    fetchImpl: () => Promise.reject(requestError),
+    getList: () => holder.list,
+    commitList: (next, meta) => {
+      holder.list = next;
+      if (meta?.phase !== 'optimistic') return undefined;
+      optimisticCommits += 1;
+      return () => {
+        undoCalls += 1;
+        throw new Error('首页桶回滚炸了');
+      };
+    },
+  });
+
+  const pending = actions.rename(rowA, '新名字');
+  assert.ok(pending instanceof Promise, '执行器必须只返回 Promise');
+
+  let rejectedWith = null;
+  const result = await pending.catch((err) => {
+    rejectedWith = err;
+    return null;
+  });
+
+  assert.equal(rejectedWith, null, '注入的回滚闭包抛错也不得向外 reject');
+  assert.ok(result, '必须解析成失败结果对象');
+  assert.equal(optimisticCommits, 1, '乐观写入只做一次');
+  assert.equal(undoCalls, 1, '请求失败时乐观写入返回的闭包必须被调用，且只调一次');
+  assert.equal(result.ok, false);
+  assert.equal(result.phase, 'request');
+  assert.equal(result.error, requestError, '保留原请求错误对象，不被回滚异常盖住');
+  assert.equal(result.error.message, '改名请求炸了');
+  assert.equal(holder.list[0].title, '会话 A', '抽屉列表仍按 sameList 回滚到原状');
+});
+
 await t('执行器：onError 回调自己抛异常也不会盖住原始错误', async () => {
   const actions = createSessionActions({
     fetchImpl: () => Promise.reject(new Error('网络断了')),

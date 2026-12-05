@@ -1,0 +1,92 @@
+/* web/diagnostics.css — C2 诊断面板
+ *
+ * 一个全屏覆盖层：顶部标题栏 + 可滚动的等宽文本。颜色全部走主题变量，
+ * 深色由 themes/dark.css 统一覆盖（本文件排在它之前）。
+ * 安全区用 --safe-top / --safe-bottom：E18 之后这两个变量在真机上才有值。
+ */
+
+.diagnostics {
+  position: fixed;
+  inset: 0;
+  z-index: 200; /* 必须在设置抽屉（150/151）之上，但低于 lightbox 300 与 toast 9998 */
+  display: flex;
+  flex-direction: column;
+  background: var(--bg, #F8F4ED);
+  color: var(--text, #3B3D3F);
+}
+
+.diagnostics[hidden] {
+  display: none;
+}
+
+.diagnostics-head {
+  flex: 0 0 auto;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: var(--space-12, 12px);
+  padding: calc(var(--safe-top, 0px) + var(--space-12, 12px)) var(--space-16, 16px) var(--space-12, 12px);
+  border-bottom: 1px solid var(--border-soft, rgba(122, 96, 88, 0.14));
+}
+
+.diagnostics-title-group {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  min-width: 0;
+}
+
+.diagnostics-title {
+  font-size: 15px;
+  font-weight: 600;
+  line-height: 1.3;
+}
+
+.diagnostics-sub {
+  font-size: 11px;
+  color: var(--text-soft, rgba(59, 61, 63, 0.62));
+  line-height: 1.3;
+}
+
+.diagnostics-actions {
+  display: flex;
+  align-items: center;
+  gap: var(--space-8, 8px);
+  flex: 0 0 auto;
+}
+
+.diagnostics-btn {
+  appearance: none;
+  border: 1px solid var(--border-soft, rgba(122, 96, 88, 0.18));
+  background: var(--surface-raised, #FFFDF9);
+  color: var(--text, #3B3D3F);
+  font-size: 13px;
+  line-height: 1;
+  padding: 8px 12px;
+  border-radius: var(--radius-sm, 10px);
+  cursor: pointer;
+}
+
+.diagnostics-btn:active {
+  transform: scale(0.97);
+}
+
+.diagnostics-btn[disabled] {
+  opacity: 0.5;
+  cursor: default;
+}
+
+.diagnostics-body {
+  flex: 1 1 auto;
+  margin: 0;
+  padding: var(--space-12, 12px) var(--space-16, 16px) calc(var(--space-12, 12px) + var(--safe-bottom, 0px));
+  overflow: auto;
+  overscroll-behavior: contain;
+  -webkit-overflow-scrolling: touch;
+  font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+  font-size: 12px;
+  line-height: 1.65;
+  white-space: pre-wrap;
+  word-break: break-word;
+  color: var(--text, #3B3D3F);
+}

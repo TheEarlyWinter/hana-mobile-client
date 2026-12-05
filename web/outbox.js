@@ -54,6 +54,48 @@ export const DEFAULT_MAX_ATTEMPTS = 6;
 export const DEFAULT_RETRY_DELAYS = Object.freeze([1000, 2000, 4000, 8000, 16000, 32000]);
 
 /** 条目状态。sending 只在 send 的 Promise 未落定时出现，落盘后重启会回落成 pending。 */
+/** @typedef {'pending' | 'sending' | 'failed'} OutboxStatus */
+/** @typedef {Record<string, unknown>} OutboxAttachment */
+/**
+ * @typedef {object} OutboxItem
+ * @property {string} id
+ * @property {string} sessionKey
+ * @property {string} text
+ * @property {OutboxAttachment[]} attachments
+ * @property {OutboxStatus} status
+ * @property {number} attempts
+ * @property {number} nextAttemptAt
+ * @property {number} createdAt
+ * @property {number} updatedAt
+ * @property {string | null} lastError
+ */
+/**
+ * @typedef {object} OutboxSendPayload
+ * @property {string} id
+ * @property {string} sessionKey
+ * @property {string} text
+ * @property {OutboxAttachment[]} attachments
+ * @property {number} attempt
+ */
+/**
+ * @typedef {object} OutboxStorage
+ * @property {(key: string) => string | null} getItem
+ * @property {(key: string, value: string) => void} setItem
+ * @property {(key: string) => void} [removeItem]
+ */
+/**
+ * @typedef {object} OutboxOptions
+ * @property {(payload: OutboxSendPayload) => Promise<unknown>} [send]
+ * @property {OutboxStorage | null} [storage]
+ * @property {() => number} [now]
+ * @property {(ms: number) => Promise<void>} [sleep]
+ * @property {number} [maxAttempts]
+ * @property {readonly number[]} [retryDelays]
+ */
+/** @typedef {{ sessionKey?: unknown, text?: unknown, attachments?: unknown }} OutboxDraft */
+/** @typedef {Record<string, unknown> & { attempts?: number, nextAttemptAt?: number, createdAt?: number, updatedAt?: number }} PersistedOutboxRecord */
+
+/** @type {Readonly<{ PENDING: 'pending', SENDING: 'sending', FAILED: 'failed' }>} */
 export const OUTBOX_STATUS = Object.freeze({
   PENDING: 'pending',
   SENDING: 'sending',
@@ -115,7 +157,11 @@ function normalizeDelayList(value) {
   return list.length > 0 ? list : [...DEFAULT_RETRY_DELAYS];
 }
 
-/** 附件只做浅拷贝：字符串原样带过去，对象做一层副本，避免外部改到队列里的数据。 */
+/**
+ * 附件只做浅拷贝：字符串原样带过去，对象做一层副本，避免外部改到队列里的数据。
+ * @param {unknown} value
+ * @returns {OutboxAttachment[]}
+ */
 function cloneAttachments(value) {
   if (!Array.isArray(value)) return [];
   const out = [];
@@ -130,14 +176,8 @@ function cloneAttachments(value) {
 /**
  * 建一个待发送队列。
  *
- * @param {object} [options]
- * @param {(payload: { id: string, sessionKey: string, text: string, attachments: object[], attempt: number }) => Promise<any>} [options.send]
+ * @param {OutboxOptions} [options]
  *        真正发送的函数：resolve 算成功（resolve(false) 或 { ok: false } 算失败），reject 算失败。
- * @param {{ getItem: Function, setItem: Function, removeItem?: Function }} [options.storage] 存储后端
- * @param {() => number} [options.now] 当前时间（毫秒）
- * @param {(ms: number) => Promise<void>} [options.sleep] 等待实现，测试可注入假 sleep
- * @param {number} [options.maxAttempts] 最多尝试次数，默认 6
- * @param {readonly number[]} [options.retryDelays] 退避梯度（毫秒），默认 [1000, 2000, 4000, 8000, 16000, 32000]
  */
 export function createOutbox({
   send,
@@ -161,7 +201,7 @@ export function createOutbox({
       : DEFAULT_MAX_ATTEMPTS;
   const delays = normalizeDelayList(retryDelays);
 
-  /** @type {Array<object>} 按加入顺序保存，顺序就是发送顺序 */
+  /** @type {OutboxItem[]} 按加入顺序保存，顺序就是发送顺序 */
   const items = [];
 
   /** 正在跑的那次 flush；并发调用靠它复用。 */
@@ -177,6 +217,7 @@ export function createOutbox({
     return `ob_${stamp}_${seq.toString(36)}_${rand}`;
   }
 
+  /** @param {string} id @returns {OutboxItem | null} */
   function findById(id) {
     for (const item of items) {
       if (item.id === id) return item;
@@ -184,6 +225,7 @@ export function createOutbox({
     return null;
   }
 
+  /** @param {OutboxItem} item @returns {OutboxSendPayload} */
   function payloadOf(item) {
     return {
       id: item.id,
@@ -194,6 +236,7 @@ export function createOutbox({
     };
   }
 
+  /** @param {OutboxItem} item @returns {OutboxItem} */
   function snapshot(item) {
     return {
       id: item.id,
@@ -241,6 +284,10 @@ export function createOutbox({
   }
 
   /** 校验一条从存储读回来的条目；结构不对就返回 null（只丢这一条）。 */
+  /**
+   * @param {PersistedOutboxRecord} raw
+   * @returns {OutboxItem | null}
+   */
   function normalizeItem(raw) {
     if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return null;
     if (typeof raw.id !== 'string' || raw.id === '') return null;
@@ -269,6 +316,7 @@ export function createOutbox({
     const raw = safeGetItem(store, OUTBOX_STORAGE_KEY);
     if (raw == null || raw === '') return;
 
+    /** @type {{ items?: unknown } | null} */
     let parsed;
     try {
       parsed = JSON.parse(raw);
@@ -277,8 +325,12 @@ export function createOutbox({
       return;
     }
 
+    // JSON.parse 结果不可信；保留元素为 unknown，后续仍用原有 Array.isArray 校验容器。
+    /** @type {unknown[] | null} */
     const field =
-      parsed && typeof parsed === 'object' && !Array.isArray(parsed) ? parsed.items : null;
+      parsed && typeof parsed === 'object' && !Array.isArray(parsed)
+        ? /** @type {unknown[]} */ (parsed.items)
+        : null;
     if (!Array.isArray(field)) {
       wipe();
       return;
@@ -287,7 +339,8 @@ export function createOutbox({
     const seen = new Set();
     let dropped = false;
     for (const entry of field) {
-      const item = normalizeItem(entry);
+      // 这里只描述字段袋形状；normalizeItem 首行仍运行时拒绝 null、数组和原始值。
+      const item = normalizeItem(/** @type {PersistedOutboxRecord} */ (entry));
       if (!item || seen.has(item.id)) {
         dropped = true;
         continue;
@@ -328,6 +381,7 @@ export function createOutbox({
    * 发一次。成功出队，失败记退避；返回 'sent' | 'retry' | 'gave-up'。
    * 状态在 await 之前就置成 sending，所以同一实例内不会重复发同一条。
    */
+  /** @param {OutboxItem} item @returns {Promise<'sent' | 'retry' | 'gave-up'>} */
   async function attempt(item) {
     item.status = OUTBOX_STATUS.SENDING;
     item.updatedAt = clock();
@@ -337,11 +391,18 @@ export function createOutbox({
     let error = null;
     try {
       const result = await send(payloadOf(item));
+      // send 的返回值来自注入边界；只在现有 object 检查后读取失败字段。
       // 有的发送函数用 resolve(false) / { ok: false } 表示失败，这两种都不能算成功
       if (result === false) {
         error = 'send-rejected';
-      } else if (result && typeof result === 'object' && result.ok === false) {
-        error = result.error == null ? 'send-rejected' : String(result.error);
+      } else if (
+        result &&
+        typeof result === 'object' &&
+        /** @type {Record<string, unknown>} */ (result).ok === false
+      ) {
+        error = /** @type {Record<string, unknown>} */ (result).error == null
+          ? 'send-rejected'
+          : String(/** @type {Record<string, unknown>} */ (result).error);
       } else {
         ok = true;
       }
@@ -401,20 +462,40 @@ export function createOutbox({
   /**
    * 把队列里到期的条目按顺序发一遍。
    * 正在跑时再调会复用同一次（同一个 Promise），不会重复发送。
+   * 唯一的例外：复用的那一趟只是「跑一趟」，而这次要求 wait=true——这时排在它后面
+   * 补一趟「等到期」。否则要等的调用方拿到的是一个没等完就结束的结果（剩余条目的
+   * nextDueAt 还没到，却被当成已清完），刚重连时「把队列清干净」就会漏发。
    *
    * @param {{ wait?: boolean }} [options] wait=true 时没到期的条目会被等（用注入的 sleep），
    *        适合「刚重连，把队列清干净」这种场景；默认只跑一趟就返回。
    * @returns {Promise<{ sent: string[], failed: string[], remaining: number, nextDueAt: number | null }>}
    */
   function flush(options = {}) {
-    if (inflight) return inflight;
     const wait = Boolean(options && options.wait);
-    let chained = null;
-    chained = runFlush(wait).finally(() => {
-      if (inflight === chained) inflight = null;
-    });
-    inflight = chained;
-    return chained;
+
+    if (!inflight) {
+      let started = null;
+      started = runFlush(wait).finally(() => {
+        if (inflight === started) inflight = null;
+      });
+      inflight = started;
+      return started;
+    }
+
+    if (!wait) return inflight;
+
+    // 仍然共用 inflight 这一把单飞锁（不两轮并发）：等前一趟收尾，再带着 wait 跑一趟。
+    // 前一趟的异常归它自己的调用方，不能挡住这一轮要的结果。
+    const previous = inflight;
+    let queued = null;
+    queued = previous
+      .catch(() => {})
+      .then(() => runFlush(true))
+      .finally(() => {
+        if (inflight === queued) inflight = null;
+      });
+    inflight = queued;
+    return queued;
   }
 
   /**
@@ -422,7 +503,7 @@ export function createOutbox({
    * 注意：内部会跑一次 flush，顺带把其他到期条目也发掉。
    *
    * @param {string} id
-   * @returns {Promise<{ ok: boolean, reason?: string, sent?: boolean, item?: object | null }>}
+   * @returns {Promise<{ ok: boolean, reason?: string, sent?: boolean, item?: OutboxItem | null }>}
    */
   async function retry(id) {
     const item = findById(id);
@@ -451,7 +532,7 @@ export function createOutbox({
 
   /**
    * 入队一条待发消息。
-   * @param {{ sessionKey?: string, text?: string, attachments?: object[] }} draft
+   * @param {OutboxDraft} draft
    * @returns {string} 这条消息的稳定 id（重试、定位都用它）
    */
   function enqueue({ sessionKey = '', text = '', attachments = [] } = {}) {

@@ -21,6 +21,16 @@
  * 纯逻辑 + 一个显式注入的 service；不碰 DOM、不读全局 S。
  */
 
+import {
+  buildWorkspaceContentUrl as defaultBuildWorkspaceContentUrl,
+  isHanaStoragePath,
+  matchAgentDeskPath,
+  matchWorkspaceByLabel as defaultMatchWorkspaceByLabel,
+  matchWorkspaceRoot,
+  matchWorkspaceRootsByLabel,
+  workspaceUrlForFile as defaultWorkspaceUrlForFile,
+} from './file-source.js';
+
 /** 会话文件（sf_… 这种 fileId）→ 服务端的资源内容地址。 */
 export function resourceContentUrl(fileId) {
   if (typeof fileId !== 'string' || !fileId.trim()) return null;
@@ -90,11 +100,36 @@ export function thumbUrlFor(file) {
 }
 
 /**
+ * @typedef {object} FileUrlsSession
+ * @property {string|null} [agentId]
+ * @property {string|null} [workspaceMountId]
+ * @property {string|null} [workspaceLabel]
+ * @property {string|null} [folder]
+ * @property {string|null} [cwd]
+ */
+
+/**
+ * @typedef {object} FileUrlsRoot
+ * @property {string} mountId
+ * @property {string} path
+ * @property {string} [label]
+ * @property {boolean} [rootAvailable]
+ */
+
+/**
+ * @typedef {object} FileUrlsPrincipal
+ * @property {string|number} [id]
+ * @property {string|number} [userId]
+ * @property {string} [name]
+ * @property {string} [email]
+ */
+
+/**
  * @param {object} [options]
  * @param {{ listRoots: () => Promise<any> }} [options.service] 工作区服务（/api/studio/workspaces）
- * @param {() => object|null} [options.getSession] 当前会话（找 agentId / workspaceMountId / label）
- * @param {() => object|null} [options.getPrincipal] 当前登录身份（工作区根缓存按人隔离）
- * @param {(file: object, roots: Array<{mountId: string, path: string}>, agentId: string) => string|null} [options.workspaceUrlForFile]
+ * @param {() => FileUrlsSession|null} [options.getSession] 当前会话（找 agentId / workspaceMountId / label）
+ * @param {() => FileUrlsPrincipal|null} [options.getPrincipal] 当前登录身份（工作区根缓存按人隔离）
+ * @param {(file: object, roots: Array<FileUrlsRoot>, agentId: string) => string|null} [options.workspaceUrlForFile]
  * @param {(filePath: string, label: string) => ({subdir: string, name: string}|null)} [options.matchWorkspaceByLabel]
  * @param {(parts: object) => string|null} [options.buildWorkspaceContentUrl]
  */
@@ -102,9 +137,9 @@ export function createSessionFileUrls({
   service,
   getSession = () => null,
   getPrincipal = () => null,
-  workspaceUrlForFile,
-  matchWorkspaceByLabel,
-  buildWorkspaceContentUrl,
+  workspaceUrlForFile = defaultWorkspaceUrlForFile,
+  matchWorkspaceByLabel = defaultMatchWorkspaceByLabel,
+  buildWorkspaceContentUrl = defaultBuildWorkspaceContentUrl,
 } = {}) {
   if (!service || typeof service.listRoots !== 'function') {
     throw new TypeError('createSessionFileUrls requires { service.listRoots }');
@@ -160,8 +195,13 @@ export function createSessionFileUrls({
     const request = service.listRoots()
       .then((res) => {
         const list = (res?.workspaces || [])
-          .filter((w) => w && typeof w.mountId === 'string' && typeof w.nativeRootPath === 'string')
-          .map((w) => ({ mountId: w.mountId, path: w.nativeRootPath }));
+          .filter((w) => w && typeof w.mountId === 'string' && w.rootAvailable !== false)
+          .map((w) => ({
+            mountId: w.mountId,
+            path: typeof w.nativeRootPath === 'string' ? w.nativeRootPath : '',
+            label: typeof w.label === 'string' ? w.label : '',
+            rootAvailable: w.rootAvailable !== false,
+          }));
         if (!ownsCache()) return list;   // 旧代次 / 旧身份 / 已被新请求接替：不写当前缓存
         roots = list;
         rootsOwner = requestOwner;
@@ -199,12 +239,30 @@ export function createSessionFileUrls({
       list = [];   // 取根失败不阻断：还能靠会话自带的 mountId + 工作区目录名反推
     }
     const agentId = session?.agentId || '';
+    const buildContentUrl = buildWorkspaceContentUrl || defaultBuildWorkspaceContentUrl;
+    const targetPath = file?.filePath;
     // 1) 能枚举到带真实路径的工作区根，就精确匹配
-    // 2) 手机身份拿不到根路径：用会话自带的 mountId + 工作区目录名反推相对路径
     let url = workspaceUrlForFile ? workspaceUrlForFile(file, list, agentId) : null;
-    if (!url && session?.workspaceMountId && matchWorkspaceByLabel && buildWorkspaceContentUrl) {
-      const rel = matchWorkspaceByLabel(file?.filePath, session.workspaceLabel || session.folder);
-      if (rel) url = buildWorkspaceContentUrl({ ...rel, mountId: session.workspaceMountId, agentId });
+    // 2) Code 会话自带 cwd + workspaceMountId：即便宿主对手机隐去 listRoots 路径，也能精确匹配前缀
+    if (!url && session?.workspaceMountId && session?.cwd && buildContentUrl) {
+      const hit = matchWorkspaceRoot(targetPath, [{ mountId: session.workspaceMountId, path: session.cwd }]);
+      if (hit) url = buildContentUrl({ ...hit, agentId });
+    }
+    // 3) 手机身份拿不到根路径：用会话自带的 mountId + 工作区目录名反推相对路径（排除 .hanako 内置附件目录）
+    if (!url && session?.workspaceMountId && matchWorkspaceByLabel && buildContentUrl && !isHanaStoragePath(targetPath)) {
+      const rel = matchWorkspaceByLabel(targetPath, session.workspaceLabel || session.folder);
+      if (rel) url = buildContentUrl({ ...rel, mountId: session.workspaceMountId, agentId });
+    }
+    // 4) 会话未挂载工作区或文件落在另一已挂载工作区（如 Chat/Code 写入 MediaLib）：
+    //    从可用挂载列表里，对未暴露 nativeRootPath 的根按 label 唯一匹配
+    if (!url && list.length && buildContentUrl) {
+      const hit = matchWorkspaceRootsByLabel(targetPath, list);
+      if (hit) url = buildContentUrl({ ...hit, agentId });
+    }
+    // 5) Agent 默认桌面（.hanako/agents/<id>/desk/...）映射到 mountId=default
+    if (!url && buildContentUrl) {
+      const desk = matchAgentDeskPath(targetPath);
+      if (desk) url = buildContentUrl(desk);
     }
     return url || null;
   }

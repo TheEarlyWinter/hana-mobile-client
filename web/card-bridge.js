@@ -6,7 +6,7 @@
  * 3. 活跃上下文与竞态拦截：confirm pending 与 prepare pending 恢复后，二次核验 frame 挂载、未被注销且 sessionId/sessionPath 精确一致；
  * 4. 严谨权限与实体校验：chat 隐式派生 sessions.read/write（不派生 sessions.create），正则验证 chat-card 实体，严密校验 scopes；
  * 5. 协议集中适配：规范映射 host.capabilities / state.get / state.set / tool.invoke / emit / track / data.get；
- * 6. 宿主第二道确认 handleHostConfirmation：严格匹配正在 pending invoke 的卡片，独立弹窗二次确认，发送 confirmed/rejected POST；
+ * 6. 宿主第二道确认 handleHostConfirmation：严格匹配正在 pending invoke 的卡片，独立弹窗二次确认，提交 pending-decisions 裁决；
  * 7. 文档通道：register 生成 256-bit nonce，SDK 从受控 meta / URL fragment 读取并通过一次性 MessageChannel 连接；窗口裸请求一律拒绝；
  * 8. 预算与缓存：invoke input 64KiB/节点/深度上限，响应 256KiB、缓存 512KiB/100 条，超限不进入确认/API/缓存。
  */
@@ -131,9 +131,11 @@ function measureBoundedJson(value, limits) {
   return bytes;
 }
 
+/** @typedef {Error & { code?: string, status?: number }} CardBridgeError */
+
 function validateInvokeInput(input) {
   if (!isPlainObject(input)) {
-    const err = new Error('tool.invoke input must be a plain object');
+    const err = /** @type {CardBridgeError} */ (new Error('tool.invoke input must be a plain object'));
     err.code = 'CARD_INVOKE_INPUT_INVALID';
     throw err;
   }
@@ -145,7 +147,7 @@ function validateInvokeInput(input) {
       maxDepth: MAX_INVOKE_DEPTH,
     });
   } catch (cause) {
-    const err = new Error(`tool.invoke input rejected: ${cause.message}`);
+    const err = /** @type {CardBridgeError} */ (new Error(`tool.invoke input rejected: ${cause.message}`));
     err.code = cause.message === 'circular' || cause.message === 'unserializable'
       ? 'CARD_INVOKE_INPUT_INVALID'
       : 'CARD_INVOKE_INPUT_TOO_LARGE';
@@ -153,7 +155,7 @@ function validateInvokeInput(input) {
   }
   const exact = getJsonByteLength(input);
   if (!Number.isFinite(exact) || exact > MAX_INVOKE_INPUT_BYTES) {
-    const err = new Error(`tool.invoke input exceeds ${MAX_INVOKE_INPUT_BYTES} bytes`);
+    const err = /** @type {CardBridgeError} */ (new Error(`tool.invoke input exceeds ${MAX_INVOKE_INPUT_BYTES} bytes`));
     err.code = 'CARD_INVOKE_INPUT_TOO_LARGE';
     throw err;
   }
@@ -219,6 +221,9 @@ function normalizeCapability(raw) {
  * @param {Function} [options.confirmAction] 动作确认弹窗回调 async ({ title, message, details }) => boolean
  * @param {Function} [options.getActiveContext] 获取当前活跃前台会话 () => ({ sessionId, sessionPath?, isVisible })
  * @param {Function} [options.getPrincipal] 获取当前登录主体 () => ({ scopes: string[] })
+ * @param {Pick<Crypto, 'getRandomValues'> | null} [options.crypto] Web Crypto 实例（用于生成 nonce）
+ * @param {() => number} [options.now] 当前时间源（默认 Date.now）
+ * @param {((confirmId: string) => void) | null} [options.onClaimConfirmation] 卡片桥接认领本地确认后清理重复浮卡的回调
  */
 export function createCardBridge({
   api,
@@ -227,7 +232,8 @@ export function createCardBridge({
   getActiveContext,
   getPrincipal,
   crypto: cryptoImpl = globalThis.crypto,
-  now = () => Date.now()
+  now = () => Date.now(),
+  onClaimConfirmation = null
 } = {}) {
   // Map<iframe, { iframe, context, cache: Map, pending: Set, actionLock: boolean, pendingInvoke: object|null }>
   const registeredFrames = new Map();
@@ -929,6 +935,15 @@ export function createCardBridge({
             });
             break;
           }
+          // 与 state:get / state:set / tools:invoke / events:emit 同构：会话不再是前台可见时
+          // 一律不落盘（fail-closed），不能拿「iframe 还挂在树上」当活跃判定
+          if (!isContextActive(context)) {
+            replyToFrame(record, event.source, reqId, false, {
+              code: 'CARD_CONTEXT_INACTIVE',
+              error: 'Session is not active or card is not visible'
+            });
+            break;
+          }
 
           const trackBody = {
             cardEntityId: context.cardEntityId,
@@ -973,6 +988,14 @@ export function createCardBridge({
             replyToFrame(record, event.source, reqId, false, {
               code: 'CARD_HOST_IDENTITY_MISSING',
               error: 'Card identity is missing or invalid'
+            });
+            break;
+          }
+          // 同上：读宿主数据同样属于「只给前台活跃会话」的能力，与 state:get 保持一致
+          if (!isContextActive(context)) {
+            replyToFrame(record, event.source, reqId, false, {
+              code: 'CARD_CONTEXT_INACTIVE',
+              error: 'Session is not active or card is not visible'
             });
             break;
           }
@@ -1217,19 +1240,24 @@ export function createCardBridge({
     // 记录进入确认时的 invoke 身份；恢复后必须是同一个对象，不能被新 invoke 顶替
     const pendingInvokeAtConfirm = matchedRecord.pendingInvoke;
     handledConfirmIds.add(confirmId);
+    try {
+      onClaimConfirmation?.(confirmId);
+    } catch {
+      // 清理重复浮卡失败不影响确认流程
+    }
     while (handledConfirmIds.size > MAX_HANDLED_CONFIRM_IDS) {
       const oldest = handledConfirmIds.values().next().value;
       handledConfirmIds.delete(oldest);
     }
 
     const postConfirm = async (allow) => {
-      const action = allow ? 'confirmed' : 'rejected';
-      const res = await api(`/api/confirm/${encodeURIComponent(confirmId)}`, {
+      const optionId = allow ? 'approve_once' : 'deny';
+      const res = await api(`/api/pending-decisions/card_capability/${encodeURIComponent(confirmId)}/answer`, {
         method: 'POST',
-        body: JSON.stringify({ action })
+        body: JSON.stringify({ optionId, surface: 'mobile' })
       });
       if (!res || res.ok !== true) {
-        const err = new Error(res?.error || res?.message || 'Host confirmation response was not ok');
+        const err = /** @type {CardBridgeError} */ (new Error(res?.error || res?.message || 'Host confirmation response was not ok'));
         err.code = res?.code || 'CARD_HOST_CONFIRM_FAILED';
         err.status = res?.status;
         throw err;

@@ -106,15 +106,18 @@ const routes = {
   },
   '/api/sessions': [],
   '/api/studio/workspaces': ROOTS_RESPONSE,
-  '/api/mobile/workspace/files': { ok: true, files: [] },
+  '/api/workspace/files': { ok: true, files: [] },
 };
 
 const fetchLog = [];
+let workspaceRootsGate = null;
 globalThis.fetch = async (url) => {
   const key = String(url).split('?')[0];
   fetchLog.push(key);
   if (!(key in routes)) throw new Error(`unexpected fetch: ${key}`);
-  const body = routes[key];
+  const body = key === '/api/studio/workspaces' && workspaceRootsGate
+    ? await workspaceRootsGate.promise
+    : routes[key];
   return {
     ok: true,
     status: 200,
@@ -150,6 +153,14 @@ globalThis.WebSocket = class {
 await import('../web/app.js');
 
 const delay = (ms) => new Promise((r) => setTimeout(r, ms));
+const deferred = () => {
+  let resolve;
+  const promise = new Promise((r) => { resolve = r; });
+  return { promise, resolve };
+};
+async function flushMicrotasks(times = 12) {
+  for (let i = 0; i < times; i += 1) await Promise.resolve();
+}
 
 async function waitFor(pred, label, timeoutMs = 3000) {
   const started = Date.now();
@@ -269,6 +280,55 @@ await t('具名根条数与宿主响应一致，不凭空增删', async () => {
     fetchLog.includes('/api/studio/workspaces'),
     '取根必须真的走 GET /api/studio/workspaces，而不是从 bootstrap 猜'
   );
+});
+
+await t('首页取根迟到且当前 Agent 已切换：不得打开旧 Agent 的工作区', async () => {
+  const gate = deferred();
+  workspaceRootsGate = gate;
+  const before = fetchLog.filter((key) => key === '/api/studio/workspaces').length;
+  const p = armProbe();
+  try {
+    S.session = null;
+    S.currentAgent = { id: 'agent-before', name: '旧助手' };
+    getEl('homeWorkspaceChip').dispatchEvent('click');
+    await waitFor(
+      () => fetchLog.filter((key) => key === '/api/studio/workspaces').length > before,
+      '首页工作区请求开始',
+    );
+    S.currentAgent = { id: 'agent-after', name: '新助手' };
+    gate.resolve(ROOTS_RESPONSE);
+    await flushMicrotasks();
+
+    assert.deepEqual(p.setRoots, [], '迟到结果不能再改写根列表');
+    assert.deepEqual(p.open, [], '切换 Agent 后不得导航到旧 Agent 的工作区');
+  } finally {
+    gate.resolve(ROOTS_RESPONSE);
+    workspaceRootsGate = null;
+  }
+});
+
+await t('聊天取根迟到且当前会话已切换：不得打开旧会话的工作区', async () => {
+  const gate = deferred();
+  workspaceRootsGate = gate;
+  const before = fetchLog.filter((key) => key === '/api/studio/workspaces').length;
+  const p = armProbe();
+  try {
+    S.session = { agentId: 'agent-before', path: 'old-path', sessionId: 'old-session' };
+    getEl('btnWorkspace').dispatchEvent('click');
+    await waitFor(
+      () => fetchLog.filter((key) => key === '/api/studio/workspaces').length > before,
+      '聊天工作区请求开始',
+    );
+    S.session = { agentId: 'agent-after', path: 'new-path', sessionId: 'new-session' };
+    gate.resolve(ROOTS_RESPONSE);
+    await flushMicrotasks();
+
+    assert.deepEqual(p.setRoots, [], '旧会话的迟到结果不能覆盖根列表');
+    assert.deepEqual(p.open, [], '切换会话后不得导航到旧 Agent 的工作区');
+  } finally {
+    gate.resolve(ROOTS_RESPONSE);
+    workspaceRootsGate = null;
+  }
 });
 
 if (bad > 0) {

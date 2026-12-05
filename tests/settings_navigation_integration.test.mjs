@@ -478,7 +478,7 @@ await t('打开设置按目标会话自己的 Agent 取模型，不用当前 Age
     : modelsFor(params.sessionPath));
 
   await openListSession(SESSION_A2);
-  await waitFor(() => chipText() === 'model-2', 'A2 会话 chip 应退回其 Agent 的 chatModel');
+  await waitFor(() => chipText() === 'Model Two', 'A2 会话 chip 应退回其 Agent 的 chatModel 展示名');
 
   const before = net.calls.length;
   getEl('btnSettings').dispatchEvent({ type: 'click' });

@@ -731,6 +731,318 @@ await t('菜单：destroy 移除自己的节点，之后 open 不再工作', () 
   assert.equal(menu.open({ message: LAST_ASSISTANT, context: { session: SESSION, streaming: false } }), false);
 });
 
+await t('enableExport 启用「分享」与「存为 .md」及适配器执行', async () => {
+  const result = actionsForMessage(LAST_ASSISTANT, {
+    session: { ...SESSION, title: '测试会话' },
+    streaming: false,
+    enableExport: true,
+    agentName: 'Hana',
+  });
+  const ids = result.actions.map((a) => a.id);
+  assert.ok(ids.includes('share'), '应包含 share 入口');
+  assert.ok(ids.includes('save-md'), '应包含 save-md 入口');
+
+  const shared = [];
+  const shareRes = await runMessageAction(
+    result.actions.find((a) => a.id === 'share'),
+    { shareText: async (payload) => { shared.push(payload); return true; } },
+  );
+  assert.equal(shareRes.ok, true);
+  assert.equal(shared.length, 1);
+  assert.equal(shared[0].text, LAST_ASSISTANT.text);
+
+  const saved = [];
+  const saveRes = await runMessageAction(
+    result.actions.find((a) => a.id === 'save-md'),
+    {
+      saveTextFile: async (content, filename) => {
+        saved.push({ content, filename });
+        return { ok: true, uri: '测试会话.md' };
+      },
+    },
+  );
+  assert.equal(saveRes.ok, true);
+  assert.match(saveRes.message, /下载\/Hana\/测试会话\.md/);
+  assert.match(saved[0].content, /^# Hana\n\n/);
+});
+
+await t('branch_actions_require_durable_target_and_idle_source', () => {
+  const homeSession = {
+    sessionId: 'sess_branch_1',
+    path: 'C:\\hana\\sessions\\branch.jsonl',
+    namespace: 'home',
+  };
+  const codeSession = {
+    sessionId: 'sess_code_1',
+    path: 'C:\\hana\\sessions\\code.jsonl',
+    namespace: 'code',
+  };
+  const userTarget = { role: 'user', entryId: 'raw-u-6' };
+  const assistantTarget = { role: 'assistant_turn', turnInputEntryId: 'raw-u-6' };
+
+  // 1. 旧调用方未注入 enableSessionBranches 时完全隐藏，原动作保持不变
+  const legacy = actionsForMessage({ ...LAST_ASSISTANT, forkTarget: assistantTarget }, {
+    session: homeSession,
+    streaming: false,
+  });
+  assert.equal(actionById(legacy, 'create-sub-conversation'), null, '未开启功能时不应出现创建子对话');
+  assert.equal(actionById(legacy, 'fork-session'), null, '未开启功能时不应出现分支为新会话');
+  assert.equal(actionById(legacy, 'copy').available, true);
+  assert.equal(actionById(legacy, 'quote').available, true);
+  assert.equal(actionById(legacy, 'retry').available, true);
+
+  // 2. 正在生成时两个创建动作均禁用，复制/引用不受影响
+  const streamingRes = actionsForMessage({ ...OLD_ASSISTANT, forkTarget: assistantTarget }, {
+    session: homeSession,
+    streaming: true,
+    enableSessionBranches: true,
+  });
+  for (const id of ['create-sub-conversation', 'fork-session']) {
+    const act = actionById(streamingRes, id);
+    assert.ok(act, `应包含 ${id}`);
+    assert.equal(act.available, false);
+    assert.equal(act.hidden, false);
+    assert.equal(act.reasonCode, 'streaming');
+    assert.equal(act.plan, null);
+  }
+  assert.equal(actionById(streamingRes, 'copy').available, true);
+  assert.equal(actionById(streamingRes, 'quote').available, true);
+
+  // 3. 实时消息/无可靠 target（哪怕有显示序号 id）时置灰并提示「重新打开会话后可用」
+  const liveRes = actionsForMessage({ id: '42', role: 'user', text: '实时正文', forkTarget: null }, {
+    session: homeSession,
+    streaming: false,
+    enableSessionBranches: true,
+  });
+  for (const id of ['create-sub-conversation', 'fork-session']) {
+    const act = actionById(liveRes, id);
+    assert.ok(act);
+    assert.equal(act.available, false);
+    assert.equal(act.hidden, false);
+    assert.match(act.reason, /重新打开会话后可用/);
+    assert.equal(act.plan, null);
+  }
+
+  // 4. 缺少稳定 sessionId 或 namespace 非 home/code 时置灰
+  const noIdRes = actionsForMessage({ ...OLD_USER, forkTarget: userTarget }, {
+    session: { path: 'C:\\hana\\sessions\\no-id.jsonl', namespace: 'home' },
+    streaming: false,
+    enableSessionBranches: true,
+  });
+  assert.equal(actionById(noIdRes, 'fork-session').available, false);
+  assert.equal(actionById(noIdRes, 'fork-session').hidden, false);
+
+  const badNsRes = actionsForMessage({ ...OLD_USER, forkTarget: userTarget }, {
+    session: { sessionId: 'sess_x', path: 'C:\\hana\\sessions\\x.jsonl', namespace: 'desk' },
+    streaming: false,
+    enableSessionBranches: true,
+  });
+  assert.equal(actionById(badNsRes, 'create-sub-conversation').available, false);
+  assert.equal(actionById(badNsRes, 'create-sub-conversation').hidden, false);
+
+  // 5. 空闲 + 历史可靠 target + 合法 session（user & assistant，home & code）可用且 plan 契约精确
+  const userOk = actionsForMessage({ ...OLD_USER, forkTarget: userTarget }, {
+    session: codeSession,
+    streaming: false,
+    enableSessionBranches: true,
+  });
+  const userSub = actionById(userOk, 'create-sub-conversation');
+  const userFork = actionById(userOk, 'fork-session');
+  assert.equal(userSub.available, true);
+  assert.equal(userSub.hidden, false);
+  assert.deepEqual(userSub.plan, {
+    kind: 'create-sub-conversation',
+    target: userTarget,
+    session: codeSession,
+    sourceRole: 'user',
+    quotedText: OLD_USER.text,
+  });
+  assert.equal(userFork.available, true);
+  assert.deepEqual(userFork.plan, {
+    kind: 'fork-session',
+    target: userTarget,
+    session: codeSession,
+    sourceRole: 'user',
+    quotedText: OLD_USER.text,
+  });
+
+  const assistantOk = actionsForMessage({ ...OLD_ASSISTANT, forkTarget: assistantTarget }, {
+    session: homeSession,
+    streaming: false,
+    enableSessionBranches: true,
+  });
+  const assistantSub = actionById(assistantOk, 'create-sub-conversation');
+  const assistantFork = actionById(assistantOk, 'fork-session');
+  assert.equal(assistantSub.available, true);
+  assert.deepEqual(assistantSub.plan, {
+    kind: 'create-sub-conversation',
+    target: assistantTarget,
+    session: homeSession,
+    sourceRole: 'assistant',
+    quotedText: OLD_ASSISTANT.text,
+  });
+  assert.equal(assistantFork.available, true);
+  assert.deepEqual(assistantFork.plan, {
+    kind: 'fork-session',
+    target: assistantTarget,
+    session: homeSession,
+    sourceRole: 'assistant',
+    quotedText: OLD_ASSISTANT.text,
+  });
+
+  // 助手分支在菜单中附注「包含本轮完整回复」
+  const doc = createMockDocument();
+  const menu = createMessageActionsMenu({ mount: doc.body, document: doc, onRun: () => {} });
+  menu.open({
+    message: { ...OLD_ASSISTANT, forkTarget: assistantTarget },
+    context: { session: homeSession, streaming: false, enableSessionBranches: true },
+  });
+  const forkBtn = doc.body.querySelector('[data-action="fork-session"]');
+  assert.ok(forkBtn);
+  const noteEl = forkBtn.querySelector('.msg-actions-reason');
+  assert.ok(noteEl, '助手分支菜单项应渲染附注节点');
+  assert.match(noteEl.textContent, /包含本轮完整回复/);
+  menu.destroy();
+});
+
+await t('菜单分组：顶部 4 宫格高频区 + 分支卡片 + 其余动作卡片，列数随可见项自适应', () => {
+  const doc = createMockDocument();
+  const runs = [];
+  const menu = openMenu(doc, runs);
+  const assistantTarget = { role: 'assistant_turn', turnInputEntryId: 'raw-u-12' };
+
+  menu.open({
+    message: { ...LAST_ASSISTANT, forkTarget: assistantTarget },
+    context: {
+      session: { ...SESSION, namespace: 'home' },
+      streaming: false,
+      enableExport: true,
+      enableSessionBranches: true,
+      agentName: '日下晴',
+    },
+  });
+
+  const grid = doc.body.querySelector('.msg-actions-grid');
+  assert.ok(grid, '应渲染顶部快捷宫格');
+  assert.equal(grid.getAttribute('data-cols'), '4', '四个高频动作应为 4 列');
+  assert.deepEqual(
+    grid.querySelectorAll('.msg-actions-tile').map((n) => n.getAttribute('data-action')),
+    ['copy', 'select-text', 'quote', 'share'],
+  );
+
+  const branchGroup = doc.body.querySelector('.msg-actions-group-branch');
+  assert.ok(branchGroup, '开启分支能力时应渲染独立分支分组卡片');
+  assert.deepEqual(
+    branchGroup.querySelectorAll('.msg-actions-row').map((n) => n.getAttribute('data-action')),
+    ['create-sub-conversation', 'fork-session'],
+  );
+
+  const secondaryGroup = doc.body.querySelector('.msg-actions-group-secondary');
+  assert.ok(secondaryGroup, '其余动作应归入独立卡片');
+  assert.deepEqual(
+    secondaryGroup.querySelectorAll('.msg-actions-row').map((n) => n.getAttribute('data-action')),
+    ['save-md', 'retry'],
+  );
+
+  // 未开启导出/分支时，快捷宫格应自动收缩为 2 列（复制全文 + 引用），且不画空分支卡片
+  menu.open({
+    message: OLD_ASSISTANT,
+    context: { session: SESSION, streaming: false },
+  });
+  const compactGrid = doc.body.querySelector('.msg-actions-grid');
+  assert.ok(compactGrid);
+  assert.equal(compactGrid.getAttribute('data-cols'), '2');
+  assert.deepEqual(
+    compactGrid.querySelectorAll('.msg-actions-tile').map((n) => n.getAttribute('data-action')),
+    ['copy', 'quote'],
+  );
+  assert.equal(doc.body.querySelector('.msg-actions-group-branch'), null);
+  assert.equal(doc.body.querySelector('.msg-actions-group-secondary'), null);
+
+  menu.destroy();
+});
+
+await t('分支轻浮卡：只展示子对话与分支两项，含未落盘禁用态、锚点二次点击切换与 Escape 关闭', () => {
+  const doc = createMockDocument();
+  const runs = [];
+  const menu = openMenu(doc, runs);
+  const anchor = doc.createElement('button');
+  anchor.classList = {
+    _set: new Set(),
+    add(c) { this._set.add(c); },
+    remove(c) { this._set.delete(c); },
+    contains(c) { return this._set.has(c); },
+  };
+  const assistantTarget = { role: 'assistant_turn', turnInputEntryId: 'raw-u-18' };
+
+  // 未开启分支功能时不打开
+  assert.equal(menu.openBranchMenu({
+    message: { ...LAST_ASSISTANT, forkTarget: assistantTarget },
+    context: { session: { ...SESSION, namespace: 'home' }, streaming: false },
+    anchor,
+  }), false);
+  assert.equal(menu.isOpen(), false);
+
+  // 开启分支功能 + 历史落盘消息：只渲染两个分支动作，且附注完整保留
+  assert.equal(menu.openBranchMenu({
+    message: { ...LAST_ASSISTANT, forkTarget: assistantTarget },
+    context: { session: { ...SESSION, namespace: 'home' }, streaming: false, enableSessionBranches: true },
+    anchor,
+  }), true);
+  assert.equal(menu.isOpen(), true);
+  assert.equal(anchor.classList.contains('is-active'), true);
+
+  const pop = doc.body.querySelector('.msg-branch-pop');
+  assert.ok(pop, '应渲染分支二选一轻浮卡');
+  const items = pop.querySelectorAll('.msg-actions-item');
+  assert.deepEqual(
+    items.map((n) => n.getAttribute('data-action')),
+    ['create-sub-conversation', 'fork-session'],
+  );
+  assert.match(items[1].querySelector('.msg-actions-reason').textContent, /包含本轮完整回复/);
+
+  // 再次点击同一锚点应切换收起
+  assert.equal(menu.openBranchMenu({
+    message: { ...LAST_ASSISTANT, forkTarget: assistantTarget },
+    context: { session: { ...SESSION, namespace: 'home' }, streaming: false, enableSessionBranches: true },
+    anchor,
+  }), false);
+  assert.equal(menu.isOpen(), false);
+  assert.equal(anchor.classList.contains('is-active'), false);
+
+  // 未落盘实时消息：两项均为禁用态并提示「重新打开会话后可用」
+  assert.equal(menu.openBranchMenu({
+    message: { ...LAST_ASSISTANT, forkTarget: null },
+    context: { session: { ...SESSION, namespace: 'home' }, streaming: false, enableSessionBranches: true },
+    anchor,
+  }), true);
+  const disabledItems = doc.body.querySelector('.msg-branch-pop').querySelectorAll('.msg-actions-item');
+  assert.equal(disabledItems[0].disabled, true);
+  assert.equal(disabledItems[1].disabled, true);
+  assert.match(disabledItems[0].querySelector('.msg-actions-reason').textContent, /重新打开会话后可用/);
+  disabledItems[0].dispatchEvent({ type: 'click' });
+  assert.equal(runs.length, 0);
+
+  // Escape 关闭
+  const backdrop = doc.body.querySelector('.msg-branch-pop-backdrop');
+  backdrop.dispatchEvent({ type: 'keydown', key: 'Escape' });
+  assert.equal(menu.isOpen(), false);
+
+  // 点击可用项触发 onRun 并关闭浮卡
+  menu.openBranchMenu({
+    message: { ...LAST_ASSISTANT, forkTarget: assistantTarget },
+    context: { session: { ...SESSION, namespace: 'home' }, streaming: false, enableSessionBranches: true },
+    anchor,
+  });
+  const subBtn = doc.body.querySelector('.msg-branch-pop').querySelector('[data-action="create-sub-conversation"]');
+  subBtn.dispatchEvent({ type: 'click' });
+  assert.equal(menu.isOpen(), false);
+  assert.equal(runs.length, 1);
+  assert.equal(runs[0].action.id, 'create-sub-conversation');
+
+  menu.destroy();
+});
+
 if (bad > 0) {
   console.error(`\nFAILED: ${bad} tests failed.`);
   process.exit(1);

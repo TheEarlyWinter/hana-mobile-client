@@ -47,6 +47,14 @@
 export const MAX_PAGES = 30;
 export const MAX_CANVAS_WIDTH = 1600;
 
+/**
+ * 单份 PDF 的读取上限。
+ * 取值依据：整份字节读进来之后 pdf.js 还要再解析一遍（同一份数据会被再复制一次），
+ * 手机分享 / 导出的文档通常远小于 10MB，50MB 已经能盖住绝大多数真实 PDF，
+ * 再大就光「读」这一步就足以把 WebView 撑掉，不如直接让人下载后打开。
+ */
+export const MAX_PDF_BYTES = 50 * 1024 * 1024;
+
 /** pdf.js 只在文件头 1024 字节里找 %PDF-（PDF 规范允许头部前面有垃圾字节）。 */
 const PDF_HEADER_WINDOW = 1024;
 const PDF_HEADER = '%PDF-';
@@ -142,11 +150,14 @@ function installMainThreadWorker(workerModule) {
 
 /* ------------------------------ 取字节 ------------------------------ */
 
-async function readPdfBytes({ url, headers, win }) {
+async function readPdfBytes({ url, headers, win, maxBytes = MAX_PDF_BYTES }) {
   const fetchImpl = typeof win?.fetch === 'function' ? win.fetch : globalThis.fetch;
   if (typeof fetchImpl !== 'function') {
     throw new PdfPreviewError('这个环境不支持读取文件（没有 fetch）');
   }
+  const tooBig = () => new PdfPreviewError(
+    `这个 PDF 太大（超过 ${Math.round(maxBytes / (1024 * 1024))} MB），下载后用系统应用打开`,
+  );
   let res;
   try {
     res = await fetchImpl(url, {
@@ -160,6 +171,11 @@ async function readPdfBytes({ url, headers, win }) {
     const status = res && res.status ? res.status : 0;
     throw new PdfPreviewError(`PDF 读取失败（HTTP ${status || '?'}）`);
   }
+  // 先看 content-length：超限就不下载正文，别让手机白拉一遍几百 MB
+  const declared = Number(res.headers && typeof res.headers.get === 'function'
+    ? res.headers.get('content-length')
+    : 0);
+  if (Number.isFinite(declared) && declared > maxBytes) throw tooBig();
   let buffer;
   try {
     buffer = await res.arrayBuffer();
@@ -167,6 +183,8 @@ async function readPdfBytes({ url, headers, win }) {
     throw new PdfPreviewError('PDF 读取中断', err);
   }
   const data = buffer instanceof Uint8Array ? buffer : new Uint8Array(buffer);
+  // 没有 content-length 的兼底：真实字节到了这里才一清二楚
+  if (data.length > maxBytes) throw tooBig();
   assertLooksLikePdf(data);
   return data;
 }
@@ -666,8 +684,9 @@ export async function mountPdf(options = {}) {
    * 换成抽屉、整页、内嵌卡片都不用改这里。
    */
   function makeObserver() {
-    const Observer = typeof win?.IntersectionObserver === 'function'
-      ? win.IntersectionObserver
+    const winWithObserver = /** @type {(Window | typeof globalThis) & { IntersectionObserver?: typeof IntersectionObserver }} */ (win);
+    const Observer = typeof winWithObserver?.IntersectionObserver === 'function'
+      ? winWithObserver.IntersectionObserver
       : globalThis.IntersectionObserver;
     if (typeof Observer !== 'function') return null;
     let observer;

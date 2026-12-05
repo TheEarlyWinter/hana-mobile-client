@@ -25,15 +25,43 @@ function pathEquals(a, b) {
   return normalizePath(a) === normalizePath(b);
 }
 
+/** @typedef {import('./card.js').CardHostBridge} CardHostBridge */
+/** @typedef {import('./card-package-reference.js').ReferenceData} ReferenceData */
+/** @typedef {import('./card-package-reference.js').ResolvedSessionFile} ResolvedSessionFile */
+
+/**
+ * @typedef {object} CardCryptoLike
+ * @property {Pick<SubtleCrypto, 'digest'> | null} [subtle]
+ */
+
+/**
+ * @typedef {object} CardSessionSnapshot
+ * @property {string | null} [sessionId]
+ * @property {string | null} [sessionPath]
+ * @property {string | null} [agentId]
+ * @property {string | null} [path]
+ */
+
+/**
+ * @typedef {ReferenceData & {
+ *   path?: unknown,
+ *   toolResult?: { details?: CardEventData | null } | null,
+ * }} CardEventData
+ */
+
 /**
  * 创建卡片控制器。
  *
  * @param {object} [options]
  * @param {Document} [options.document] - 宿主 DOM Document 对象
- * @param {object} [options.bridge] - CardBridge 实例
- * @param {Function} [options.fetchImpl] - fetch 实现（默认读取 globalThis.fetch）
- * @param {Function} [options.getSession] - 获取当前会话上下文函数
- * @param {object} [options.crypto] - Web Crypto 接口实例（默认读取 globalThis.crypto）
+ * @param {CardHostBridge | null} [options.bridge] - CardBridge 实例
+ * @param {typeof fetch} [options.fetchImpl] - fetch 实现（默认读取 globalThis.fetch）
+ * @param {() => CardSessionSnapshot | null | undefined} [options.getSession] - 获取当前会话上下文函数
+ * @param {CardCryptoLike | null} [options.crypto] - Web Crypto 接口实例（默认读取 globalThis.crypto）
+ * @param {typeof renderCardByPath} [options.renderCardByPath] - 目录卡片渲染实现
+ * @param {typeof renderCard} [options.renderCard] - 内联卡片渲染实现
+ * @param {number} [options.headTimeoutMs] - HEAD 请求超时毫秒数
+ * @param {((wrapper: HTMLElement) => void) | null} [options.onCardLayout] - 卡片异步挂载完成回调
  */
 export function createCardController({
   document: doc = globalThis.document,
@@ -44,18 +72,29 @@ export function createCardController({
   renderCardByPath: renderCardByPathImpl = renderCardByPath,
   renderCard: renderCardImpl = renderCard,
   headTimeoutMs = 10000,
+  onCardLayout = null,
 } = {}) {
   let currentGeneration = 0;
   const pendingAbortControllers = new Set();
   const activeDisposers = new Set();
+  let layoutHandler = typeof onCardLayout === 'function' ? onCardLayout : null;
+
+  function notifyCardLayout(wrapper) {
+    if (typeof layoutHandler !== 'function') return;
+    try { layoutHandler(wrapper); } catch {}
+  }
+
+  function setOnCardLayout(fn) {
+    layoutHandler = typeof fn === 'function' ? fn : null;
+  }
 
   /**
    * 同步返回卡片占位容器，并在内部完成异步安全准备与加载。
    *
-   * @param {object} ev - 事件对象或 receipt
-   * @param {object} sessionSnapshot - 当前不可变会话快照 { sessionId, sessionPath, agentId }
+   * @param {CardEventData | null | undefined} ev - 事件对象或 receipt
+   * @param {CardSessionSnapshot | null | undefined} sessionSnapshot - 当前不可变会话快照 { sessionId, sessionPath, agentId }
    * @param {object} [options]
-   * @param {object[]} [options.sessionFiles=[]] - GET /api/sessions/messages 返回的官方 sessionFiles 目录元数据
+   * @param {unknown[]} [options.sessionFiles=[]] - GET /api/sessions/messages 返回的官方 sessionFiles 目录元数据
    * @returns {HTMLElement} wrapper 容器
    */
   function render(ev, sessionSnapshot, { sessionFiles = [] } = {}) {
@@ -69,8 +108,9 @@ export function createCardController({
       agentId: sessionSnapshot?.agentId || null,
     });
 
-    const details = ev?.details || ev?.toolResult?.details || ev || {};
+    const details = ev?.details || ev?.toolResult?.details || ev || /** @type {CardEventData} */ ({});
     const receipt = details.receipt || details;
+    /** @type {ReferenceData | ResolvedSessionFile | null | undefined} */
     let sessionFile = receipt.sessionFile || ev?.sessionFile;
 
     const cardTitle = extractCardTitle(ev) || '卡片';
@@ -180,7 +220,7 @@ export function createCardController({
     const dirPath = packageResolution.status === 'resolved'
       ? packageResolution.dirPath
       : isExplicitDir
-      ? String(receipt.cardDir || ev?.cardDir || sessionFile?.realPath || sessionFile?.filePath || sessionFile?.path || '').trim()
+      ? String(receipt.cardDir || ev?.cardDir || sessionFile?.realPath || sessionFile?.filePath || (sessionFile && 'path' in sessionFile ? sessionFile.path : '') || '').trim()
       : null;
 
     // 1. Package 目录模式处理
@@ -272,9 +312,11 @@ export function createCardController({
           if (typeof dispose === 'function') activeDisposers.add(dispose);
 
           wrapper.appendChild(node);
+          notifyCardLayout(wrapper);
         } catch (err) {
           if (generation !== currentGeneration) return;
           wrapper.appendChild(placeholderCard(cardTitle, { error: '卡片加载异常: ' + (err.message || String(err)) }));
+          notifyCardLayout(wrapper);
         } finally {
           if (timer) clearTimeout(timer);
           if (controller) pendingAbortControllers.delete(controller);
@@ -321,6 +363,7 @@ export function createCardController({
         if (typeof dispose === 'function') activeDisposers.add(dispose);
 
         wrapper.appendChild(node);
+        notifyCardLayout(wrapper);
       })();
       return wrapper;
     }
@@ -357,5 +400,6 @@ export function createCardController({
   return {
     render,
     clear,
+    setOnCardLayout,
   };
 }

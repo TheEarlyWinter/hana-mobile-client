@@ -81,8 +81,16 @@ const PATCH_KEYS = [
   'requestedAgentId',
   'executorAgentId',
   'streamKey',
+  'sessionPath',
+  'childSessionPath',
   'sessionId',
+  'childSessionId',
+  'threadId',
+  'threadKind',
   'label',
+  'title',
+  'model',
+  'executorModel',
   'taskTitle',
   'task',
   'processRecordsDeleted',
@@ -185,6 +193,24 @@ function sessionOf(block) {
 }
 
 /**
+ * 补丁里只要已经带出子会话路径或子会话 id，就足以确定这是子代理而非 workflow
+ * （workflow 的 block_update 只带状态与完成时刻，绝不带子会话引用；而仅带摘要/
+ * 执行者名字但无子会话引用的前置补丁仍留待 content_block 或子会话补丁再建卡）。
+ */
+function hasChildSessionRef(block) {
+  const session = sessionOf(block);
+  return Boolean(session.sessionPath || session.sessionId);
+}
+
+function hasClass(node, name) {
+  return Boolean(node && node.classList && typeof node.classList.contains === 'function' && node.classList.contains(name));
+}
+
+function isTurnKind(node, kind) {
+  return hasClass(node, 'turn') && hasClass(node, kind);
+}
+
+/**
  * 身份行第二行：`label · model`。
  *
  * label 是「这次派活的短标签」（人写的，例如「审3：theme 模块」），不是角色，也不是名字：
@@ -211,15 +237,22 @@ function specOf(block) {
   const status = normalizeStatus(block.streamStatus);
   const session = sessionOf(block);
   const name = nameOf(block);
+  const label = text(block.label);
+  const subtitle = subtitleOf(block, name);
+  const rawNote = noteOf(block, status);
+  // 副标题已展示 label 时，不让 note 行把同一个短标签再重复贴一遍
+  const note = subtitle && rawNote && (rawNote === subtitle || (label && subtitle.includes(label) && rawNote === label))
+    ? ''
+    : rawNote;
   return {
     taskId,
     name,
-    label: text(block.label),
+    label,
     // 主标题只放执行者（以前把 label 拼在名字后面，两张脸混成一行），标签和模型走副标题
-    subtitle: subtitleOf(block, name),
+    subtitle,
     status,
     statusText: STATUS_TEXT[status] || STATUS_TEXT.running,
-    note: noteOf(block, status),
+    note,
     openable: Boolean(session.sessionId || session.sessionPath),
   };
 }
@@ -236,12 +269,16 @@ function specOf(block) {
  * @param {(id: string) => (string|null)} [options.avatarUrlById]
  *   按 agent id 取头像地址。**不给就维持旧样**（一个「分」徽标，不出头像）；
  *   给了但返回 null/空串，这张卡就画名字首字的占位圆。回调抛错按「没有头像」处理。
+ * @param {(() => (Element|null))|null} [options.ensureHost]
+ *   实时事件先于正文/思考到达、且末尾最新一条不是本轮 `.turn.assistant`（例如紧跟在
+ *   `.turn.user` 后面或空消息区）时，由装配方补一轮新的助手轮并返回其 `.turn-body`。
  * @returns {{render: Function, handleEvent: Function, reset: Function}}
  */
 export function createSubagentView({
   document: doc = null,
   onOpenSession = null,
   avatarUrlById = null,
+  ensureHost = null,
 } = {}) {
   if (!doc || typeof doc.createElement !== 'function') {
     throw new TypeError('createSubagentView requires { document }');
@@ -300,20 +337,48 @@ export function createSubagentView({
   }
 
   /**
-   * 卡片挂哪：最近一条助手回复的正文（和文件卡同一落点）。
-   * 没有助手轮次时退到消息区根节点——卡片总比丢掉强，但不能抛错。
+   * 找最合适的宿主挂载点：
+   *  - 从末尾逆序找最近一条非占位的 `.turn.assistant` 正文（`.turn-body`）；
+   *  - 若先碰到 `.turn.user` 说明最新用户消息之后还没有助手轮：不能往上一轮旧气泡里塞，
+   *    也不能塞进用户气泡，实时路径通过 `ensureHost` 在底部新建一轮助手气泡；
+   *  - 对不提供 `children` 的极简 DOM 夹具，仍保留 `.turn.assistant` 查询兜底。
    */
-  function findHost() {
+  function findHost({ allowEnsure = false } = {}) {
     const box = typeof doc.getElementById === 'function' ? doc.getElementById('transcript') : null;
     if (!box) return null;
-    const turns = box.querySelectorAll('.turn.assistant');
+
+    const kids = box.children || [];
+    for (let i = kids.length - 1; i >= 0; i -= 1) {
+      const child = kids[i];
+      if (isTurnKind(child, 'assistant') && !hasClass(child, 'pending')) {
+        const body = typeof child.querySelector === 'function' ? child.querySelector('.turn-body') : null;
+        return body || child;
+      }
+      if (isTurnKind(child, 'user')) {
+        if (allowEnsure && typeof ensureHost === 'function') {
+          const ensured = ensureHost();
+          if (ensured) return ensured;
+        }
+        return box;
+      }
+    }
+
+    const turns = typeof box.querySelectorAll === 'function' ? box.querySelectorAll('.turn.assistant') : [];
     for (let i = turns.length - 1; i >= 0; i -= 1) {
-      const body = turns[i].querySelector('.turn-body');
+      if (hasClass(turns[i], 'pending')) continue;
+      const body = typeof turns[i].querySelector === 'function' ? turns[i].querySelector('.turn-body') : null;
       if (body) return body;
     }
-    const kids = box.children || [];
+
+    if (allowEnsure && typeof ensureHost === 'function') {
+      const ensured = ensureHost();
+      if (ensured) return ensured;
+    }
+
     const tail = kids[kids.length - 1];
-    if (tail) return tail.querySelector('.turn-body') || tail;
+    if (tail && !isTurnKind(tail, 'user') && !hasClass(tail, 'pending')) {
+      return (typeof tail.querySelector === 'function' ? tail.querySelector('.turn-body') : null) || tail;
+    }
     return box;
   }
 
@@ -507,7 +572,7 @@ export function createSubagentView({
    *   content_block（block.type === 'subagent'）→ 建卡 / 更新
    *   block_update（{ taskId, patch }）→ 只更新；带 streamKey 的补丁允许先建占位卡
    *
-   * @param {object} ev 宿主推来的事件
+   * @param {Record<string, any>} ev 宿主推来的事件
    * @returns {boolean} 这次事件有没有落到一张卡上
    */
   function handleEvent(ev) {
@@ -522,7 +587,7 @@ export function createSubagentView({
       const existing = liveCard(taskId);
       if (existing) return applyBlock(existing, takePending(taskId, block));
 
-      const target = findHost();
+      const target = findHost({ allowEnsure: true });
       if (!target) return false;
       return Boolean(createCard(takePending(taskId, block), target));
     }
@@ -531,16 +596,25 @@ export function createSubagentView({
       const taskId = text(ev.taskId);
       if (!taskId || !ev.patch || typeof ev.patch !== 'object') return false;
 
+      const fb = text(ev.fallbackSummary);
       const existing = liveCard(taskId);
-      if (existing) return applyBlock(existing, ev.patch);
+      if (existing) {
+        const patch = (fb && !text(ev.patch.summary) && !text(existing.block?.summary) && !text(existing.block?.error))
+          ? { ...ev.patch, summary: fb }
+          : ev.patch;
+        return applyBlock(existing, patch);
+      }
 
       const stored = remember(taskId, ev.patch);
-      // 只有带子会话路径（streamKey）的补丁才说明「这是个刚派出去的分身」；
-      // workflow 的 block_update 不带 streamKey，不能顺手造一张分身卡。
-      if (text(stored.streamKey)) {
-        const target = findHost();
+      // 终态补丁（如老会话的历史 done/failed 活动回放）只记进 pending 等向后翻页合流，绝不造底端新卡；
+      // 明确来自 subagent 活动/后台任务的进行中事件，或带子会话引用的补丁，才就地补出分身卡。
+      if (ev.createIfMissing === false) return false;
+      if (hasChildSessionRef(stored) || ev.createIfMissing === true) {
+        const target = findHost({ allowEnsure: true });
         if (!target) return false;
-        const state = createCard({ type: 'subagent', taskId, ...stored }, target);
+        const merged = { type: 'subagent', taskId, ...ev.patch, ...stored };
+        if (fb && !text(merged.summary) && !text(merged.error)) merged.summary = fb;
+        const state = createCard(merged, target);
         if (state) pending.delete(taskId);
         return Boolean(state);
       }

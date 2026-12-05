@@ -164,8 +164,21 @@ t('显式非法 host 必须被拒绝，不能被合法 cfg 覆盖', () => {
 });
 
 // 本机没有 ssh.exe 时 -CheckOnly 会在校验收尾处先抛错；那种环境跑不了这组断言。
-const sshPresent = spawnSync(PS, ['-NoProfile', '-NonInteractive', '-Command',
-  '(Get-Command ssh -ErrorAction SilentlyContinue) -ne $null'], { encoding: 'utf8' }).stdout.trim() === 'True';
+const sshCheckCmd = [
+  '$s = (Get-Command ssh -ErrorAction SilentlyContinue)?.Source;',
+  'if (-not $s) {',
+  '  $sys = if ($env:SystemRoot) { Join-Path $env:SystemRoot "System32" } else { [System.Environment]::GetFolderPath("System") };',
+  '  $pf64 = if ($env:ProgramFiles) { $env:ProgramFiles } else { [System.Environment]::GetFolderPath("ProgramFiles") };',
+  '  $pf86 = if (${env:ProgramFiles(x86)}) { ${env:ProgramFiles(x86)} } else { [System.Environment]::GetFolderPath("ProgramFilesX86") };',
+  '  $c = @();',
+  '  if ($sys) { $c += (Join-Path $sys "OpenSSH\\ssh.exe") };',
+  '  if ($pf64) { $c += (Join-Path $pf64 "Git\\usr\\bin\\ssh.exe") };',
+  '  if ($pf86) { $c += (Join-Path $pf86 "Git\\usr\\bin\\ssh.exe") };',
+  '  $s = $c | Where-Object { Test-Path -LiteralPath $_ -PathType Leaf } | Select-Object -First 1',
+  '};',
+  '[bool]$s',
+].join(' ');
+const sshPresent = spawnSync(PS, ['-NoProfile', '-NonInteractive', '-Command', sshCheckCmd], { encoding: 'utf8' }).stdout.trim() === 'True';
 
 if (!sshPresent) {
   console.log('SKIP  本机没有 ssh.exe，tunnel.ps1 -CheckOnly 无法校验，跳过 4 项');

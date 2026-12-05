@@ -10,6 +10,8 @@
  *  1. HANA_HOME 下固定三个目录（会话文件 / 上传 / 附件原图）；
  *  2. 本机工作区挂载：`HANA_HOME/studio-mounts.json` 里 status=active 的 local_fs 挂载。
  *     这份文件就在同一台机器上，读它比让上游转一手更可靠；disabled 的挂载一律不算。
+ *     文件存在但读不出可用内容（半截 JSON、形状不对）时**失败关闭**：本次按「没有额外
+ *     挂载」处理，绝不放行上一次的缓存——那份缓存里可能还留着用户刚撤销的目录。
  *  3. 上游 `/api/studio/workspaces` 返回的根（带请求自己的 Cookie，60 秒缓存）。
  *
  * 第 3 条只能问上游要，而且要带着「这个请求自己的 Cookie」问：用别人的根等于越权，
@@ -23,6 +25,7 @@ import http from 'node:http';
 import path from 'node:path';
 import { createHash } from 'node:crypto';
 import { HANA_HOME, UPSTREAM } from './config.mjs';
+import { isLocalAuthEnabled, resolveLocalUpstreamBearer } from './upstream-access.mjs';
 
 const WORKSPACES_PATH = '/api/studio/workspaces';
 const UPSTREAM_TIMEOUT_MS = 5_000;
@@ -57,6 +60,12 @@ function cacheKeyFor(cookie) {
 /** 本机挂载清单：按 mtime 失效，改了挂载下一次请求就生效，不用重启网关。 */
 const MOUNTS_FILE = path.join(HANA_HOME, 'studio-mounts.json');
 let mountsCache = { mtimeMs: -1, roots: [] };
+/**
+ * 「挂载清单现在不可用」这条 warn 的节流闸：宿主改写文件的那一小段时间里，
+ * 每个 `/gw/file` 请求都会走到解析失败的分支，不节流就是刷屏。
+ * 只在「从可用变不可用」的那一刻记一条，读成功后复位。
+ */
+let mountsUnusableWarned = false;
 
 /** 上游给的 nativeRootPath 只接受「绝对路径字符串」，并且剔掉控制字符。 */
 function normalizeRootPath(value) {
@@ -82,8 +91,9 @@ function parseWorkspaceRoots(body) {
   const seen = new Set();
   for (const item of list) {
     if (!item || typeof item !== 'object') continue;
-    // rootAvailable: false 表示这个挂载点现在不可用，不当作可读根。
-    if (item.rootAvailable === false) continue;
+    // rootAvailable 必须确实是「可用」：显式 false 或给出的值不是 true 都不当可读根。
+    // 字段整个缺失时（老宿主/精简载荷）保持旧行为按可用处理，否则会把全部工作区根丢掉。
+    if (item.rootAvailable != null && item.rootAvailable !== true) continue;
     const root = normalizeRootPath(item.nativeRootPath);
     if (!root) continue;
     const key = process.platform === 'win32' ? root.toLowerCase() : root;
@@ -107,6 +117,22 @@ function fetchWorkspaceRoots(cookie) {
       resolve(value);
     };
 
+    const headers = {
+      host: `${UPSTREAM.host}:${UPSTREAM.port}`,
+      accept: 'application/json',
+      connection: 'close',
+    };
+    if (isLocalAuthEnabled()) {
+      const owner = resolveLocalUpstreamBearer();
+      if (!owner?.ok || !owner.token) {
+        finish(null);
+        return;
+      }
+      headers.authorization = `Bearer ${owner.token}`;
+    } else if (cookie) {
+      headers.cookie = cookie;
+    }
+
     let upstreamReq;
     try {
       upstreamReq = http.request(
@@ -115,12 +141,7 @@ function fetchWorkspaceRoots(cookie) {
           port: UPSTREAM.port,
           method: 'GET',
           path: WORKSPACES_PATH,
-          headers: {
-            host: `${UPSTREAM.host}:${UPSTREAM.port}`,
-            cookie,
-            accept: 'application/json',
-            connection: 'close',
-          },
+          headers,
         },
         (res) => {
           if (res.statusCode !== 200) {
@@ -195,8 +216,27 @@ export async function workspaceRoots(cookie) {
 }
 
 /**
+ * 挂载清单这次读不出可用内容：本次按「没有额外挂载」处理，并且**不**返回上一次的缓存。
+ *
+ * 为什么失败关闭：用户刚在设置里撤销/禁用某个挂载时，宿主正在改写这个文件，此刻读到
+ * 的多半是半截 JSON。放行旧缓存等于让「已被撤销的目录」继续可读——撤销是安全意图，
+ * 窗口再短也不能放行。缓存一并作废（mtime 置 -1），下一次调用照旧重读。
+ *
+ * @param {string} reason 只进日志的判断依据，不含文件内容
+ * @returns {string[]} 恒为空数组
+ */
+function mountsUnusableNow(reason) {
+  if (!mountsUnusableWarned) {
+    mountsUnusableWarned = true;
+    console.warn(`[hana-mobile] ${path.basename(MOUNTS_FILE)} 不可用，本次按无额外挂载处理：${reason}`);
+  }
+  mountsCache = { mtimeMs: -1, roots: [] };
+  return [];
+}
+
+/**
  * 本机工作区挂载的根：`studio-mounts.json` 里 provider=local_fs 且 status=active 的。
- * 读不到或格式不对就当「没有挂载」，不影响 HANA_HOME 那三个根。
+ * 文件不存在或读不出可用内容就当「没有挂载」，不影响 HANA_HOME 那三个根。
  * @returns {Promise<string[]>}
  */
 async function localMountRoots() {
@@ -204,28 +244,55 @@ async function localMountRoots() {
   try {
     stat = await fsp.stat(MOUNTS_FILE);
   } catch {
+    // 没有挂载清单是正常状态（不是错误），不记日志。
+    mountsUnusableWarned = false;
     mountsCache = { mtimeMs: -1, roots: [] };
     return [];
   }
   if (stat.mtimeMs === mountsCache.mtimeMs) return mountsCache.roots;
 
-  let parsed;
+  let raw;
   try {
-    parsed = JSON.parse(await fsp.readFile(MOUNTS_FILE, 'utf8'));
-  } catch {
-    // 文件正在被写（宿主落盘）时可能只读到半截：不缓存，下次再读。
-    return mountsCache.roots;
+    raw = await fsp.readFile(MOUNTS_FILE, 'utf8');
+  } catch (err) {
+    // stat 到这里之间文件被删掉：同样是「没有挂载」，不算错误。
+    if (err?.code === 'ENOENT') {
+      mountsUnusableWarned = false;
+      mountsCache = { mtimeMs: -1, roots: [] };
+      return [];
+    }
+    return mountsUnusableNow(`读取失败（${err?.code || err?.message || err}）`);
   }
 
-  const mounts = Array.isArray(parsed?.mounts) ? parsed.mounts : [];
+  let parsed;
+  try {
+    parsed = JSON.parse(raw);
+  } catch (err) {
+    // 半截 JSON：宿主正在落盘。失败关闭，不返回旧缓存。
+    return mountsUnusableNow(`JSON 解析失败（${err?.message || err}）`);
+  }
+  // 形状不对：顶层不是对象，或 mounts 不是数组（含半截读到的错位内容）。
+  if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
+    return mountsUnusableNow('顶层不是 JSON 对象');
+  }
+  if (parsed.mounts != null && !Array.isArray(parsed.mounts)) {
+    return mountsUnusableNow('mounts 不是数组');
+  }
+  // 多字节被截断会变成替换字符：说明读到的是半截写入，不拿它当依据。
+  if (raw.includes('\ufffd')) {
+    return mountsUnusableNow('内容含 U+FFFD（读到半截 UTF-8）');
+  }
+
+  const mounts = Array.isArray(parsed.mounts) ? parsed.mounts : [];
   const roots = [];
   const seen = new Set();
   for (const item of mounts) {
     if (!item || typeof item !== 'object') continue;
-    // 只认本机文件系统挂载；远端/存储类型不在这条路的范围里。
-    if (item.provider && item.provider !== 'local_fs') continue;
-    // 被禁用的挂载不能读（用户在设置里关掉就是不想让它被读）。
-    if (item.status && item.status !== 'active') continue;
+    // 白名单：provider / status 缺一不可。
+    // 以前写成「给了且不等于期望值才跳过」，于是缺字段的记录会被当成 active 的本机挂载
+    // 放行（撤销/禁用记录只要少写一个字段就重新可读），与本文件其它处的失败关闭立场相反。
+    if (item.provider !== 'local_fs') continue;
+    if (item.status !== 'active') continue;
     const root = normalizeRootPath(item.rootLocator?.path);
     if (!root) continue;
     const key = process.platform === 'win32' ? root.toLowerCase() : root;
@@ -233,6 +300,7 @@ async function localMountRoots() {
     seen.add(key);
     roots.push(root);
   }
+  mountsUnusableWarned = false;
   mountsCache = { mtimeMs: stat.mtimeMs, roots };
   return roots;
 }

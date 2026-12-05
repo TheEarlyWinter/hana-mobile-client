@@ -321,6 +321,58 @@ t('dismiss(id)：只关那一条，别的还在；id 不存在时什么都不做
   assert.equal(rootToasts().length, 0);
 });
 
+/* sticky：只有“进行中”这类状态需要（例如搜索定位正在翻历史）。只影响 info，
+ * error 本来就是常驻；清得走 dismiss(id)，否则状态会一直挡在屏幕上。*/
+
+t('sticky 的 info 不自消：悬挂直到 dismiss(id)，清掉后不再有迟到回调', () => {
+  reset();
+  const snap = toaster.show('正在往前翻历史…', { level: 'info', sticky: true });
+  assert.ok(snap && snap.id, 'sticky 提示同样要给出可 dismiss 的 id');
+  assert.equal(rootToasts().length, 1);
+  assert.equal(clock.pending(), 0, 'sticky 不该排任何自灭计时器');
+
+  clock.advance(60_000);
+  assert.equal(rootToasts().length, 1, '「进行中」的状态不能在 3 秒后就假装完了');
+
+  toaster.dismiss(snap.id);
+  assert.equal(rootToasts().length, 0, 'dismiss 之后应当消失');
+  clock.advance(60_000);
+  assert.equal(rootToasts().length, 0, '清掉之后不该再有任何重启');
+});
+
+t('默认行为不变：info 不传 sticky 仍 3 秒自灭，error 传不传 sticky 都常驻', () => {
+  reset();
+  toaster.show('已复制', { level: 'info' });
+  clock.advance(INFO_TIMEOUT_MS);
+  assert.equal(rootToasts().length, 0, 'info 默认还是 3 秒');
+
+  toaster.show('保存失败');
+  clock.advance(60_000);
+  assert.equal(rootToasts().length, 1, 'error 默认就不自消');
+
+  reset();
+  toaster.show('保存失败（显式 sticky）', { sticky: true });
+  clock.advance(60_000);
+  assert.equal(rootToasts().length, 1, 'error 上加 sticky 不改变语义');
+});
+
+t('同文案重发带 sticky：并回同一条，并把自灭计时器停掉', () => {
+  reset();
+  const first = toaster.show('正在往前翻历史…', { level: 'info' });
+  assert.equal(clock.pending(), 1, '夹具：默认 info 是挂了自灭计时器的');
+
+  clock.advance(1_200);   // 仍在 2 秒合并窗口内
+  const second = toaster.show('正在往前翻历史…', { level: 'info', sticky: true });
+  assert.equal(second.id, first.id, '重复 show 必须并回同一条，不能叠出 ×2 的两段状态');
+  assert.equal(rootToasts().length, 1);
+  assert.equal(clock.pending(), 0, '升级成 sticky 就得把自灭计时器停掉');
+
+  clock.advance(60_000);
+  assert.equal(rootToasts().length, 1, '升级后的状态不能被旧计时器吃掉');
+  toaster.dismiss(first.id);
+  assert.equal(rootToasts().length, 0);
+});
+
 t('dispose()：摘掉整棵树、清计时器，之后不再响应', () => {
   reset();
   toaster.show('提示，稍后消失', { level: 'info' });

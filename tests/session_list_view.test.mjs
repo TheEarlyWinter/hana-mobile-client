@@ -648,6 +648,90 @@ await t('render: 乐观更新取消置顶（带旧 pinnedAt 但 pinned: false）
   assert.ok(!labels.includes('置顶'), '取消置顶后绝不能存在置顶分组标签');
 });
 
+await t('list_badges_use_supplied_metadata_only', () => {
+  const doc = createMockDocument();
+  const container = doc.createElement('div');
+  const nowMs = Date.parse('2026-12-02T10:00:00Z');
+  const opened = [];
+  const origFetch = globalThis.fetch;
+  let fetchCalls = 0;
+  globalThis.fetch = () => {
+    fetchCalls += 1;
+    throw new Error('session-list-view 不能发任何网络请求');
+  };
+
+  try {
+    const view = createSessionListView({
+      document: doc,
+      container,
+      getContext: () => ({ agentName: 'Hana', homeFolder: 'Home' }),
+      onOpenSession: (s) => opened.push(s),
+      now: () => nowMs,
+    });
+
+    const list = [
+      {
+        sessionId: 'root-with-subs',
+        path: '/tmp/root-with-subs.jsonl',
+        title: '有子对话的主题',
+        namespace: 'code',
+        relation: 'root',
+        subConversationCount: 3,
+        modified: '2026-12-02T09:50:00Z',
+      },
+      {
+        sessionId: 'sub-row',
+        path: '/tmp/sub-row.jsonl',
+        title: '单条子对话',
+        namespace: 'home',
+        relation: 'subchat',
+        parentSessionId: 'root-with-subs',
+        modified: '2026-12-02T09:40:00Z',
+      },
+      {
+        sessionId: 'plain-row',
+        path: '/tmp/plain-row.jsonl',
+        title: '普通会话',
+        namespace: 'home',
+        subConversationCount: 0,
+        modified: '2026-12-02T09:30:00Z',
+      },
+    ];
+
+    view.render(list);
+    assert.equal(fetchCalls, 0, '列表渲染不能发额外网络请求');
+
+    const rows = container.querySelectorAll('.session-item');
+    assert.equal(rows.length, 3);
+    // 排序保持 modified 降序不变
+    assert.deepEqual(
+      rows.map((r) => r.querySelector('.session-title').textContent),
+      ['有子对话的主题', '单条子对话', '普通会话'],
+    );
+
+    // 第 1 行同时保留 Code 标识和子对话数量轻标记
+    assert.equal(rows[0].querySelector('.session-ns-badge')?.textContent, 'Code');
+    const b0 = rows[0].querySelector('.session-branch-badge');
+    assert.ok(b0, 'subConversationCount > 0 应显示轻量关系标记');
+    assert.equal(b0.textContent, '子对话 3');
+
+    // 第 2 行 subchat 显式标记「子对话」
+    const b1 = rows[1].querySelector('.session-branch-badge');
+    assert.ok(b1, 'relation=subchat 应显示轻量关系标记');
+    assert.equal(b1.textContent, '子对话');
+
+    // 第 3 行 count=0 无关系标记
+    assert.equal(rows[2].querySelector('.session-branch-badge'), null);
+
+    // 点击整行照常透传原对象（标记本身非交互，不截断点击）
+    rows[0].dispatchEvent('click');
+    assert.equal(opened.length, 1);
+    assert.equal(opened[0].sessionId, 'root-with-subs');
+  } finally {
+    globalThis.fetch = origFetch;
+  }
+});
+
 if (bad > 0) {
   console.error(`\nFAILED (${bad} tests failed)`);
   process.exit(1);

@@ -57,20 +57,27 @@ function basenameOf(path) {
 }
 
 /**
+ * @typedef {{ mountId?: string, label?: string, nativeRootPath?: string, rootAvailable?: boolean }} WorkspaceRootCandidate
+ * @typedef {{ path?: string, cwd?: string, label?: string }} RecentFolderCandidate
+ * @typedef {{ workspaces?: WorkspaceRootCandidate[], recent?: Array<string|RecentFolderCandidate>, degraded?: boolean }} ListRootsPayload
+ */
+
+/**
  * 从 listRoots() 的返回值里挑出「能当代码目录」的根。纯函数，不碰 DOM。
  *
  * 只认 nativeRootPath 非空字符串 + rootAvailable === true 的项：
  * 没有本机真实路径的根（远端挂载）没法给宿主当 cwd；rootAvailable 为假的目录
  * 宿主自己也打不开，列出来只会让用户点了再失败。
  *
- * @param {object|Array} payload listRoots() 的返回值（{ workspaces: [...], recent: [...] } 或数组）
+ * @param {ListRootsPayload|WorkspaceRootCandidate[]|null|undefined} payload listRoots() 的返回值（{ workspaces: [...], recent: [...] } 或数组）
  * @returns {Array<{mountId: string, label: string, path: string, source: 'workspace'|'recent'}>}
  */
 export function pickUsableRoots(payload) {
+  const payloadObj = payload && !Array.isArray(payload) ? payload : null;
   const list = Array.isArray(payload)
     ? payload
-    : (Array.isArray(payload?.workspaces) ? payload.workspaces : []);
-  const recent = Array.isArray(payload?.recent) ? payload.recent : [];
+    : (Array.isArray(payloadObj?.workspaces) ? payloadObj.workspaces : []);
+  const recent = Array.isArray(payloadObj?.recent) ? payloadObj.recent : [];
   const out = [];
   const seen = new Set();
   for (const item of list) {

@@ -1,4 +1,4 @@
-# ---------------------------------------------------------------------
+﻿# ---------------------------------------------------------------------
 # 公网入口的反向隧道守护（PC 侧）
 #
 # 链路：公网 -> Cloudflare -> VPS 上的 cloudflared -> VPS 127.0.0.1:24001
@@ -83,8 +83,28 @@ foreach ($pair in @(@('vpsPort', $VpsPort), @('remotePort', $RemotePort), @('loc
 }
 if (-not (Test-Path -LiteralPath $KeyPath)) { throw "找不到私钥：$KeyPath" }
 
-$ssh = (Get-Command ssh -ErrorAction SilentlyContinue)?.Source
+# 不用?.Source：Windows PowerShell 5.1 不支持空条件运算符，整个脚本会在解析阶段就挂掉。
+$sshCmd = Get-Command ssh -ErrorAction SilentlyContinue
+$ssh = if ($sshCmd) { $sshCmd.Source } else { $null }
+if (-not $ssh) {
+  $sysDir = if ($env:SystemRoot) { Join-Path $env:SystemRoot 'System32' } else { [System.Environment]::GetFolderPath('System') }
+  $pf64 = if ($env:ProgramFiles) { $env:ProgramFiles } else { [System.Environment]::GetFolderPath('ProgramFiles') }
+  $pf86 = if (${env:ProgramFiles(x86)}) { ${env:ProgramFiles(x86)} } else { [System.Environment]::GetFolderPath('ProgramFilesX86') }
+  $sshCandidates = New-Object System.Collections.Generic.List[string]
+  if ($sysDir) { $sshCandidates.Add((Join-Path $sysDir 'OpenSSH\ssh.exe')) }
+  if ($pf64) { $sshCandidates.Add((Join-Path $pf64 'Git\usr\bin\ssh.exe')) }
+  if ($pf86) { $sshCandidates.Add((Join-Path $pf86 'Git\usr\bin\ssh.exe')) }
+  foreach ($candidate in $sshCandidates) {
+    if (Test-Path -LiteralPath $candidate -PathType Leaf) {
+      $ssh = $candidate
+      break
+    }
+  }
+}
 if (-not $ssh) { throw '找不到 ssh.exe' }
+if ($ssh -match $cmdMetaPattern) {
+  throw "ssh.exe 路径含 cmd 元字符（& | < > ^ "" % 或换行），拒绝拼进 run.cmd：$ssh"
+}
 
 $runDir = Join-Path $env:TEMP 'hana-tunnel'
 $runCmd = Join-Path $runDir 'run.cmd'
@@ -128,7 +148,8 @@ if ($Detach) {
   # 正文用 UTF-8 无 BOM 落盘：私钥路径/用户名可能含中文或空格，ascii 会把它们写成 '?'。
   # 不能带 BOM（cmd 会把 BOM 当第一行的一部分）；前两行保持纯 ASCII，第 2 行 chcp 65001 之后
   # 的正文才会按 UTF-8 解析。
-  Set-Content -LiteralPath $runCmd -Value (New-RunCmdBody) -Encoding utf8NoBOM
+  # 不用 -Encoding utf8NoBOM：那是 PowerShell 7 的参数，5.1 会直接报参数无法绑定。
+  [System.IO.File]::WriteAllText($runCmd, (New-RunCmdBody), (New-Object System.Text.UTF8Encoding($false)))
 
   $create = Invoke-CimMethod -ClassName Win32_Process -MethodName Create -Arguments @{
     CommandLine = "cmd.exe /c `"$runCmd`""

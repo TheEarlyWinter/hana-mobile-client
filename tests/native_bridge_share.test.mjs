@@ -4,12 +4,14 @@
  * 这里用一个假 window 复现同一件事（dispatch 一条带 ports 的 message 事件），
  * 断言的是**我们自己那份协议**，不含真实 Android 行为：
  *
- * 1. onShare 注册之前收到的分享要缓存（最多 1 条，后来的覆盖先来的），
- *    注册之后立即投递一次，且不会重复回放、重复注册互不影响、取消订阅后不再触发；
+ * 1. onShare / onShareFiles 注册之前收到的分享要按顺序缓存并逐批投递，不覆盖早到批次；
+ *    注册之后立即投递，且不会重复回放、重复注册互不影响、取消订阅后不再触发；
  * 2. 下行 share 的单独校验：kind 必须是 text、text 必须是字符串、字段只取 text / title，
  *    超长（> 16384）整条丢、版本不符丢、非 share 下行不触发 handler；
  * 3. 文本与标题都按 8000 截断、去控制字符（保留换行）；
  * 4. setKeepScreenOn 的报文形状 {v:1,action:'screen',on}，非法值不发报文，
+ *    没有原生壳时返回 false 而不是抛错；
+ * 5. setTheme 的报文形状 {v:1,action:'theme',dark}，非法值不发报文，
  *    没有原生壳时返回 false 而不是抛错。
  *
  * 全部用例都是事件驱动（握手事件直接 dispatch、端口消息直接 emit），
@@ -23,6 +25,7 @@ import {
   createNativeBridge,
   SHARE_TEXT_MAX,
 } from '../web/native-bridge.js';
+import { createShellBridgeWiring } from '../web/shell-bridge-wiring.js';
 
 const ORIGIN = 'https://app.example';
 const HELLO = '{"v":1,"bridge":"hana-native","max":2048}';
@@ -155,14 +158,14 @@ await t('缓存只投一次：再注册一个订阅者不会回放同一条', as
   }
 });
 
-await t('注册前的缓存最多 1 条：后来的覆盖先来的', async () => {
+await t('订阅前连发的文字分享按顺序全部缓存并投递', async () => {
   const { port, bridge } = kit();
   try {
     port.emit(shareMessage('旧的'));
     port.emit(shareMessage('新的'));
     const seen = [];
     bridge.onShare((share) => seen.push(share.text));
-    assert.deepEqual(seen, ['新的']);
+    assert.deepEqual(seen, ['旧的', '新的']);
   } finally {
     bridge.dispose();
   }
@@ -371,6 +374,54 @@ await t('报文里只取 text / title，多余字段不会被用上', async () =
   }
 });
 
+await t('shellBridgeWiring 把连发文字追加到当前聊天/首页草稿且不发送', async () => {
+  const { port, bridge } = kit();
+  const chatView = { hidden: false };
+  const chatInput = { value: '已有聊天草稿', dispatchEvent() {}, focus() {} };
+  const homeInput = { value: '已有首页草稿', dispatchEvent() {}, focus() {} };
+  const state = { session: { sessionId: 's1', path: '/s1.jsonl' } };
+  const chatWrites = [];
+  let sends = 0;
+  const wiring = createShellBridgeWiring({
+    state,
+    window: null,
+    getElement: (id) => (
+      id === 'view-chat' ? chatView
+        : id === 'input' ? chatInput
+          : id === 'homeInput' ? homeInput
+            : null
+    ),
+    nativeBridge: bridge,
+    notifications: { noteShellAnnounced() {} },
+    diagnostics: { snapshot: () => ({}), clear() {} },
+    composer: {
+      setText: (value) => { chatWrites.push(value); chatInput.value = value; },
+      sendMessage: () => { sends += 1; },
+    },
+    show: () => {},
+    openSession: () => {},
+    getBootReady: () => null,
+    getResumes: () => 0,
+    flash: () => {},
+  });
+  wiring.mount();
+
+  try {
+    port.emit(shareMessage('第一段'));
+    port.emit(shareMessage('第二段'));
+    assert.equal(chatInput.value, '已有聊天草稿\n第一段\n第二段');
+    assert.deepEqual(chatWrites, ['已有聊天草稿\n第一段', '已有聊天草稿\n第一段\n第二段']);
+
+    chatView.hidden = true;
+    state.session = null;
+    port.emit(shareMessage('首页分享'));
+    assert.equal(homeInput.value, '已有首页草稿\n首页分享');
+    assert.equal(sends, 0, '系统分享只改草稿，不自动发送');
+  } finally {
+    bridge.dispose();
+  }
+});
+
 /* ------------------------------------------------------------------ */
 /* 4. setKeepScreenOn                                                   */
 /* ------------------------------------------------------------------ */
@@ -419,7 +470,47 @@ await t('没有原生壳时 setKeepScreenOn 返回 false，不抛错', async () 
 });
 
 /* ------------------------------------------------------------------ */
-/* 5. dispose                                                          */
+/* 5. setTheme                                                         */
+/* ------------------------------------------------------------------ */
+
+await t('setTheme 的报文形状是 {v:1,action:"theme",dark}', async () => {
+  const { port, bridge } = kit();
+  try {
+    assert.equal(await bridge.setTheme(true), true);
+    assert.deepEqual(JSON.parse(port.sent.at(-1)), { v: 1, action: 'theme', dark: true });
+    assert.equal(await bridge.setTheme(false), true);
+    assert.deepEqual(JSON.parse(port.sent.at(-1)), { v: 1, action: 'theme', dark: false });
+  } finally {
+    bridge.dispose();
+  }
+});
+
+await t('非法 dark 值一律不发报文（一个手滑的 "true" 不能变成深色）', async () => {
+  const { port, bridge } = kit();
+  try {
+    const before = port.sent.length;
+    for (const invalid of ['true', 'false', 1, 0, null, undefined, {}, []]) {
+      assert.equal(await bridge.setTheme(invalid), false, `非法值应返回 false：${String(invalid)}`);
+    }
+    assert.equal(port.sent.length, before, '非法值不该产生任何上行报文');
+  } finally {
+    bridge.dispose();
+  }
+});
+
+await t('没有原生壳时 setTheme 返回 false，不抛错', async () => {
+  const bridge = createNativeBridge({ window: {}, expectedOrigin: ORIGIN, handshakeTimeoutMs: 20 });
+  try {
+    assert.equal(bridge.available, false);
+    assert.equal(await bridge.setTheme(true), false);
+    assert.equal(await bridge.setTheme(false), false);
+  } finally {
+    bridge.dispose();
+  }
+});
+
+/* ------------------------------------------------------------------ */
+/* 6. dispose                                                          */
 /* ------------------------------------------------------------------ */
 
 await t('dispose 会清掉订阅与缓存：之后注册收不到那条，端口也不再投递', async () => {
@@ -436,6 +527,126 @@ await t('dispose 会清掉订阅与缓存：之后注册收不到那条，端口
   port.emit(shareMessage('dispose 之后'));
   assert.deepEqual(seen, [], 'dispose 之后既不该回放缓存，也不该再收新消息');
   assert.equal(bridge.available, false);
+});
+
+/* ------------------------------------------------------------------ */
+/* 7. shareFiles（文件 / 多图分享元数据 + wiring 拉流塞托盘）              */
+/* ------------------------------------------------------------------ */
+
+await t('onShareFiles 校验 UUID 令牌并缓存订阅前到达的文件分享', async () => {
+  const { port, bridge } = kit();
+  try {
+    const validUuid = '11111111-2222-3333-4444-555555555555';
+    const secondUuid = '22222222-3333-4444-5555-666666666666';
+    port.emit(JSON.stringify({
+      v: 1,
+      action: 'shareFiles',
+      files: [
+        { token: '../etc/passwd', name: 'bad.txt', mime: 'text/plain', size: 10 },
+        { token: validUuid, name: 'paper.pdf', mime: 'application/pdf; charset=utf-8', size: 1024 },
+      ],
+      text: '帮我看下这篇论文',
+      title: '文献',
+    }));
+    port.emit(JSON.stringify({
+      v: 1,
+      action: 'shareFiles',
+      files: [{ token: secondUuid, name: 'notes.txt', mime: 'text/plain', size: 25 }],
+      text: '第二批文件',
+      title: '笔记',
+    }));
+    const got = [];
+    const off = bridge.onShareFiles((payload) => got.push(payload));
+    assert.equal(got.length, 2, '订阅前到达的每个文件批次都要投递');
+    assert.deepEqual(got[0], {
+      files: [{ token: validUuid, name: 'paper.pdf', mime: 'application/pdf', size: 1024 }],
+      text: '帮我看下这篇论文',
+      title: '文献',
+    });
+    assert.deepEqual(got[1], {
+      files: [{ token: secondUuid, name: 'notes.txt', mime: 'text/plain', size: 25 }],
+      text: '第二批文件',
+      title: '笔记',
+    });
+    off();
+    port.emit(JSON.stringify({
+      v: 1,
+      action: 'shareFiles',
+      files: [{ token: validUuid, name: 'ignored.png', mime: 'image/png', size: 5 }],
+    }));
+    assert.equal(got.length, 2, '取消订阅后第三批不能再回调旧 handler');
+  } finally {
+    bridge.dispose();
+  }
+});
+
+await t('shellBridgeWiring 收到 shareFiles 等 bootReady 后拉取并放进目标托盘', async () => {
+  const { port, bridge } = kit();
+  let resolveBoot = null;
+  const bootReady = new Promise((r) => { resolveBoot = r; });
+  const chatView = { hidden: false };
+  const chatInput = { value: '已有正文草稿', dispatchEvent() {}, focus() {} };
+  const homeInput = { value: '', dispatchEvent() {}, focus() {} };
+  const added = [];
+  const texts = [];
+  const flashes = [];
+  let sends = 0;
+  const state = { session: { sessionId: 's1', path: '/s1.jsonl' } };
+
+  const wiring = createShellBridgeWiring({
+    state,
+    window: null,
+    getElement: (id) => (
+      id === 'view-chat' ? chatView
+        : id === 'input' ? chatInput
+          : id === 'homeInput' ? homeInput
+            : null
+    ),
+    nativeBridge: bridge,
+    notifications: { noteShellAnnounced() {} },
+    diagnostics: { snapshot: () => ({}), clear() {} },
+    composer: {
+      setText: (v) => { texts.push(v); chatInput.value = v; },
+      addFiles: (files, trayName) => added.push({ files, trayName }),
+      sendMessage: () => { sends += 1; },
+    },
+    show: () => {},
+    openSession: () => {},
+    getBootReady: () => bootReady,
+    getResumes: () => 0,
+    flash: (msg, opts) => flashes.push({ msg, opts }),
+    fetchImpl: async (url) => ({
+      ok: url.includes('aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee'),
+      blob: async () => new Blob(['%PDF-1.4'], { type: 'application/pdf' }),
+    }),
+  });
+  wiring.mount();
+
+  try {
+    port.emit(JSON.stringify({
+      v: 1,
+      action: 'shareFiles',
+      files: [
+        { token: 'aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee', name: 'notes.pdf', mime: 'application/pdf', size: 8 },
+      ],
+      text: '提炼三点总结',
+    }));
+    await flushMicrotasks();
+    assert.equal(added.length, 0, 'bootReady 完成前不能先把文件丢进托盘');
+
+    resolveBoot();
+    await flushMicrotasks(16);
+
+    assert.equal(added.length, 1);
+    assert.equal(added[0].trayName, 'chat');
+    assert.equal(added[0].files[0].name, 'notes.pdf');
+    assert.equal(added[0].files[0].type, 'application/pdf');
+    assert.deepEqual(texts, ['已有正文草稿\n提炼三点总结']);
+    assert.equal(sends, 0, '分享文件和文字都不得自动发送');
+    assert.ok(flashes.some((f) => f.msg.includes('1 个分享文件')));
+  } finally {
+    bridge.dispose();
+  }
 });
 
 /* ------------------------------------------------------------------ */

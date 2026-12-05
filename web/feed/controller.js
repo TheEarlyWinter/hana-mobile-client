@@ -313,6 +313,10 @@ export function createFeedController({
   /**
    * 条目操作单飞：同一条目在请求完成前不会再次提交。work 返回一个 apply 闭包，
    * 只有请求成功且归属仍有效时才动状态。
+   *
+   * @param {string} itemId
+   * @param {(captured: object) => Promise<any>|any} work
+   * @param {{ onError?: (err: unknown) => any }} [options]
    */
   function runItemOp(itemId, work, { onError } = {}) {
     if (typeof itemId !== 'string' || !itemId) return Promise.resolve();

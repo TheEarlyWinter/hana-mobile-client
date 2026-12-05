@@ -196,21 +196,20 @@ t('openDrawer / closeDrawer 只动 mask.hidden、open class 与 aria-hidden', ()
   assert.equal(panelEl.getAttribute('aria-hidden'), 'true', '关闭：aria-hidden 必须是 true');
 });
 
-t('四个抽屉监听都接上了：btnOpenDrawer / btnPeekRecent 打开，btnCloseDrawer / mask 关闭', () => {
+t('抽屉监听都接上了：btnOpenDrawer 打开，btnCloseDrawer / mask 关闭', () => {
   const { doc, panel } = makeHarness();
   const mask = doc.getEl('drawerMask');
   const panelEl = doc.getEl('drawerPanel');
 
   doc.getEl('btnOpenDrawer').dispatch('click');
   assert.equal(panel.isDrawerOpen(), true, 'btnOpenDrawer 应打开抽屉');
+  assert.equal(mask.hidden, false, '抽屉打开时遮罩要显示');
 
   doc.getEl('btnCloseDrawer').dispatch('click');
   assert.equal(panel.isDrawerOpen(), false, 'btnCloseDrawer 应关闭抽屉');
+  assert.equal(mask.hidden, true, '关闭后遮罩要藏');
 
-  doc.getEl('btnPeekRecent').dispatch('click');
-  assert.equal(panel.isDrawerOpen(), true, 'btnPeekRecent 应打开抽屉');
-  assert.equal(mask.hidden, false, '抽屉打开时遮罩要显示');
-
+  doc.getEl('btnOpenDrawer').dispatch('click');
   mask.dispatch('click');
   assert.equal(panel.isDrawerOpen(), false, '点遮罩应关闭抽屉');
   assert.equal(mask.hidden, true, '关闭后遮罩要藏');
@@ -226,9 +225,9 @@ t('isDrawerOpen 只看面板的 open class（primeStartupAvatars 的依据）', 
   assert.equal(panel.isDrawerOpen(), false, '关闭后应为 false');
 });
 
-t('dispose 摘掉四个 DOM 监听，之后的点击不再生效', () => {
+t('dispose 摘掉三个 DOM 监听，之后的点击不再生效', () => {
   const { doc, panel } = makeHarness();
-  const ids = ['btnOpenDrawer', 'btnPeekRecent', 'btnCloseDrawer', 'drawerMask'];
+  const ids = ['btnOpenDrawer', 'btnCloseDrawer', 'drawerMask'];
 
   for (const id of ids) {
     assert.equal(doc.getEl(id).listenerCount('click'), 1, `${id} 应各有一个 click 监听`);
@@ -241,7 +240,6 @@ t('dispose 摘掉四个 DOM 监听，之后的点击不再生效', () => {
   }
 
   doc.getEl('btnOpenDrawer').dispatch('click');
-  doc.getEl('btnPeekRecent').dispatch('click');
   assert.equal(panel.isDrawerOpen(), false, 'dispose 后点打开按钮不应再打开抽屉');
   assert.equal(doc.getEl('drawerMask').hidden, true, 'dispose 后遮罩不应被改动');
 

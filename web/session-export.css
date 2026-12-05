@@ -1,0 +1,357 @@
+/* web/session-export.css — 首页拖放高亮 + 「更多」导出菜单 + 会话导出预览弹层
+ *
+ * 严格遵循项目主题 token 与 CSS 结构审计：
+ *  - 浅色走 warm-paper 默认变量；
+ *  - 深色规则统一收敛在本文件 `:root[data-theme="dark"] ...` 下，避免污染全局样式。
+ */
+
+/* ------------------------------------------------------------------ */
+/* 1. 首页输入岛 / 视图拖放高亮（Home Composer Parity）               */
+/* ------------------------------------------------------------------ */
+
+.home-composer-card.is-drop-active {
+  border-color: var(--accent, #537D96);
+  box-shadow: 0 0 0 3px var(--accent-light, rgba(83, 125, 150, 0.16)), 0 18px 40px rgba(50, 40, 30, 0.10);
+}
+
+.view.is-drop-active {
+  outline: 2px dashed var(--accent, #537D96);
+  outline-offset: -6px;
+}
+
+/* ------------------------------------------------------------------ */
+/* 2. #btnMenu（「更多」）Anchored Popover 菜单                       */
+/* ------------------------------------------------------------------ */
+
+.export-menu {
+  position: fixed;
+  inset: 0;
+  z-index: 260;
+  pointer-events: auto;
+}
+
+.export-menu[hidden] {
+  display: none !important;
+}
+
+.export-menu-backdrop {
+  position: absolute;
+  inset: 0;
+  background: transparent;
+}
+
+.export-menu-surface {
+  position: fixed;
+  top: calc(var(--safe-top, 0px) + var(--head-h, 52px) + 6px);
+  right: var(--space-12, 12px);
+  min-width: 176px;
+  max-width: min(240px, calc(100vw - 24px));
+  padding: var(--space-6, 6px);
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  border-radius: var(--radius-lg, 16px);
+  border: 1px solid var(--border-soft, rgba(122, 96, 88, 0.16));
+  background: var(--bg-glass, rgba(252, 250, 245, 0.96));
+  backdrop-filter: blur(14px) saturate(130%);
+  -webkit-backdrop-filter: blur(14px) saturate(130%);
+  box-shadow: 0 12px 32px rgba(46, 40, 36, 0.16), 0 2px 8px rgba(46, 40, 36, 0.06);
+  font-family: var(--font-ui, system-ui, sans-serif);
+  animation: exportPopIn var(--duration-fast, 0.15s) var(--ease-out, cubic-bezier(0.16, 1, 0.3, 1));
+}
+
+.export-menu-item {
+  width: 100%;
+  display: flex;
+  align-items: center;
+  justify-content: flex-start;
+  gap: var(--space-8, 8px);
+  padding: 9px var(--space-12, 12px);
+  border: 0;
+  border-radius: var(--radius-md, 10px);
+  background: transparent;
+  color: var(--hana-text, #2E2824);
+  font-family: inherit;
+  font-size: var(--fs-ui, 0.82rem);
+  font-weight: 500;
+  text-align: left;
+  cursor: pointer;
+  transition: background var(--duration-fast, 0.15s), transform var(--duration-fast, 0.15s);
+}
+
+.export-menu-item:hover {
+  background: var(--overlay-subtle, rgba(0, 0, 0, 0.045));
+}
+
+.export-menu-item:active {
+  transform: scale(0.985);
+}
+
+.export-menu-divider {
+  height: 1px;
+  margin: 3px var(--space-6, 6px);
+  background: var(--border-soft, rgba(122, 96, 88, 0.12));
+}
+
+/* ------------------------------------------------------------------ */
+/* 3. 会话导出预览弹层（Markdown & 长图）                              */
+/* ------------------------------------------------------------------ */
+
+.export-modal-overlay {
+  position: fixed;
+  inset: 0;
+  z-index: 9900;
+  background: rgba(30, 26, 24, 0.36);
+  backdrop-filter: blur(10px);
+  -webkit-backdrop-filter: blur(10px);
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  padding: var(--space-16, 16px);
+}
+
+.export-modal-overlay[hidden] {
+  display: none !important;
+}
+
+.export-modal {
+  width: 100%;
+  max-width: 560px;
+  max-height: min(86vh, 720px);
+  display: flex;
+  flex-direction: column;
+  overflow: hidden;
+  border-radius: 20px;
+  background: var(--surface-raised, #FFFDF9);
+  color: var(--text, #3B3D3F);
+  border: 1px solid var(--border-soft, rgba(122, 96, 88, 0.16));
+  box-shadow: 0 20px 48px rgba(30, 24, 20, 0.18);
+  font-family: var(--font-ui, system-ui, sans-serif);
+  animation: exportPopIn var(--duration-fast, 0.15s) var(--ease-out, cubic-bezier(0.16, 1, 0.3, 1));
+}
+
+.export-modal-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: var(--space-12, 12px);
+  padding: var(--space-14, 14px) var(--space-16, 16px);
+  border-bottom: 1px solid var(--border-soft, rgba(122, 96, 88, 0.12));
+}
+
+.export-modal-title-wrap {
+  min-width: 0;
+}
+
+.export-modal-title {
+  margin: 0;
+  font-size: var(--fs-title, 1rem);
+  font-weight: 600;
+  color: var(--hana-text, #2E2824);
+  line-height: 1.3;
+}
+
+.export-modal-sub {
+  margin-top: 2px;
+  font-size: var(--fs-hint, 0.72rem);
+  color: var(--text-light, #6B6F73);
+}
+
+.export-modal-close {
+  flex: 0 0 auto;
+  width: 32px;
+  height: 32px;
+  border: 0;
+  border-radius: 999px;
+  background: var(--overlay-subtle, rgba(0, 0, 0, 0.045));
+  color: var(--text, #3B3D3F);
+  font-size: 18px;
+  line-height: 1;
+  cursor: pointer;
+}
+
+.export-modal-body {
+  flex: 1 1 auto;
+  min-height: 140px;
+  overflow-y: auto;
+  overscroll-behavior: contain;
+  -webkit-overflow-scrolling: touch;
+  padding: var(--space-14, 14px) var(--space-16, 16px);
+  background: var(--bg, #F8F4ED);
+}
+
+.export-modal-status {
+  padding: var(--space-24, 24px) var(--space-12, 12px);
+  text-align: center;
+  font-size: var(--fs-ui, 0.85rem);
+  color: var(--text-light, #6B6F73);
+  line-height: 1.5;
+}
+
+.export-modal-status.is-error {
+  color: var(--danger, #C85A5A);
+}
+
+.export-md-preview {
+  margin: 0;
+  padding: var(--space-12, 12px);
+  border-radius: var(--radius-md, 10px);
+  border: 1px solid var(--border-soft, rgba(122, 96, 88, 0.14));
+  background: var(--surface-raised, #FFFDF9);
+  color: var(--text, #2E2824);
+  font-family: var(--font-mono, monospace);
+  font-size: 12.5px;
+  line-height: 1.55;
+  white-space: pre-wrap;
+  word-break: break-word;
+  user-select: text;
+}
+
+.export-image-list {
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-12, 12px);
+}
+
+.export-image-page {
+  border-radius: var(--radius-md, 10px);
+  border: 1px solid var(--border-soft, rgba(122, 96, 88, 0.16));
+  background: var(--surface-raised, #FFFDF9);
+  overflow: hidden;
+}
+
+.export-image-page-label {
+  padding: 6px var(--space-10, 10px);
+  font-size: var(--fs-hint, 0.72rem);
+  color: var(--text-light, #6B6F73);
+  border-bottom: 1px solid var(--border-soft, rgba(122, 96, 88, 0.10));
+}
+
+.export-image-thumb {
+  display: block;
+  width: 100%;
+  height: auto;
+}
+
+.export-modal-foot {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: var(--space-8, 8px);
+  flex-wrap: wrap;
+  padding: var(--space-12, 12px) var(--space-16, 16px);
+  background: var(--surface-raised, #FFFDF9);
+  border-top: 1px solid var(--border-soft, rgba(122, 96, 88, 0.12));
+}
+
+.export-modal-hint {
+  font-size: var(--fs-hint, 0.72rem);
+  color: var(--text-light, #6B6F73);
+}
+
+.export-modal-actions {
+  display: flex;
+  align-items: center;
+  gap: var(--space-8, 8px);
+  margin-left: auto;
+}
+
+.export-btn {
+  appearance: none;
+  border-radius: 999px;
+  padding: 8px 16px;
+  font-family: inherit;
+  font-size: var(--fs-ui, 0.82rem);
+  font-weight: 500;
+  cursor: pointer;
+  border: 1px solid var(--border, rgba(122, 96, 88, 0.20));
+  background: transparent;
+  color: var(--text, #2E2824);
+  transition: background var(--duration-fast, 0.15s), opacity var(--duration-fast, 0.15s);
+}
+
+.export-btn:hover:not(:disabled) {
+  background: var(--overlay-subtle, rgba(0, 0, 0, 0.04));
+}
+
+.export-btn:disabled {
+  opacity: 0.48;
+  cursor: not-allowed;
+}
+
+.export-btn-primary {
+  border-color: transparent;
+  background: var(--cta-primary-bg, #2E2824);
+  color: var(--cta-primary-fg, #FFFFFF);
+}
+
+.export-btn-primary:hover:not(:disabled) {
+  opacity: 0.92;
+  background: var(--cta-primary-bg, #2E2824);
+}
+
+@keyframes exportPopIn {
+  from {
+    opacity: 0;
+    transform: translateY(4px) scale(0.97);
+  }
+  to {
+    opacity: 1;
+    transform: translateY(0) scale(1);
+  }
+}
+
+/* ------------------------------------------------------------------ */
+/* 4. 深色主题覆盖                                                     */
+/* ------------------------------------------------------------------ */
+
+:root[data-theme="dark"] .home-composer-card.is-drop-active {
+  border-color: var(--accent, #8FB4CB);
+  box-shadow: 0 0 0 3px rgba(var(--accent-rgb, 143, 180, 203), 0.22), 0 18px 40px rgba(0, 0, 0, 0.35);
+}
+
+:root[data-theme="dark"] .export-menu-surface {
+  background: var(--bg-glass, rgba(23, 19, 16, 0.94));
+  border-color: var(--border, rgba(229, 216, 200, 0.16));
+  box-shadow: 0 12px 32px rgba(0, 0, 0, 0.55);
+}
+
+:root[data-theme="dark"] .export-menu-item {
+  color: var(--hana-text, #F0EAE0);
+}
+
+:root[data-theme="dark"] .export-menu-item:hover {
+  background: var(--overlay-light, rgba(255, 255, 255, 0.075));
+}
+
+:root[data-theme="dark"] .export-modal-overlay {
+  background: rgba(10, 8, 7, 0.62);
+}
+
+:root[data-theme="dark"] .export-modal {
+  background: var(--bg-card, #1E1A17);
+  border-color: var(--border, rgba(229, 216, 200, 0.16));
+  box-shadow: 0 22px 54px rgba(0, 0, 0, 0.65);
+}
+
+:root[data-theme="dark"] .export-modal-head,
+:root[data-theme="dark"] .export-modal-foot {
+  background: var(--bg-card, #1E1A17);
+  border-color: var(--border, rgba(229, 216, 200, 0.14));
+}
+
+:root[data-theme="dark"] .export-modal-body {
+  background: var(--bg, #171310);
+}
+
+:root[data-theme="dark"] .export-md-preview,
+:root[data-theme="dark"] .export-image-page {
+  background: var(--bg-card, #1E1A17);
+  border-color: var(--border, rgba(229, 216, 200, 0.14));
+  color: var(--content-chat-ink, #E7E1D6);
+}
+
+:root[data-theme="dark"] .export-btn-primary {
+  background: var(--accent, #8FB4CB);
+  color: #171310;
+}

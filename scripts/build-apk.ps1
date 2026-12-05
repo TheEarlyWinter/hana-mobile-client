@@ -1,4 +1,4 @@
-# scripts/build-apk.ps1 —— 一条命令打 APK：前端 → android/build.ps1 → android/dist
+﻿# scripts/build-apk.ps1 —— 一条命令打 APK：前端 → android/build.ps1 → android/dist
 #
 # 为什么要有这个脚本：以前打一次包要在命令行上现敲版本号
 #     pwsh -File android\build.ps1 -VersionName 0.9.10-share -VersionCode 13
@@ -90,6 +90,8 @@ $suffix = if ($Mode -eq 'debug') { '-Debuggable' } else { '-share' }
 $fullVersion = "$($info.version)$suffix"
 $apkName = "hana-mobile-$fullVersion.apk"
 $distDir = Join-Path $root 'android\dist'
+# 这个脚本只读产物，不自己写 APK：落盘全在 build.ps1 里（先签 .apk.partial，验签通过后原子
+# 替换成 $apkName）。所以这里不会出现「脚本复制了一半」的中间态，dist 里也不会留 .partial。
 $apkPath = Join-Path $distDir $apkName
 $buildScript = Join-Path $root 'android\build.ps1'
 $webScript = Join-Path $root 'scripts\build-web.mjs'

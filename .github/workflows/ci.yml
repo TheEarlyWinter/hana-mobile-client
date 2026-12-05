@@ -30,11 +30,14 @@ jobs:
       - name: 安装依赖
         run: npm ci
 
-      - name: 所有 web / gateway / scripts 模块过一遍 node --check
+      - name: 所有 web / gateway / scripts / shared 模块过一遍 node --check
         shell: pwsh
         run: |
-          $targets = @(Get-ChildItem -Path web,gateway,scripts -Recurse -Filter *.js -File) +
-                     @(Get-ChildItem -Path web,gateway,scripts -Recurse -Filter *.mjs -File)
+          # 排除 web/dist：那是构建产物，名字带内容哈希且每次构建都变；
+          # 产物本身的语法问题应该在构建阶段就报，不该在源码门禁里重复一遍。
+          $all = @(Get-ChildItem -Path web,gateway,scripts,shared -Recurse -Filter *.js -File) +
+                 @(Get-ChildItem -Path web,gateway,scripts,shared -Recurse -Filter *.mjs -File)
+          $targets = @($all | Where-Object { $_.FullName -notmatch '[\\/]dist[\\/]' })
           $fail = 0
           foreach ($f in $targets) {
             node --check $f.FullName

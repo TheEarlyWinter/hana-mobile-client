@@ -12,11 +12,29 @@
  */
 
 const WIN_DRIVE = /^[a-zA-Z]:\//;
+const HANA_STORAGE_RE = /\/\.hanako\/(session-files|uploads|attachments)\//i;
+const AGENT_DESK_RE = /\/\.hanako\/agents\/([^/]+)\/desk\/(.+)$/i;
 
 /** 统一成正斜杠、去掉末尾分隔符；不是字符串就返回空串。 */
 export function normalizePath(p) {
   if (typeof p !== 'string') return '';
   return p.trim().replace(/\\/g, '/').replace(/\/+$/, '');
+}
+
+/** 拆出 `{ subdir, name }`；含空段或 `..` 穿越段时拒绝。 */
+function splitRelativePath(rel) {
+  if (typeof rel !== 'string' || !rel) return null;
+  const parts = rel.split('/');
+  if (parts.some((seg) => !seg || seg === '..' || seg === '.')) return null;
+  const name = parts.pop();
+  if (!name) return null;
+  return { subdir: parts.join('/'), name };
+}
+
+/** 是否为 `.hanako` 内置非工作区目录（session-files / uploads / attachments）。 */
+export function isHanaStoragePath(filePath) {
+  const target = normalizePath(filePath);
+  return Boolean(target && HANA_STORAGE_RE.test(target));
 }
 
 /**
@@ -52,11 +70,8 @@ export function matchWorkspaceRoot(filePath, roots) {
   // 最长 base 胜出：工作区可以互相嵌套
   candidates.sort((a, b) => b.base.length - a.base.length);
   const { mountId, rel } = candidates[0];
-  const slash = rel.lastIndexOf('/');
-  const subdir = slash >= 0 ? rel.slice(0, slash) : '';
-  const name = slash >= 0 ? rel.slice(slash + 1) : rel;
-  if (!name) return null;
-  return { mountId, subdir, name };
+  const split = splitRelativePath(rel);
+  return split ? { mountId, ...split } : null;
 }
 
 /**
@@ -96,12 +111,63 @@ export function matchWorkspaceByLabel(filePath, label) {
   const idx = lower.lastIndexOf('/' + tag.toLowerCase() + '/');
   if (idx < 0) return null;
   const rel = target.slice(idx + tag.length + 2);
-  if (!rel) return null;
-  const slash = rel.lastIndexOf('/');
-  const subdir = slash >= 0 ? rel.slice(0, slash) : '';
-  const name = slash >= 0 ? rel.slice(slash + 1) : rel;
-  if (!name) return null;
-  return { subdir, name };
+  return splitRelativePath(rel);
+}
+
+/**
+ * 当手机端工作区列表隐去 `nativeRootPath`（仅有 `mountId + label`）时，
+ * 从已挂载的可用工作区中按 `label` 匹配文件路径。
+ *
+ * 注意：已经有 `nativeRootPath` 的工作区已经历过精确前缀匹配，这里只检查没有 `path` 的根；
+ * 若多个不同工作区命中且相对深度完全相同（真撞名），放弃猜测以避免跨区误读。
+ *
+ * @param {string} filePath
+ * @param {Array<{mountId?: string, path?: string, label?: string, rootAvailable?: boolean}>} roots
+ * @returns {{mountId: string, subdir: string, name: string}|null}
+ */
+export function matchWorkspaceRootsByLabel(filePath, roots) {
+  const target = normalizePath(filePath);
+  if (!target || !Array.isArray(roots) || !roots.length || isHanaStoragePath(target)) return null;
+
+  const hits = [];
+  for (const root of roots) {
+    if (!root || typeof root !== 'object') continue;
+    if (normalizePath(root.path)) continue;
+    if (root.rootAvailable === false) continue;
+    const mountId = typeof root.mountId === 'string' ? root.mountId.trim() : '';
+    const label = typeof root.label === 'string' ? root.label.trim() : '';
+    if (!mountId || !label) continue;
+    const rel = matchWorkspaceByLabel(target, label);
+    if (!rel) continue;
+    const relLen = rel.subdir ? rel.subdir.length + 1 + rel.name.length : rel.name.length;
+    hits.push({ mountId, ...rel, relLen });
+  }
+  if (!hits.length) return null;
+  hits.sort((a, b) => a.relLen - b.relLen);
+  if (hits.length > 1 && hits[0].relLen === hits[1].relLen && hits[0].mountId !== hits[1].mountId) {
+    return null;
+  }
+  const { mountId, subdir, name } = hits[0];
+  return { mountId, subdir, name };
+}
+
+/**
+ * 识别 Agent 默认桌面路径（`.../.hanako/agents/<agentId>/desk/<rel>`），
+ * 映射到 `mountId: 'default'`。
+ *
+ * @param {string} filePath
+ * @returns {{mountId: 'default', agentId: string, subdir: string, name: string}|null}
+ */
+export function matchAgentDeskPath(filePath) {
+  const target = normalizePath(filePath);
+  if (!target) return null;
+  const match = AGENT_DESK_RE.exec(target);
+  if (!match) return null;
+  const agentId = match[1].trim();
+  if (!agentId || agentId === '.' || agentId === '..') return null;
+  const split = splitRelativePath(match[2]);
+  if (!split) return null;
+  return { mountId: 'default', agentId, ...split };
 }
 
 /**

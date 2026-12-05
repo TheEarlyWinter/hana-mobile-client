@@ -3,9 +3,9 @@
  * 再发给手机，省掉冷启动里最大的一笔流量。
  *
  * 为什么放在网关而不是客户端：手机上的显示尺寸只有几十到一百多 px，
- * 98% 的字节是纯浪费；而 `gateway/avatar-pack.mjs` 的聚合端点对 >128KB 的图直接
- * `skipped: ["too-big"]`，所以这些头像会退化成逐张下载原图。缩放只能在**能读到原图**
- * 的那一侧做，也就是和 hana-server 同机的网关。
+ * 98% 的字节是纯浪费。缩放只能在**能读到原图**的那一侧做，也就是和 hana-server 同机的网关。
+ * 好处是双份的：`<img src>` 那一跳直接发 WebP；`gateway/avatar-pack.mjs` 的聚合端点也从
+ * 这里取缩好的字节（`scaledAvatar`），不至于因为原图恒超 128KB 而整包空转。
  *
  * 三条边界，顺序不能换：
  *   1. 命中磁盘缓存 → 直接回，**不回源**（冷启动 5 张头像 = 5 次回环 + 0 次隧道字节）；
@@ -16,9 +16,14 @@
  *      「sharp 的二进制没装好」直接变成「网关起不来」。
  *
  * 缓存键与文件名：
- *   - 文件名 `<id>-<原图 sha256 前 16 位>.webp`：内容寻址，同一张原图永远同名，
- *     换图自然换名；`<id>` 已经过 `parseAvatarIds` 的字符集校验（`[A-Za-z0-9._:-]{1,64}`，
- *     且拒 `.` / `..`），拼不出目录外的路径。
+ *   - 文件名 `<owner>-<编码变体>-<原图 sha256 前 16 位>.webp`：内容寻址 + 参数寻址。
+ *     同一张原图同一套缩放参数永远同名，换图、换参数都自然换名；`<owner>` 对 agent
+ *     头像是 id 本身（内容全局一致），对用户头像额外带 Cookie 身份哈希（按账号分文件，
+ *     否则同 id 的清理会把别的账号正在用的图当旧版本删掉）。
+ *     id 已经过 `parseAvatarIds` 的字符集校验（`[A-Za-z0-9._:-]{1,64}`，且拒 `.` / `..`），
+ *     拼不出目录外的路径。
+ *   - 旧命名（`<id>-<原图哈希>.webp`，没有变体段与账号段）不会再被命中，由 `pruneSiblings`
+ *     在写入新文件时顺带回收，不需要人工清目录。
  *   - 进程内索引 `scope → { file, etag, ts }`：让「二次请求不回源」成立。
  *     网关重启后索引为空，第一次请求会回源一次（回环）算内容哈希，但命中已有文件时
  *     直接复用、不重编码，所以重启的代价只有一次几毫秒的回环请求。
@@ -37,7 +42,8 @@
  * URL 一变就是新资源，缓存可以重新给长周期。那需要前端能拿到版本号，不在本模块范围内。
  *
  * etag 用**实际发出的 WebP 字节**的 sha256 前 16 位，而不是文件名里那个原图哈希，
- * 所以换缩放参数（maxPx / quality）或换原图都会让 etag 变化，不会把旧图 304 出去。
+ * 所以换原图会让 etag 变化，不会把旧图 304 出去。换缩放参数（maxPx / quality）由文件名
+ * 里的编码变体段负责：参数一变就换文件，重新编码，不再复用旧参数的结果。
  *
  * 只有 `/api/avatar/user` 额外带 `vary: cookie`：那份内容是按账号变的，不能声明成
  * 与 Cookie 无关的公共资源。
@@ -259,49 +265,123 @@ export function createAvatarCache({
     return target.kind === 'user' ? `user\n${identityOf(cookie)}` : `agent\n${target.id}`;
   }
 
-  function fileNameFor(id, hash) {
-    return path.join(cacheDir, `${id}-${hash}.webp`);
+  /**
+   * 编码变体键：缩放参数一变就必须重新编码，不能复用旧文件。
+   * 旧写法只拿「原图哈希」当文件名，改了 maxPx/quality 之后文件名不变，于是永远走
+   * 「命中即返回」那条分支，新参数根本不生效。变体键进文件名就能自然区分。
+   */
+  const variantKey = createHash('sha256')
+    .update(`v1|${safeMaxPx}|${safeQuality}`, 'utf8')
+    .digest('hex')
+    .slice(0, 8);
+
+  /**
+   * 文件名里的 owner 段：agent 头像是 id 本身（内容全局一致）；用户头像额外带 Cookie
+   * 身份哈希。磁盘上也必须按账号分开，因为 `pruneSiblings` 按 owner 收文件，共用一段就会
+   * 把另一个账号正在用的图当成「同 id 的旧版本」删掉。
+   * `.` 只在用户头像这里当分隔符用；id 里的 `.` 在正则里整体转义，不参与解析。
+   */
+  function ownerKeyFor(target, ctx) {
+    return target.kind === 'user' ? `${target.id}.${identityOf(ctx.cookie)}` : String(target.id);
   }
 
-  async function readFileOrNull(file) {
+  /** `<owner>-<编码变体>-<原图哈希>.webp`：内容寻址 + 参数寻址。 */
+  function fileNameFor(ownerKey, hash) {
+    return path.join(cacheDir, `${ownerKey}-${variantKey}-${hash}.webp`);
+  }
+
+  /** WebP 容器头长度：RIFF(4) + 长度(4) + WEBP(4)。 */
+  const WEBP_HEAD_BYTES = 12;
+
+  /** 只看前 12 字节判容器头，不解码：正常路径不会因此多读一次文件。 */
+  function looksLikeWebp(bytes) {
+    return bytes.length >= WEBP_HEAD_BYTES
+      && bytes.toString('latin1', 0, 4) === 'RIFF'
+      && bytes.toString('latin1', 8, 12) === 'WEBP';
+  }
+
+  /**
+   * 读缓存文件。空文件 / 半截文件 / 不是 WebP 一律当没有缓存，并顺手删掉：
+   * 文件名是内容寻址的，坏文件不删就会每次命中、永远坏下去（历史上直写回落与写中断
+   * 都可能留下这种文件）。读失败（不存在、暂时占用）只当未命中，不动磁盘。
+   */
+  async function readCachedWebp(file) {
+    let bytes;
     try {
-      return await fsp.readFile(file);
+      bytes = await fsp.readFile(file);
     } catch {
       return null;
     }
+    if (looksLikeWebp(bytes)) return bytes;
+    await fsp.rm(file, { force: true }).catch(() => {});
+    return null;
   }
 
-  /** 写盘：先写同目录临时文件再 rename（原子替换，读者不会读到半个文件）。 */
+  /** `.tmp` 残骸的最短保留年龄：正在写盘的临时文件才几毫秒，不能误删。 */
+  const TMP_SWEEP_MIN_AGE_MS = 60_000;
+  const TMP_SWEEP_INTERVAL_MS = 60 * 60_000;
+  let tmpSweptAt = 0;
+
+  /**
+   * 回收进程被杀 / 写盘中断留下的 `.tmp`：`pruneSiblings` 只认 `.webp`，没有其它清理
+   * 路径。用真实时钟判年龄（mtime 是文件系统的真时间，不跟注入的 `now` 走）。
+   */
+  async function sweepTmpFiles() {
+    try {
+      const cutoff = Date.now() - TMP_SWEEP_MIN_AGE_MS;
+      for (const name of await fsp.readdir(cacheDir)) {
+        if (!name.endsWith('.tmp')) continue;
+        const full = path.join(cacheDir, name);
+        const stat = await fsp.stat(full).catch(() => null);
+        if (!stat?.isFile() || stat.mtimeMs > cutoff) continue;
+        await fsp.rm(full, { force: true }).catch(() => {});
+      }
+    } catch {
+      // 目录还不存在 / 读不了：下次写盘再试
+    }
+  }
+
+  /**
+   * 写盘：先写同目录临时文件再 rename（原子替换，读者不会读到半个文件）。
+   *
+   * rename 失败（Windows 上目标被别的句柄占着）时**不落盘**，只回这次响应：退一步直写会
+   * 截断别人正在读的同一个路径，留下半截 `.webp`；而文件名是内容寻址的，那个坏文件之后
+   * 每次都会命中，等于永久坏图。
+   */
   async function storeFile(file, bytes) {
     const tmp = `${file}.${process.pid}.${Math.random().toString(36).slice(2)}.tmp`;
     try {
       await fsp.mkdir(cacheDir, { recursive: true });
+      if (tmpSweptAt === 0 || Date.now() - tmpSweptAt >= TMP_SWEEP_INTERVAL_MS) {
+        tmpSweptAt = Date.now();
+        await sweepTmpFiles();
+      }
       await fsp.writeFile(tmp, bytes);
       await fsp.rename(tmp, file);
       return true;
     } catch (err) {
       await fsp.rm(tmp, { force: true }).catch(() => {});
-      // Windows 上 rename 可能因为目标被占用而失败：退一步直写，再不行就只回这次响应。
-      try {
-        await fsp.mkdir(cacheDir, { recursive: true });
-        await fsp.writeFile(file, bytes);
-        return true;
-      } catch (err2) {
-        warn(`avatar-cache: 写缓存失败（只影响下次回源）：${err?.message || err} / ${err2?.message || err2}`);
-        return false;
-      }
+      warn(`avatar-cache: 写缓存失败（只影响下次回源）：${err?.message || err}`);
+      return false;
     }
   }
 
-  /** 清理同 id 的旧文件，最多留 `filesPerId` 份（含刚写的这份）。永不抛出。 */
-  async function pruneSiblings(id, keepFile) {
+  /**
+   * 清理同 owner 的旧文件，最多留 `filesPerId` 份（含刚写的这份）。永不抛出。
+   * `legacyOwnerKey` 用来回收变体键/账号键之前的老命名（`<id>-<内容哈希>.webp`）：
+   * 它们已不会被命中，删掉只让对应请求多回源一次。
+   */
+  async function pruneSiblings(ownerKey, keepFile, legacyOwnerKey = '') {
     try {
-      const escaped = id.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
-      const own = new RegExp(`^${escaped}-[0-9a-f]{16}\\.webp$`);
+      const escapeRe = (value) => String(value).replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+      const own = new RegExp(`^${escapeRe(ownerKey)}-(?:[0-9a-f]{8}-)?[0-9a-f]{16}\\.webp$`);
+      const legacy = legacyOwnerKey && legacyOwnerKey !== ownerKey
+        ? new RegExp(`^${escapeRe(legacyOwnerKey)}-[0-9a-f]{16}\\.webp$`)
+        : null;
       const names = await fsp.readdir(cacheDir);
       const extras = [];
       for (const name of names) {
-        if (!own.test(name)) continue;
+        if (!own.test(name) && !(legacy && legacy.test(name))) continue;
         const full = path.join(cacheDir, name);
         if (full === keepFile) continue;
         const stat = await fsp.stat(full).catch(() => null);
@@ -351,8 +431,9 @@ export function createAvatarCache({
     const raw = upstream && upstream.ok === true ? upstream.bytes : null;
     if (!Buffer.isBuffer(raw) || raw.length === 0) return null;
 
-    const file = fileNameFor(target.id, contentHash(raw));
-    const cached = await readFileOrNull(file);
+    const ownerKey = ownerKeyFor(target, ctx);
+    const file = fileNameFor(ownerKey, contentHash(raw));
+    const cached = await readCachedWebp(file);
     if (cached) {
       // 上游内容没变（或者只是索引过期）：不重编码，只续期。
       const etag = `"${contentHash(cached)}"`;
@@ -365,7 +446,7 @@ export function createAvatarCache({
 
     const etag = `"${contentHash(webp)}"`;
     const stored = await storeFile(file, webp);
-    if (stored) await pruneSiblings(target.id, file);
+    if (stored) await pruneSiblings(ownerKey, file, target.id);
     // 写盘失败也照样回这次的结果：磁盘缓存只是下次加速的手段。
     indexSet(scope, { file, etag, ts: now() });
     return { bytes: webp, etag };
@@ -389,13 +470,44 @@ export function createAvatarCache({
 
     const hit = indexGet(scope);
     if (hit) {
-      const bytes = await readFileOrNull(hit.file);
+      const bytes = await readCachedWebp(hit.file);
       if (bytes) return { bytes, etag: hit.etag };
-      // 文件被清掉了（手工删 / 被同 id 的清理挤掉）：当作未命中，重新走回源。
+      // 文件被清掉了、或者已经坏了（readCachedWebp 顺带删掉）：当未命中，重新回源。
       index.delete(scope);
     }
 
     return withInflight(scope, () => buildFromUpstream(target, ctx, scope));
+  }
+
+  /**
+   * 供同进程内的 avatar-pack 复用：只取「已缩放的 WebP 字节」，不写响应、不自己鉴权。
+   *
+   * 为什么需要它：聚合端点走的是**直连上游**，只能拿到 1024×1024 的原图（1.4~2.3MB），
+   * 对它 128KB 的单张上限恒超限，于是那 32 个 id 一轮回环换回来的是 `avatars: {}`。
+   * 这里刚好已经有缩好的产物（命中磁盘时零回源），直接复用，不要在 pack 里再写第二份缩放逻辑。
+   *
+   * 鉴权由调用方负责：`handle()` 自己验身份，这条路是进程内调用，
+   * 只有已经验过身份的 avatar-pack 才该用。
+   *
+   * 返回 `{ bytes, mime: 'image/webp' }`；任何失败都返回 null（与 handle 的「交回原代理」
+   * 同一套语义，由调用方决定降级），并且不抛：单张失败不能冒泡成整包失败。
+   */
+  async function scaledAvatar(id, ctx = {}) {
+    if (typeof id !== 'string' || id === '') return null;
+    // 与 matchAvatarPath 同一套 kind 划分：`user` 是用户头像（按账号区分），其余是 agent。
+    const target = id === USER_AVATAR_ID ? { id, kind: 'user' } : { id, kind: 'agent' };
+    const context = {
+      cookie: String(ctx?.cookie || ''),
+      userAgent: typeof ctx?.userAgent === 'string' ? ctx.userAgent : '',
+    };
+    try {
+      const payload = await payloadFor(target, context);
+      if (!payload || !Buffer.isBuffer(payload.bytes) || payload.bytes.length === 0) return null;
+      return { bytes: payload.bytes, mime: 'image/webp' };
+    } catch (err) {
+      warn(`avatar-cache: 供聚合端点取图失败（回退直连）：${err?.message || err}`);
+      return null;
+    }
   }
 
   function sendWebp(req, res, { bytes, etag }, headers) {
@@ -463,6 +575,7 @@ export function createAvatarCache({
   return {
     match: matchAvatarPath,
     handle,
+    scaledAvatar,
     /** 仅供诊断/测试：当前索引条数。 */
     indexSize: () => index.size,
   };

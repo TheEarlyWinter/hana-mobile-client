@@ -5,5 +5,24 @@
         <item name="android:statusBarColor">#F7F1E7</item>
         <item name="android:navigationBarColor">#F7F1E7</item>
         <item name="android:windowLightStatusBar">true</item>
+        <!-- 导航栏图标也要深色：漏了这条在 API 27+ 上会按系统默认走，
+             冷启动到网页接管之前那一下会显得不一致。运行时由页面通过桥补正。 -->
+        <item name="android:windowLightNavigationBar">true</item>
+    </style>
+
+    <style name="HanaDialogLight" parent="@android:style/Theme.Material.Light.Dialog.Alert">
+        <item name="android:colorAccent">#4B6B7C</item>
+        <item name="android:colorPrimary">#4B6B7C</item>
+        <item name="android:colorControlActivated">#4B6B7C</item>
+        <item name="android:textColorPrimary">#2E2A26</item>
+        <item name="android:textColorSecondary">#787066</item>
+    </style>
+
+    <style name="HanaDialogDark" parent="@android:style/Theme.Material.Dialog.Alert">
+        <item name="android:colorAccent">#7CA3B8</item>
+        <item name="android:colorPrimary">#7CA3B8</item>
+        <item name="android:colorControlActivated">#7CA3B8</item>
+        <item name="android:textColorPrimary">#EFECE6</item>
+        <item name="android:textColorSecondary">#A39B90</item>
     </style>
 </resources>

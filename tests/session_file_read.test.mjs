@@ -224,6 +224,7 @@ const gateway = spawn(process.execPath, [GATEWAY], {
     HANA_UPSTREAM_PORT: String(upstreamPort),
     HANA_GW_HOST: '127.0.0.1',
     HANA_GW_PORT: String(gwPort),
+    HANA_GW_AUTH_MODE: 'upstream',
     HANA_GW_LOG_WS: '',
   },
   stdio: ['ignore', 'pipe', 'pipe'],

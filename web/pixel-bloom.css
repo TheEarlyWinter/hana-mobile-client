@@ -1,0 +1,24 @@
+/* web/pixel-bloom.css — 实时思考折叠条左侧的五花像素图标（纯装饰）
+ *
+ * 只负责尺寸与摆放：颜色用 currentColor，跟随经典 / 沉静 / 深色主题；
+ * 折叠条的布局、间距和点击区域仍归 style.css 的 .turn-meta summary 管。
+ */
+
+.turn-meta summary .pixel-bloom {
+  display: inline-flex;
+  flex: 0 0 auto;
+  align-items: center;
+  justify-content: center;
+  width: 18px;
+  height: 18px;
+  line-height: 0;
+  color: currentColor;
+  /* 图标是装饰：点击穿透给 summary，不额外拦一道折叠操作。 */
+  pointer-events: none;
+}
+
+.pixel-bloom .pixel-bloom-svg {
+  display: block;
+  width: 18px;
+  height: 18px;
+}

@@ -1,0 +1,900 @@
+/* web/casual-call.css — 闲聊实时语音通话的界面样式（浅色基础）
+ *
+ * 规范：
+ * 1. 类名一律 `casual-call-` 前缀（顶栏入口那颗按钮属于闲聊顶栏，沿用 `casual-header-call`）。
+ * 2. 只用既有主题变量，深色覆写在 themes/dark.css，不在这里叠 data-theme 分支。
+ * 3. 触控热区不小于 44×44，安全区走 --safe-top / --safe-bottom 与 env()。
+ * 4. 通话层压在闲聊面板（z 70）之上、系统错误提示（z 9999）之下。
+ */
+
+/* ---------------- 闲聊顶栏的通话入口 ---------------- */
+.casual-header-call {
+  flex: 0 0 auto;
+  width: 36px;
+  height: 36px;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  border-radius: 999px;
+  color: var(--accent, #8A6A4F);
+}
+
+.casual-header-call--active {
+  background: var(--accent-light, rgba(138, 106, 79, 0.14));
+  color: var(--accent, #6E4F35);
+}
+
+/* 通话收起成顶栏灵动胶囊时，闲聊顶栏原标题与右侧重复电话图标视觉退让（仍保留布局与可点语义） */
+.casual-view.is-call-active .casual-header-title,
+.casual-view.is-call-active .casual-header-call--active {
+  opacity: 0;
+  transition: opacity 180ms ease;
+}
+
+.casual-header-call[hidden] {
+  display: none !important;
+}
+
+/* 通话按钮出现时右侧占位收起，否则标题会因两侧宽度不等而偏右 */
+.casual-header-spacer[hidden] {
+  display: none !important;
+}
+
+/* ---------------- 根容器 ---------------- */
+.casual-call-root {
+  position: fixed;
+  inset: 0;
+  z-index: 90;
+  pointer-events: none;
+  font-family: var(--font-ui, -apple-system, BlinkMacSystemFont, "Segoe UI", system-ui, sans-serif);
+  color: var(--text, #3B3D3F);
+}
+
+.casual-call-root > * {
+  pointer-events: auto;
+}
+
+.casual-call-icon {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+}
+
+/* ---------------- 全屏通话层 ---------------- */
+.casual-call-overlay {
+  position: absolute;
+  inset: 0;
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-12, 12px);
+  padding: calc(var(--safe-top, 0px) + 8px) 16px calc(var(--safe-bottom, 0px) + 12px);
+  background:
+    radial-gradient(120% 60% at 50% 0%, var(--accent-light, rgba(138, 106, 79, 0.12)) 0%, transparent 62%),
+    var(--bg, #F8F4ED);
+  box-sizing: border-box;
+  overflow: hidden;
+}
+
+.casual-call-overlay[hidden] {
+  display: none !important;
+}
+
+/* 顶部信息条 */
+.casual-call-top {
+  display: flex;
+  align-items: center;
+  gap: var(--space-8, 8px);
+  min-height: 44px;
+  flex-shrink: 0;
+}
+
+.casual-call-iconbtn {
+  flex: 0 0 auto;
+  width: 40px;
+  height: 40px;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  border: 1px solid var(--border-soft, rgba(122, 96, 88, 0.14));
+  border-radius: 999px;
+  background: var(--surface-raised, #FFFDF8);
+  color: var(--text-muted, #7A6E62);
+  cursor: pointer;
+}
+
+.casual-call-topinfo {
+  display: flex;
+  flex-direction: column;
+  min-width: 0;
+}
+
+.casual-call-topname {
+  font-size: var(--fs-body, 0.9375rem);
+  font-weight: 600;
+  line-height: 1.2;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.casual-call-toptimer {
+  font-size: var(--fs-caption, 0.75rem);
+  color: var(--text-muted, #7A6E62);
+  font-variant-numeric: tabular-nums;
+  line-height: 1.4;
+}
+
+.casual-call-spacer {
+  flex: 1 1 auto;
+}
+
+.casual-call-chip {
+  flex: 0 0 auto;
+  max-width: 46%;
+  padding: 5px 11px;
+  border-radius: 999px;
+  background: var(--accent-light, rgba(138, 106, 79, 0.12));
+  color: var(--accent, #6E4F35);
+  font-size: var(--fs-caption, 0.75rem);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.casual-call-chip[data-state="thinking"] {
+  background: var(--tool-bg, rgba(122, 96, 88, 0.08));
+  color: var(--text-muted, #7A6E62);
+}
+
+.casual-call-chip[data-state="speaking"] {
+  background: var(--accent, #8A6A4F);
+  color: var(--bg, #F8F4ED);
+}
+
+.casual-call-chip[data-state="muted"] {
+  background: var(--tool-bg, rgba(122, 96, 88, 0.08));
+  color: var(--text-muted, #9C9186);
+}
+
+/* 中央视觉区 */
+.casual-call-hero {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  gap: 6px;
+  flex: 0 0 auto;
+  padding: 8px 0 4px;
+}
+
+.casual-call-avatar {
+  position: relative;
+  width: 76px;
+  height: 76px;
+  border-radius: 999px;
+  border: 2px solid var(--accent-light, rgba(138, 106, 79, 0.2));
+  background: var(--surface-raised, #FFFDF8);
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  overflow: hidden;
+}
+
+.casual-call-avatar-img {
+  width: 100%;
+  height: 100%;
+  object-fit: cover;
+}
+
+.casual-call-avatar-fallback {
+  font-size: 1.6rem;
+  font-weight: 600;
+  color: var(--accent, #8A6A4F);
+}
+
+.casual-call-avatar[data-state="speaking"] {
+  animation: casual-call-pulse 1.6s ease-in-out infinite;
+}
+
+.casual-call-avatar[data-state="thinking"] {
+  border-color: var(--border-soft, rgba(122, 96, 88, 0.22));
+}
+
+@keyframes casual-call-pulse {
+  0%, 100% { box-shadow: 0 0 0 0 var(--accent-light, rgba(138, 106, 79, 0.28)); }
+  50% { box-shadow: 0 0 0 12px transparent; }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .casual-call-avatar[data-state="speaking"] {
+    animation: none;
+    border-color: var(--accent, #8A6A4F);
+  }
+}
+
+.casual-call-hero-name {
+  font-size: var(--fs-title, 1rem);
+  font-weight: 600;
+}
+
+.casual-call-hero-hint {
+  font-size: var(--fs-caption, 0.75rem);
+  color: var(--text-muted, #7A6E62);
+  min-height: 1.2em;
+}
+
+.casual-call-barge {
+  margin-top: 4px;
+  padding: 8px 18px;
+  min-height: 40px;
+  border: 1px solid var(--accent, #8A6A4F);
+  border-radius: 999px;
+  background: var(--surface-raised, #FFFDF8);
+  color: var(--accent, #6E4F35);
+  font-size: var(--fs-caption, 0.8125rem);
+  font-weight: 600;
+  cursor: pointer;
+}
+
+.casual-call-barge[hidden] {
+  display: none !important;
+}
+
+/* ---------------- 通话中卡片轨 ---------------- */
+.casual-call-cards {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  flex: 1 1 auto;
+  min-height: 0;
+}
+
+.casual-call-cards[hidden] {
+  display: none !important;
+}
+
+.casual-call-card-tabs {
+  display: flex;
+  gap: 6px;
+  overflow-x: auto;
+  flex-shrink: 0;
+  padding-bottom: 2px;
+  scrollbar-width: none;
+}
+
+.casual-call-card-tabs::-webkit-scrollbar {
+  display: none;
+}
+
+.casual-call-card-tab {
+  flex: 0 0 auto;
+  max-width: 40vw;
+  padding: 6px 12px;
+  border: 1px solid var(--border-soft, rgba(122, 96, 88, 0.16));
+  border-radius: 999px;
+  background: transparent;
+  color: var(--text-muted, #7A6E62);
+  font-size: var(--fs-caption, 0.75rem);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  cursor: pointer;
+}
+
+.casual-call-card-tab.is-active {
+  background: var(--accent, #8A6A4F);
+  border-color: var(--accent, #8A6A4F);
+  color: var(--bg, #F8F4ED);
+}
+
+.casual-call-card-stage {
+  display: flex;
+  flex-direction: column;
+  flex: 1 1 auto;
+  min-height: 0;
+  border: 1px solid var(--border-soft, rgba(122, 96, 88, 0.14));
+  border-radius: var(--radius-md, 14px);
+  background: var(--surface-raised, #FFFDF8);
+  overflow: hidden;
+}
+
+.casual-call-card-holder {
+  flex: 1 1 auto;
+  min-height: 96px;
+  overflow: auto;
+  -webkit-overflow-scrolling: touch;
+}
+
+.casual-call-card {
+  min-height: 100%;
+}
+
+.casual-call-card-empty,
+.casual-call-card-failed,
+.casual-call-card-text {
+  padding: 14px;
+  font-size: var(--fs-caption, 0.8125rem);
+  color: var(--text-muted, #7A6E62);
+  line-height: 1.6;
+}
+
+.casual-call-card-failed {
+  color: var(--danger, #B3543F);
+}
+
+.casual-call-card-tools {
+  display: flex;
+  justify-content: flex-end;
+  gap: 8px;
+  padding: 8px 10px;
+  border-top: 1px solid var(--border-soft, rgba(122, 96, 88, 0.12));
+  flex-shrink: 0;
+}
+
+.casual-call-card-btn {
+  min-height: 36px;
+  padding: 0 14px;
+  border: 1px solid var(--border-soft, rgba(122, 96, 88, 0.18));
+  border-radius: 999px;
+  background: transparent;
+  color: var(--text, #3B3D3F);
+  font-size: var(--fs-caption, 0.8125rem);
+  cursor: pointer;
+}
+
+.casual-call-card-btn:disabled {
+  opacity: 0.55;
+  cursor: default;
+}
+
+.casual-call-card-save {
+  border-color: var(--accent, #8A6A4F);
+  color: var(--accent, #6E4F35);
+  font-weight: 600;
+}
+
+.casual-call-card-save.is-saved {
+  border-color: var(--border-soft, rgba(122, 96, 88, 0.18));
+  color: var(--text-muted, #9C9186);
+  font-weight: 400;
+}
+
+/* 展开态：占据整个通话层，操作区仍在底部 */
+.casual-call-cards.is-expanded {
+  position: absolute;
+  inset: calc(var(--safe-top, 0px) + 8px) 12px auto;
+  top: calc(var(--safe-top, 0px) + 56px);
+  bottom: calc(var(--safe-bottom, 0px) + 132px);
+  z-index: 3;
+}
+
+.casual-call-cards.is-expanded .casual-call-card-holder {
+  min-height: 0;
+}
+
+/* ---------------- 实时字幕 ---------------- */
+.casual-call-captions {
+  flex: 0 1 auto;
+  min-height: 72px;
+  max-height: 34vh;
+  border-radius: var(--radius-md, 14px);
+  background: var(--tool-bg, rgba(122, 96, 88, 0.06));
+  overflow: hidden;
+}
+
+.casual-call-captions[hidden] {
+  display: none !important;
+}
+
+.casual-call-caption-list {
+  height: 100%;
+  max-height: 34vh;
+  overflow-y: auto;
+  -webkit-overflow-scrolling: touch;
+  padding: 10px 12px;
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  box-sizing: border-box;
+}
+
+.casual-call-caption {
+  display: flex;
+  align-items: baseline;
+  gap: 8px;
+  font-size: var(--fs-body, 0.875rem);
+  line-height: 1.55;
+}
+
+.casual-call-caption-role {
+  flex: 0 0 auto;
+  font-size: var(--fs-caption, 0.6875rem);
+  color: var(--text-muted, #9C9186);
+  padding-top: 2px;
+  max-width: 4.5em;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.casual-call-caption-text {
+  flex: 1 1 auto;
+  min-width: 0;
+  word-break: break-word;
+}
+
+.casual-call-caption[data-role="user"] .casual-call-caption-text {
+  color: var(--text, #3B3D3F);
+}
+
+.casual-call-caption[data-role="assistant"] .casual-call-caption-text {
+  color: var(--text-muted, #5E5449);
+}
+
+.casual-call-caption.is-live .casual-call-caption-text {
+  font-style: italic;
+  opacity: 0.78;
+}
+
+.casual-call-caption.is-unstable .casual-call-caption-text {
+  opacity: 0.62;
+}
+
+.casual-call-caption-tag {
+  flex: 0 0 auto;
+  padding: 1px 6px;
+  border-radius: 4px;
+  background: var(--surface-raised, #FFFDF8);
+  border: 1px solid var(--border-soft, rgba(122, 96, 88, 0.16));
+  color: var(--text-muted, #9C9186);
+  font-size: 0.6875rem;
+  white-space: nowrap;
+}
+
+.casual-call-caption-tag[hidden] {
+  display: none !important;
+}
+
+/* ---------------- 底部操作区 ---------------- */
+/* ---- 通话中的审批悬浮条：iOS 磨砂胶囊，从顶部滑入 ---- */
+
+.casual-call-approval-host {
+  position: fixed;
+  /* 与同文件其它吸顶元素同源：Android 壳里靠 --safe-top，只用 env() 会顶进状态栏 */
+  top: calc(var(--safe-top, 0px) + 10px);
+  left: 50%;
+  transform: translateX(-50%);
+  width: calc(100% - 24px);
+  max-width: 420px;
+  z-index: 95;
+  pointer-events: none;
+}
+
+.casual-call-approval-host[hidden] {
+  display: none;
+}
+
+.casual-call-approval-toast {
+  pointer-events: auto;
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  padding: 14px 16px;
+  border-radius: 20px;
+  border: 1px solid rgba(var(--border-rgb, 122, 96, 88), 0.14);
+  background: rgba(var(--bg-rgb, 255, 253, 248), 0.88);
+  backdrop-filter: blur(22px) saturate(1.5);
+  -webkit-backdrop-filter: blur(22px) saturate(1.5);
+  box-shadow: 0 14px 34px rgba(42, 34, 26, 0.16), 0 2px 6px rgba(42, 34, 26, 0.06);
+  animation: casual-approval-in 280ms cubic-bezier(0.22, 1, 0.36, 1);
+}
+
+@keyframes casual-approval-in {
+  from {
+    opacity: 0;
+    transform: translateY(-18px) scale(0.96);
+  }
+  to {
+    opacity: 1;
+    transform: translateY(0) scale(1);
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .casual-call-approval-toast {
+    animation: none;
+  }
+}
+
+.casual-call-approval-head {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+}
+
+.casual-call-approval-badge {
+  padding: 2px 8px;
+  border-radius: 999px;
+  background: rgba(var(--accent-rgb, 138, 106, 79), 0.12);
+  color: var(--accent, #8a6a4f);
+  font-size: 0.72rem;
+  font-weight: 600;
+}
+
+.casual-call-approval-more {
+  font-size: 0.72rem;
+  color: var(--text-muted, rgba(122, 96, 88, 0.72));
+}
+
+.casual-call-approval-title {
+  font-size: 0.92rem;
+  font-weight: 600;
+  line-height: 1.35;
+}
+
+.casual-call-approval-summary {
+  font-size: 0.8rem;
+  line-height: 1.45;
+  color: var(--text-muted, rgba(122, 96, 88, 0.72));
+  display: -webkit-box;
+  -webkit-line-clamp: 2;
+  -webkit-box-orient: vertical;
+  overflow: hidden;
+}
+
+.casual-call-approval-actions {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+  margin-top: 2px;
+}
+
+.casual-call-approval-btn {
+  flex: 1 1 auto;
+  min-height: 40px;
+  padding: 0 18px;
+  border-radius: 999px;
+  border: 1px solid rgba(var(--border-rgb, 122, 96, 88), 0.18);
+  background: transparent;
+  color: inherit;
+  font: inherit;
+  font-size: 0.85rem;
+  font-weight: 500;
+}
+
+.casual-call-approval-btn.is-primary {
+  border-color: transparent;
+  background: var(--accent, #8a6a4f);
+  /* 深色下强调色偏浅，白字看不清：由主题提供 --on-accent */
+  color: var(--on-accent, #fff);
+  font-weight: 600;
+}
+
+.casual-call-approval-btn:disabled {
+  opacity: 0.7;
+}
+
+.casual-call-approval-done {
+  align-self: flex-start;
+  padding: 6px 14px;
+  border-radius: 999px;
+  background: rgba(var(--accent-rgb, 138, 106, 79), 0.12);
+  color: var(--accent, #8a6a4f);
+  font-size: 0.82rem;
+  font-weight: 600;
+}
+
+.casual-call-controls {
+  flex-shrink: 0;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 12px;
+  padding-top: 4px;
+}
+
+.casual-call-aux {
+  display: flex;
+  justify-content: center;
+  gap: 8px;
+  width: 100%;
+}
+
+.casual-call-auxbtn {
+  flex: 1 1 0;
+  max-width: 78px;
+  min-height: 56px;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  gap: 4px;
+  padding: 6px 4px;
+  border: 1px solid transparent;
+  border-radius: var(--radius-md, 14px);
+  background: var(--surface-raised, #FFFDF8);
+  color: var(--text-muted, #7A6E62);
+  cursor: pointer;
+}
+
+.casual-call-auxbtn[hidden] {
+  display: none !important;
+}
+
+.casual-call-auxbtn.is-on {
+  border-color: var(--accent, #8A6A4F);
+  color: var(--accent, #6E4F35);
+  background: var(--accent-light, rgba(138, 106, 79, 0.12));
+}
+
+.casual-call-auxlabel {
+  font-size: 0.6875rem;
+  line-height: 1.2;
+  white-space: nowrap;
+}
+
+.casual-call-hangup {
+  width: 60px;
+  height: 60px;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  border: none;
+  border-radius: 999px;
+  background: var(--danger, #B3543F);
+  color: #fff;
+  cursor: pointer;
+  box-shadow: 0 6px 18px rgba(179, 84, 63, 0.28);
+}
+
+.casual-call-hangup:active {
+  transform: scale(0.96);
+}
+
+/* ---------------- 悬浮灵动胶囊（精准共轨 52px 顶栏正中） ---------------- */
+.casual-call-pill {
+  position: absolute;
+  /* 36px 胶囊精确垂直居中在 --head-h(52px) 顶栏中轴，上下各留 8px，绝不压分割线 */
+  top: calc(var(--safe-top, 0px) + (var(--head-h, 52px) - 36px) / 2);
+  left: 50%;
+  transform: translateX(-50%);
+  height: 36px;
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  padding: 0 5px 0 0;
+  border-radius: 999px;
+  border: 1px solid rgba(255, 255, 255, 0.12);
+  background: rgba(34, 30, 27, 0.90);
+  backdrop-filter: blur(20px) saturate(1.4);
+  -webkit-backdrop-filter: blur(20px) saturate(1.4);
+  box-shadow:
+    0 6px 20px rgba(28, 22, 18, 0.22),
+    0 1px 3px rgba(28, 22, 18, 0.14),
+    inset 0 0.5px 0 rgba(255, 255, 255, 0.18);
+  max-width: calc(100vw - 112px);
+  box-sizing: border-box;
+  animation: casual-pill-in 260ms cubic-bezier(0.22, 1, 0.36, 1);
+}
+
+@keyframes casual-pill-in {
+  from {
+    opacity: 0;
+    transform: translateX(-50%) translateY(-6px) scale(0.88);
+  }
+  to {
+    opacity: 1;
+    transform: translateX(-50%) translateY(0) scale(1);
+  }
+}
+
+.casual-call-pill[hidden] {
+  display: none !important;
+}
+
+.casual-call-pill-main {
+  display: inline-flex;
+  align-items: center;
+  gap: 7px;
+  height: 34px;
+  padding: 0 6px 0 12px;
+  border: none;
+  border-radius: 999px;
+  background: transparent;
+  color: #F8F4ED;
+  font: inherit;
+  font-size: 0.78rem;
+  letter-spacing: 0.01em;
+  cursor: pointer;
+  min-width: 0;
+  -webkit-tap-highlight-color: transparent;
+  transition: opacity 140ms ease;
+}
+
+.casual-call-pill-main:active {
+  opacity: 0.78;
+}
+
+/* 3 柱微型动态声波条：替代静态绿点 */
+.casual-call-pill-dot {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 2px;
+  width: 13px;
+  height: 14px;
+  flex-shrink: 0;
+}
+
+.casual-call-pill-bar {
+  width: 2.5px;
+  height: 6px;
+  border-radius: 999px;
+  background: #5CD685;
+  transform-origin: center;
+  animation: casual-pill-wave-idle 1.45s ease-in-out infinite;
+}
+
+.casual-call-pill-bar:nth-child(1) {
+  height: 5px;
+  animation-delay: 0ms;
+}
+
+.casual-call-pill-bar:nth-child(2) {
+  height: 10px;
+  animation-delay: 200ms;
+}
+
+.casual-call-pill-bar:nth-child(3) {
+  height: 7px;
+  animation-delay: 380ms;
+}
+
+.casual-call-pill-dot[data-state="speaking"] .casual-call-pill-bar {
+  animation-name: casual-pill-wave-speak;
+  animation-duration: 0.82s;
+}
+
+.casual-call-pill-dot[data-state="thinking"] .casual-call-pill-bar,
+.casual-call-pill-dot[data-state="connecting"] .casual-call-pill-bar {
+  background: #E9B872;
+  animation-name: casual-pill-wave-pulse;
+  animation-duration: 1.2s;
+}
+
+.casual-call-pill-dot[data-state="muted"] .casual-call-pill-bar {
+  height: 3.5px;
+  background: rgba(248, 244, 237, 0.42);
+  animation: none;
+}
+
+@keyframes casual-pill-wave-idle {
+  0%, 100% { transform: scaleY(0.75); opacity: 0.85; }
+  50% { transform: scaleY(1.15); opacity: 1; }
+}
+
+@keyframes casual-pill-wave-speak {
+  0%, 100% { transform: scaleY(0.45); }
+  50% { transform: scaleY(1.32); }
+}
+
+@keyframes casual-pill-wave-pulse {
+  0%, 100% { transform: scaleY(0.65); opacity: 0.48; }
+  50% { transform: scaleY(1.0); opacity: 1; }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .casual-call-pill {
+    animation: none;
+  }
+  .casual-call-pill-bar {
+    animation: none !important;
+  }
+}
+
+.casual-call-pill-name {
+  font-weight: 600;
+  color: #F8F4ED;
+  max-width: 28vw;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.casual-call-pill-timer {
+  color: rgba(248, 244, 237, 0.68);
+  font-size: 0.74rem;
+  font-weight: 500;
+  font-variant-numeric: tabular-nums;
+  white-space: nowrap;
+}
+
+/* 26px 同心圆挂断键（与 36px 胶囊四边等距 5px），用伪元素外扩 40px 触控热区 */
+.casual-call-pill-hangup {
+  position: relative;
+  width: 26px;
+  height: 26px;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  border: none;
+  border-radius: 999px;
+  background: #E5484D;
+  color: #fff;
+  cursor: pointer;
+  flex-shrink: 0;
+  -webkit-tap-highlight-color: transparent;
+  transition: transform 140ms ease, background-color 140ms ease;
+}
+
+.casual-call-pill-hangup::after {
+  content: '';
+  position: absolute;
+  inset: -7px;
+}
+
+.casual-call-pill-hangup:active {
+  transform: scale(0.9);
+  background: #CC363B;
+}
+
+/* ---------------- 能力缺口弹窗 ---------------- */
+.casual-call-dialog {
+  position: absolute;
+  inset: 0;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  padding: 24px;
+  background: rgba(40, 34, 28, 0.42);
+}
+
+.casual-call-dialog[hidden] {
+  display: none !important;
+}
+
+.casual-call-dialog-card {
+  width: 100%;
+  max-width: 380px;
+  padding: 20px;
+  border-radius: var(--radius-lg, 18px);
+  background: var(--surface-raised, #FFFDF8);
+  box-shadow: 0 18px 48px rgba(40, 34, 28, 0.24);
+  box-sizing: border-box;
+}
+
+.casual-call-dialog-title {
+  margin: 0 0 8px;
+  font-size: var(--fs-title, 1.0625rem);
+  font-weight: 600;
+}
+
+.casual-call-dialog-desc {
+  margin: 0 0 10px;
+  font-size: var(--fs-body, 0.875rem);
+  line-height: 1.6;
+  color: var(--text-muted, #7A6E62);
+}
+
+.casual-call-dialog-list {
+  margin: 0 0 16px;
+  padding-left: 1.15em;
+  font-size: var(--fs-body, 0.875rem);
+  line-height: 1.7;
+}
+
+.casual-call-dialog-item {
+  color: var(--text, #3B3D3F);
+}
+
+.casual-call-dialog-ok {
+  width: 100%;
+  min-height: 46px;
+  border: none;
+  border-radius: var(--radius-md, 14px);
+  background: var(--accent, #8A6A4F);
+  color: var(--bg, #F8F4ED);
+  font-size: var(--fs-body, 0.9375rem);
+  font-weight: 600;
+  cursor: pointer;
+}

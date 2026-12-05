@@ -8,6 +8,25 @@
 import { createMessageSearch } from '../message-search.js';
 
 /**
+ * @typedef {{
+ *   path?: string,
+ *   sessionId?: string,
+ *   snippet?: string,
+ *   matchKind?: string,
+ *   messageCount?: number,
+ *   title?: string,
+ *   sessionTitle?: string,
+ *   firstMessage?: string,
+ *   agentId?: string|null,
+ *   agentName?: string|null,
+ *   cwd?: string|null,
+ *   workspaceMountId?: string|null,
+ *   workspaceLabel?: string|null,
+ *   searchNamespace?: string,
+ * }} SearchResultHit
+ */
+
+/**
  * @param {object} deps
  * @param {(id: string) => any} deps.getElement
  * @param {(path: string, init?: object) => Promise<any>} deps.api
@@ -57,16 +76,16 @@ export function createSearchFeature({ getElement, api, getNamespace, openSession
         return searchSessionMessages(query);
       },
       onSelect: (result) => {
-        if (!result || !result.path) return;
-        // 宿主搜索结果的字段在 JSDoc 里只能是 object（面板不关心具体形状），这里给两个定位用的
-        // 字段单独收口，免得 typecheck 棘轮因为新增属性访问而涨。
-        const hit = /** @type {{snippet?: string, matchKind?: string, messageCount?: number}} */ (result);
+        // 宿主搜索结果的字段在 JSDoc 里只能是 object（面板不关心具体形状），这里给定位与会话
+        // 元数据字段统一收口，免得 typecheck 棘轮因为属性访问而报错。
+        const hit = /** @type {SearchResultHit} */ (result);
+        if (!hit || !hit.path) return;
         view.close();
         // 搜索按发起搜索时的命名空间归属，且转发结果自带的全部会话元数据
         openSession({
-          ...result,
-          path: result.path,
-          sessionId: result.sessionId,
+          ...hit,
+          path: hit.path,
+          sessionId: hit.sessionId,
           // 定位用的三个量：原词、命中片段、命中类型。
           // 宿主给了 snippet 却没给 messageId，长会话里只靠原词往往找不到（用户输的词可能只是
           // 正文里一句话的一小段），snippet 是命中位置附近的正文原文，才是真正的锚点；
@@ -79,14 +98,14 @@ export function createSearchFeature({ getElement, api, getNamespace, openSession
           // 会话总条数：定位靠它估「还要翻几页」，不传就只能按默认 5 页扫，
           // 三千条的会话永远扫不到深处（真机验收就是这样误报「没找到」的）。
           messageCount: Number.isFinite(hit.messageCount) ? hit.messageCount : null,
-          title: result.title || result.sessionTitle || '会话',
-          firstMessage: result.firstMessage,
-          agentId: result.agentId || null,
-          agentName: result.agentName || null,
-          cwd: result.cwd || null,
-          workspaceMountId: result.workspaceMountId || null,
-          workspaceLabel: result.workspaceLabel || null,
-          namespace: result.searchNamespace || (getNamespace() === 'code' ? 'code' : 'home'),
+          title: hit.title || hit.sessionTitle || '会话',
+          firstMessage: hit.firstMessage,
+          agentId: hit.agentId || null,
+          agentName: hit.agentName || null,
+          cwd: hit.cwd || null,
+          workspaceMountId: hit.workspaceMountId || null,
+          workspaceLabel: hit.workspaceLabel || null,
+          namespace: hit.searchNamespace || (getNamespace() === 'code' ? 'code' : 'home'),
         });
       },
     });

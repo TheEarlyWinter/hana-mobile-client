@@ -198,11 +198,13 @@ export function createFeedConversation({
 
       if (attempt.sent) return attempt.lastResult || fail(new Error('这条追问已发送，请回会话查看'));
       // sender 的 SendResult 是内部契约（已在发送器边界归一），这里直接使用。
-      const result = await sendPrepared({
-        text: attempt.text,
-        feed: attempt.feed,
-        isCurrent: () => isOpenedCurrent(attempt),
-      });
+      const result = /** @type {{ frameWritten?: boolean, committed?: boolean, inputId?: string|null, error?: Error }} */ (
+        await sendPrepared({
+          text: attempt.text,
+          feed: attempt.feed,
+          isCurrent: () => isOpenedCurrent(attempt),
+        })
+      );
 
       // 写帧是不可重试边界：在检查任何后续归属/UI之前先记已发。
       if (result.frameWritten) {
@@ -218,6 +220,9 @@ export function createFeedConversation({
     }
   }
 
+  /**
+   * @param {{ item?: import('./client.js').FeedItem | object, text?: string }} [input]
+   */
   function ask({ item, text } = {}) {
     const question = typeof text === 'string' ? text : '';
     const identity = getIdentity();

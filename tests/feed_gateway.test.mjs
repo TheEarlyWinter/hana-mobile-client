@@ -239,6 +239,7 @@ function gatewayEnv(port, { ttlMs } = {}) {
   env.HANA_UPSTREAM_PORT = String(upstreamPort);
   env.HANA_GW_HOST = '127.0.0.1';
   env.HANA_GW_PORT = String(port);
+  env.HANA_GW_AUTH_MODE = 'upstream';
   env.HANA_GW_LOG_WS = '';
   if (ttlMs) env.HANA_GW_CARD_TOKEN_TTL_MS = String(ttlMs);
   return env;
@@ -602,8 +603,10 @@ t('受控污染环境（I3）：父进程注入 TLS 证书/密钥与 NODE_OPTION
   const guardPath = path.join(pollutionDir, 'node-options-guard.cjs');
   const guardMark = path.join(pollutionDir, 'node-options-ran');
   // 只写测试自建的假 PEM：若被继承，网关会去读它们并把它们当证书/私钥用。
+  // 私钥占位故意不写标准 PEM 头：仓库的零泄漏扫描按 PEM 私钥头判真私钥，
+  // 测试夹具不该在那条规则上开例外，否则真漏了也看不出来。内容本来就不会被读取。
   await fsp.writeFile(certPath, '-----BEGIN CERTIFICATE-----\nnot-a-real-cert\n-----END CERTIFICATE-----\n');
-  await fsp.writeFile(keyPath, '-----BEGIN PRIVATE KEY-----\nnot-a-real-key\n-----END PRIVATE KEY-----\n');
+  await fsp.writeFile(keyPath, 'not-a-real-key\n');
   await fsp.writeFile(guardPath, `require('node:fs').writeFileSync(${JSON.stringify(guardMark)}, 'ran');\n`);
 
   const pollution = {

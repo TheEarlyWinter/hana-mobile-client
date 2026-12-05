@@ -931,6 +931,171 @@ test('显式传 timeoutMs：完全听调用方，不自动放宽', async () => {
   assert.equal(res.reason, 'timeout');
 });
 
+/* --------------- H9-剩余：定位进行中的状态（onProgress） --------------- */
+
+/**
+ * 真机上点开搜索结果后，宿主拉一页历史 7.5–8.4 秒，整次定位沉默 10–45 秒。
+ * 所以这里锁三件事：开始一定挂上、**每个**出口都清掉、清掉不能把结束提示吞了。
+ */
+test('定位开始就挂上状态：首页命中也要先收到一次非空文案', async () => {
+  const target = makeTurn('要闪一下的那条');
+  const events = [];
+  const { jump } = createFixture({
+    container: makeContainer([target]),
+    onProgress: (text) => events.push(text),
+  });
+
+  const res = await jump.locate({ query: '要闪一下' });
+
+  assert.equal(res.reason, 'found');
+  assert.deepEqual(events, ['正在往前翻历史…', null], '开始挂一条、结束清掉，就这两次');
+});
+
+test('左到底也没找到（loadOlder 回 false）：收尾时清掉状态条', async () => {
+  const events = [];
+  const { jump } = createFixture({
+    loadOlder: async () => false,
+    onProgress: (text) => events.push(text),
+  });
+
+  const res = await jump.locate({ query: '不存在的词' });
+
+  assert.equal(res.reason, 'no-more-history');
+  assert.deepEqual(events, ['正在往前翻历史…', null]);
+});
+
+test('翻页预算用完：同样清掉，且预算提示照旧发', async () => {
+  const container = makeContainer([makeTurn('现场')]);
+  const events = [];
+  const hints = [];
+  const { jump } = createFixture({
+    container,
+    maxPages: 2,
+    loadOlder: async () => { prepend(container, makeTurn('更早的一条')); return true; },
+    onProgress: (text) => events.push(text),
+    showHint: (text) => hints.push(text),
+  });
+
+  const res = await jump.locate({ query: '根本没有的词', matchKind: 'content', messageCount: 3000 });
+
+  assert.equal(res.reason, 'no-more-history');
+  assert.deepEqual(events, ['正在往前翻历史…', null], '预算用完也是结束，状态条必须收');
+  assert.deepEqual(hints, ['翻了设定的页数还没找到，可能还在更早的历史里'], '原有的结束提示不能被状态条吞掉');
+});
+
+test('超时：清掉状态条，超时提示仍然出声', async () => {
+  let release = null;
+  const hang = new Promise((resolve) => { release = resolve; });
+  const events = [];
+  const hints = [];
+  const { jump, clock } = createFixture({
+    timeoutMs: 5000,
+    loadOlder: () => hang,
+    onProgress: (text) => events.push(text),
+    showHint: (text) => hints.push(text),
+  });
+
+  const p = jump.locate({ query: '在前面的某一条里', matchKind: 'content' });
+  await flush();
+  assert.deepEqual(events, ['正在往前翻历史…'], '等着的这段时间状态条要一直挂着');
+
+  clock.advance(5000);
+  const res = await p;
+
+  assert.equal(res.reason, 'timeout');
+  assert.deepEqual(events, ['正在往前翻历史…', null], '超时也是结束');
+  assert.equal(hints.length, 1, '超时那句「太慢」不能因为进度状态而丢');
+  release(true);
+});
+
+test('取消（cancel）：立刻收掉状态条，旧循环迟到收尾不能清第二次', async () => {
+  let release = null;
+  const hang = new Promise((resolve) => { release = resolve; });
+  const events = [];
+  const { jump } = createFixture({
+    loadOlder: () => hang,
+    onProgress: (text) => events.push(text),
+  });
+
+  const p = jump.locate({ query: '永远等不到' });
+  await flush();
+  assert.deepEqual(events, ['正在往前翻历史…']);
+
+  jump.cancel();
+  assert.deepEqual(events, ['正在往前翻历史…', null], '用户按了取消，状态条不能等那个还在路上的翻页');
+
+  const res = await p;
+  assert.equal(res.reason, 'cancelled');
+  assert.deepEqual(events, ['正在往前翻历史…', null], '收尾时不能再多清一次（会误清下一条定位的状态）');
+  release(true);
+});
+
+test('新定位顶掉旧的：旧那次收尾时不清新一次的状态', async () => {
+  let release = null;
+  const hang = new Promise((resolve) => { release = resolve; });
+  const events = [];
+  let calls = 0;
+  const { jump } = createFixture({
+    loadOlder: () => {
+      calls += 1;
+      return calls === 1 ? hang : Promise.resolve(false);
+    },
+    onProgress: (text) => events.push(text),
+  });
+
+  const first = jump.locate({ query: '第一次' });
+  await flush();
+  const second = jump.locate({ query: '第二次' });
+
+  const firstRes = await first;
+  assert.equal(firstRes.reason, 'cancelled');
+
+  const secondRes = await second;
+  assert.equal(secondRes.reason, 'no-more-history');
+  assert.deepEqual(events, ['正在往前翻历史…', '正在往前翻历史…', null], '活到最后的那一次负责收尾');
+  release(true);
+});
+
+test('title 命中退到顶部：状态条先收，提示照旧', async () => {
+  const box = makeContainer([makeTurn('最近的回复')]);
+  const events = [];
+  const hints = [];
+  const { jump } = createFixture({
+    container: box,
+    loadOlder: async () => false,
+    onProgress: (text) => events.push(text),
+    showHint: (text) => hints.push(text),
+  });
+
+  const res = await jump.locate({ query: '标题里的词', matchKind: 'title', messageCount: 4 });
+
+  assert.equal(res.reason, 'title-top');
+  assert.deepEqual(events, ['正在往前翻历史…', null]);
+  assert.deepEqual(hints, ['标题命中，已到会话开头']);
+});
+
+test('进度回调抛错：定位照样跑完，结论不变', async () => {
+  const target = makeTurn('要闪一下的那条');
+  const { jump } = createFixture({
+    container: makeContainer([target]),
+    onProgress: () => { throw new Error('状态条画不出来'); },
+  });
+
+  const res = await jump.locate({ query: '要闪一下' });
+  assert.equal(res.reason, 'found', '进度只是增强，不能把定位带崩');
+  assert.equal(target.classList.contains('search-hit-flash'), true);
+
+  // 挂住 + 取消这条路也不能漏（cancel 里那次也是同一个回调）
+  const hanging = createFixture({
+    loadOlder: () => new Promise(() => {}),
+    onProgress: () => { throw new Error('状态条画不出来'); },
+  });
+  void hanging.jump.locate({ query: '永远等不到' });
+  await flush();
+  hanging.jump.cancel();
+  assert.equal(hanging.jump.isLocating(), false);
+});
+
 /* --------------------------- 跑测循环（必须在全部用例之后） --------------------------- */
 
 let failed = 0;

@@ -13,6 +13,9 @@ import assert from 'node:assert/strict';
 function makeDoc() {
   const el = (tag = 'div') => {
     const children = [];
+    /** 事件表：这个桩以前只服务「写文案」的场景，不需要事件；
+     *  渲染器现在会造「回到最新」按钮并给它绑 click，所以得真的有监听。 */
+    const listeners = new Map();
     const node = {
       tagName: tag.toUpperCase(),
       className: '',
@@ -24,8 +27,28 @@ function makeDoc() {
         add(c) { node.className += ' ' + c; },
         remove(c) { node.className = node.className.replace(c, ''); },
         toggle(c, v) {},
+        contains(c) { return node.className.split(/\s+/).includes(c); },
       },
-      appendChild(c) { children.push(c); return c; },
+      appendChild(c) { children.push(c); c.parentNode = node; return c; },
+      removeChild(c) {
+        const i = children.indexOf(c);
+        if (i >= 0) children.splice(i, 1);
+        return c;
+      },
+      addEventListener(type, fn) {
+        if (!listeners.has(type)) listeners.set(type, []);
+        listeners.get(type).push(fn);
+      },
+      removeEventListener(type, fn) {
+        const list = listeners.get(type);
+        if (list) listeners.set(type, list.filter((item) => item !== fn));
+      },
+      dispatch(type) {
+        for (const fn of [...(listeners.get(type) || [])]) fn.call(node, { type, target: node });
+      },
+      getBoundingClientRect() {
+        return { x: 0, y: 0, top: 0, left: 0, right: 0, bottom: 0, width: 0, height: 0 };
+      },
       querySelector(sel) {
         if (sel === '.foot-stats') {
           let found = children.find((c) => c.className.includes('foot-stats'));

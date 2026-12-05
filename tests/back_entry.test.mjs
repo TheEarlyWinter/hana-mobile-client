@@ -39,6 +39,13 @@ function makeEl(tag = 'div', id = '') {
       contains(cls) {
         return (node.className || '').split(/\s+/).includes(cls);
       },
+      toggle(cls, force) {
+        const has = this.contains(cls);
+        const want = force === undefined ? !has : Boolean(force);
+        if (want) this.add(cls);
+        else this.remove(cls);
+        return want;
+      },
     },
     addEventListener(evt, fn) {
       (this.listeners[evt] = this.listeners[evt] || []).push(fn);
@@ -50,15 +57,18 @@ function makeEl(tag = 'div', id = '') {
       (this.listeners[evt] || []).forEach((f) => f(data));
     },
     appendChild(child) {
+      if (child && typeof child === 'object') child.parentNode = this;
       this.children.push(child);
       return child;
     },
     insertBefore(child, ref) {
+      if (child && typeof child === 'object') child.parentNode = this;
       const index = ref ? this.children.indexOf(ref) : -1;
       this.children.splice(index === -1 ? this.children.length : index, 0, child);
       return child;
     },
     removeChild(child) {
+      if (child && typeof child === 'object' && child.parentNode === this) child.parentNode = null;
       this.children = this.children.filter((c) => c !== child);
     },
     querySelector() {
@@ -402,6 +412,22 @@ await t('既有层级返回不退化：消息操作菜单打开时按返回键�
     assert.equal(messageActionsMenu.isOpen(), false, '返回键应关闭消息菜单');
     assert.equal(currentView(), 'chat', '关消息菜单不应退聊天');
   }
+});
+
+await t('图片全屏灯箱打开时按返回键先关灯箱，不退会话也不退 App', async () => {
+  if (!globalThis.document.body) globalThis.document.body = makeEl('body');
+  enterChat();
+  const grid = globalThis.__hana.mediaGrid([{ src: 'data:image/png;base64,AAAA', name: 'a.png' }]);
+  const img = grid.children.find((n) => n.tagName === 'IMG');
+  img.dispatchEvent('click');
+
+  const findLb = () => globalThis.document.body.children.find((n) => String(n.className || '').split(/\s+/).includes('lightbox-root'));
+  assert.ok(findLb(), '点图应打开全屏灯箱并挂载 .lightbox-root');
+
+  assert.equal(hook.back(), true, '灯箱打开时返回键应被消费');
+  assert.equal(findLb(), undefined, '返回键应关闭并卸载灯箱');
+  assert.equal(currentView(), 'chat', '关灯箱不应退回列表');
+  assert.notEqual(S.session, null, '关灯箱不应清当前会话');
 });
 
 await t('既有层级返回不退化：会话操作菜单打开时按返回键先关会话菜单', async () => {

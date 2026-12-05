@@ -87,7 +87,7 @@ await t('主动断开（退列表）：连接点熄灭、发送按钮禁用', as
 
   assert.equal(S.session, null);
   assert.equal(S.wsReady, false);
-  assert.equal(dot.className, 'dot off', '主动收摊也必须把连接点熄掉');
+  assert.equal(dot.className, 'dot idle', '退回首页主动收摊后连接点应回到待机态（非故障红点）');
   assert.equal(sendBtn.disabled, true, '断开后不能还留着可点的发送按钮');
 });
 

@@ -113,6 +113,41 @@ test('翻历史（before）不带 _nc：翻页本来就绕过快照', async () =
   }
 });
 
+test('open({ fresh: true }) 一次性穿透缓存并消费 extraQuery，不影响后续 open 与 loadOlder', async () => {
+  const { api, calls } = createApi();
+  let dirtyCalls = 0;
+  let dirty = true;
+  const pager = createHistoryPager({
+    api: async (url) => {
+      calls.push(String(url));
+      return {
+        messages: [{ id: '9', role: 'user', content: 'x' }],
+        blocks: [],
+        hasMore: true,
+      };
+    },
+    extraQuery: () => {
+      dirtyCalls += 1;
+      if (!dirty) return null;
+      dirty = false;
+      return { custom: '1' };
+    },
+  });
+
+  await pager.open(SESSION, { fresh: true });
+  assert.equal(dirtyCalls, 1);
+  assert.equal(dirty, false, 'fresh 打开也应顺手消费掉已声明的 extraQuery');
+  assert.match(calls[0], /_nc=/);
+  assert.match(calls[0], /custom=1/);
+
+  await pager.loadOlder();
+  assert.match(calls[1], /before=/);
+  assert.doesNotMatch(calls[1], /_nc=|custom=/, '翻更早历史绝不能粘上 oneShotExtra');
+
+  await pager.open(SESSION);
+  assert.doesNotMatch(calls[2], /_nc=|custom=/, '下一次普通 open 不能粘上 _nc');
+});
+
 let bad = 0;
 for (const { name, fn } of cases) {
   try {

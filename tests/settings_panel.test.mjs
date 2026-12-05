@@ -2,8 +2,8 @@
  *
  * web/settings-panel.js（设置面板装配）的单元测试。
  *
- * 覆盖拆出去的这一块必须一模一样的接线行为：
- *   1. open() 的顺序：先关会话抽屉 → view.open() → setStreaming(isStreaming()) → 重画 →
+ * 覆盖面板装配的接线行为：
+ *   1. open() 不动会话抽屉；顺序为 view.open() → setStreaming(isStreaming()) → 重画 →
  *      controller.load(...)；load 的四个参数在「有会话 / 无会话」两种情形下的取值规则；
  *   2. render() 把宿主的 currentViewMode() / currentThemeMode() 并进 state 再交给 view，
  *      且每次渲染都重新取（不缓存）；构造时先落一次字号；
@@ -41,6 +41,10 @@ function makeController() {
     load: [],
     setStreaming: [],
     switchModel: [],
+    toggleModelFavorite: [],
+    refreshModelCatalog: 0,
+    loadProvidersSummary: 0,
+    testProvider: [],
     setThinkingLevel: [],
     setFontSize: [],
     retry: 0,
@@ -51,6 +55,10 @@ function makeController() {
   // 每个写各留一个钩子，用例可以换成立即成功 / 挂起 / 失败。
   const handlers = {
     switchModel: () => Promise.resolve(),
+    toggleModelFavorite: () => Promise.resolve({ favorites: [] }),
+    refreshModelCatalog: () => Promise.resolve({ ok: true }),
+    loadProvidersSummary: () => Promise.resolve([]),
+    testProvider: () => Promise.resolve({ ok: true }),
     setThinkingLevel: () => Promise.resolve(),
     retry: () => Promise.resolve(undefined),
     retryThinking: () => Promise.resolve(null),
@@ -65,6 +73,22 @@ function makeController() {
     switchModel(modelId, provider) {
       calls.switchModel.push({ modelId, provider });
       return handlers.switchModel(modelId, provider);
+    },
+    toggleModelFavorite(modelId, provider) {
+      calls.toggleModelFavorite.push({ modelId, provider });
+      return handlers.toggleModelFavorite(modelId, provider);
+    },
+    refreshModelCatalog() {
+      calls.refreshModelCatalog += 1;
+      return handlers.refreshModelCatalog();
+    },
+    loadProvidersSummary() {
+      calls.loadProvidersSummary += 1;
+      return handlers.loadProvidersSummary();
+    },
+    testProvider(name) {
+      calls.testProvider.push(name);
+      return handlers.testProvider(name);
     },
     setThinkingLevel(level) {
       calls.setThinkingLevel.push(level);
@@ -140,7 +164,7 @@ function makeHarness(overrides = {}) {
       apiCalls.push({ pathname, init });
       return Promise.resolve({ ok: true });
     },
-    views: {
+    views: overrides.views || {
       closeDrawer: () => {
         sysCalls.push('closeDrawer');
         order.push('closeDrawer');
@@ -246,17 +270,40 @@ t('构造后：request 把 pathname / init 原样转给 api', async () => {
   assert.equal(h.apiCalls[0].init, init);
 });
 
-t('open()：先关抽屉再开视图，并把 isStreaming() 交给 controller', () => {
+t('open()：只开设置视图，不关会话抽屉，并把 isStreaming() 交给 controller', () => {
   const h = makeHarness();
   h.hostState.busy = true;
   h.view.calls.render.length = 0;
 
   h.panel.open();
 
-  assert.deepEqual(h.order, ['createView', 'closeDrawer', 'view.open'], '先关会话抽屉，再打开设置视图');
+  assert.deepEqual(h.order, ['createView', 'view.open'], '打开设置不再先关会话抽屉');
+  assert.deepEqual(h.sysCalls, [], '抽屉开关归宿主，设置面板不得碰');
   assert.deepEqual(h.controller.calls.setStreaming, [true], 'setStreaming 收到 Boolean(busy)');
   assert.equal(h.view.calls.render.length, 1, '打开时按本地状态重画一次（字号先落地）');
   assert.equal(h.view.calls.render[0].viewMode, 'serene');
+});
+
+t('open()：无论从抽屉还是首页进入，都不改动抽屉状态', () => {
+  for (const drawerOpen of [true, false]) {
+    const state = { ...defaultState(), drawerOpen };
+    const h = makeHarness({ state });
+
+    h.panel.open();
+
+    assert.equal(h.sysCalls.includes('closeDrawer'), false, `drawerOpen=${drawerOpen} 时不得调用 closeDrawer`);
+    assert.equal(h.hostState.drawerOpen, drawerOpen, '抽屉原本的开合状态必须原样保留');
+    assert.equal(h.view.calls.open, 1, '设置视图照常打开');
+  }
+});
+
+t('open()：不依赖 views.closeDrawer 注入（未注入也能打开）', () => {
+  const h = makeHarness({ views: { openLogin: () => {}, goServerMode: () => {} } });
+
+  h.panel.open();
+
+  assert.equal(h.view.calls.open, 1, '没有 closeDrawer 注入时打开设置必须照常工作');
+  assert.equal(h.controller.calls.load.length, 1, '模型/思考档位加载不受影响');
 });
 
 t('open() 有会话：agentId 用会话自己的 Agent，fallbackModel 用该 Agent 的 chatModel', () => {
@@ -521,6 +568,40 @@ t('reset() 转发 controller.reset，close() / isOpen() 转发 view', () => {
 
   assert.equal(h.panel.isOpen(), true);
   assert.equal(h.view.calls.isOpen, 1, 'isOpen 走 view.isOpen');
+});
+
+t('1-C 透传：收藏切换、刷新模型目录、加载供应商汇总与测速均正确对接 controller 并兜底提示', async () => {
+  const h = makeHarness();
+  const viewOpts = h.getViewOptions();
+
+  // 1. 收藏切换成功 & 失败 flash
+  assert.equal(await viewOpts.onToggleFavorite('m1', 'p1'), true);
+  assert.deepEqual(h.controller.calls.toggleModelFavorite, [{ modelId: 'm1', provider: 'p1' }]);
+
+  h.controller.handlers.toggleModelFavorite = () => Promise.reject(new Error('收藏服务不可用'));
+  assert.equal(await viewOpts.onToggleFavorite('m2', 'p2'), false);
+  assert.equal(h.hookCalls.flash.at(-1)?.msg, '收藏服务不可用');
+
+  // 2. 刷新模型目录成功 & 失败 flash
+  assert.equal(await viewOpts.onRefreshModels(), true);
+  assert.equal(h.controller.calls.refreshModelCatalog, 1);
+
+  h.controller.handlers.refreshModelCatalog = () => Promise.reject(new Error('目录刷新超时'));
+  assert.equal(await viewOpts.onRefreshModels(), false);
+  assert.equal(h.hookCalls.flash.at(-1)?.msg, '目录刷新超时');
+
+  // 3. 供应商汇总与测速透传
+  await viewOpts.onLoadProviders();
+  assert.equal(h.controller.calls.loadProvidersSummary, 1);
+
+  await viewOpts.onTestProvider('openai');
+  assert.deepEqual(h.controller.calls.testProvider, ['openai']);
+
+  // 4. panel 实例对外暴露这四个方法
+  assert.equal(typeof h.panel.toggleModelFavorite, 'function');
+  assert.equal(typeof h.panel.refreshModelCatalog, 'function');
+  assert.equal(typeof h.panel.loadProvidersSummary, 'function');
+  assert.equal(typeof h.panel.testProvider, 'function');
 });
 
 /* ------------------------------------------------------------------ */

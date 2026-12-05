@@ -195,12 +195,29 @@ t('下载文件名优先取 URL 的 name 参数', () => {
   assert.match(dl, /new\s+AlertDialog\.Builder/, '下载前仍要原生确认');
 });
 
-t('Android 11+ 内容区避开系统栏后再挂载 WebView', () => {
+t('系统分享在工作线程复制，桥就绪后按批投递', () => {
+  const capture = method(java, 'private void captureSharedContent(Intent intent)');
+  const deliver = method(java, 'private void deliverPendingShare()');
+  assert.ok(capture && deliver);
+  assert.match(capture, /shareWorker\.execute\(/);
+  assert.ok(capture.indexOf('shareWorker.execute(') < capture.indexOf('stageSharedUri('));
+  assert.match(capture, /SHARE_BATCH_MAX_BYTES/);
+  assert.match(capture, /runOnUiThread\([\s\S]*pendingShares\.addLast\(share\)/);
+  assert.match(deliver, /!bridgeAcked \|\| bridgePort == null/);
+  assert.ok(deliver.indexOf('bridgePort.postMessage(') < deliver.indexOf('pendingShares.removeFirst()'));
+});
+
+t('Android 11+ 边到边：WebView 铺到系统栏后面再挂载', () => {
   assert.ok(/Build\.VERSION\.SDK_INT\s*>=\s*Build\.VERSION_CODES\.R/.test(java), '需对 API 30+ 显式设置窗口 Insets 行为');
-  const insetCall = java.indexOf('getWindow().setDecorFitsSystemWindows(true)');
+  // E18 从 true 改成了 false：true 时布局视口不覆盖系统栏，网页里的
+  // env(safe-area-inset-*) 恒为 0，安全区只能由壳补底色。
+  const insetCall = java.indexOf('getWindow().setDecorFitsSystemWindows(false)');
   const contentCall = java.indexOf('setContentView(web)');
-  assert.ok(insetCall >= 0, '需调用 Window.setDecorFitsSystemWindows(true)');
+  assert.ok(insetCall >= 0, '需调用 Window.setDecorFitsSystemWindows(false)：安全区交给网页');
   assert.ok(contentCall > insetCall, '系统 Insets 策略必须在 setContentView(web) 前设置');
+  // 边到边之后系统栏要透明，否则那条还是壳画的，网页画的背景接不上。
+  assert.match(java, /setStatusBarColor\(Color\.TRANSPARENT\)/, '状态栏要透明');
+  assert.match(java, /setNavigationBarColor\(Color\.TRANSPARENT\)/, '导航栏要透明');
 });
 
 /* ------------------------------------------------------------------ */
@@ -212,9 +229,11 @@ t('返回键先问网页', () => {
   assert.ok(/HanaMobile\.back/.test(java), '要调用网页暴露的 HanaMobile.back()');
 });
 
-t('网页不肯退时保留原退出策略', () => {
+t('网页不肯退时走同源历史或 2 秒内再按一次退出', () => {
   assert.ok(/canGoBack\s*\(\s*\)/.test(java), '网页不消费返回时仍走 canGoBack()');
-  assert.ok(/finish\s*\(\s*\)/.test(java), '退无可退时仍 finish() 退出');
+  assert.ok(/BACK_EXIT_WINDOW_MS\s*=\s*2000L/.test(java), '二次返回退出时间窗应为 2000ms');
+  assert.ok(/再按一次退出 Hana/.test(java), '第一次返回应提示「再按一次退出 Hana」');
+  assert.ok(/finish\s*\(\s*\)/.test(java), '确认期内再按一次仍调 finish() 退出');
 });
 
 t('targetSdk 36 也要能收到返回（OnBackInvokedCallback）', () => {
@@ -295,14 +314,41 @@ t('null（还没查到）不会被当成别人的页面直接处理掉', () => {
   assert.doesNotMatch(table, /sameOrigin/, '不能再用同源判断「别人的页面」：配置地址本来就在那个域上');
 });
 
-t('leaveOrFinish 只按决策表执行副作用', () => {
+t('leaveOrFinish 按决策表执行副作用，BACK_FINISH 走 2 秒防误触退出', () => {
   const leave = method(java, 'private void leaveOrFinish(boolean webHandled)');
   assert.ok(leave, '找不到 leaveOrFinish(boolean webHandled)');
   assert.match(leave, /backAction\(webHandled, errorPageShown,/, '判断交给纯方法 backAction');
   assert.match(leave, /BACK_GO_BACK\.equals\(action\)[\s\S]*web\.goBack\(\)/, 'go_back → goBack()');
-  assert.match(leave, /BACK_FINISH\.equals\(action\)[\s\S]*finish\(\)/, 'finish → finish()');
+  assert.match(leave, /BACK_FINISH\.equals\(action\)[\s\S]*confirmBackExit\(\)/, 'finish → 2 秒内再按一次确认退出');
   assert.match(leave, /BACK_ASK\.equals\(action\)[\s\S]*promptForForeignPage\(\)/, 'ask → 对话框');
   assert.match(java, /leaveOrFinish\("true"\.equals\(value\)\)/, '网页的答复直接进决策表');
+
+  const confirm = method(java, 'private void confirmBackExit()');
+  assert.ok(confirm, '找不到 confirmBackExit()');
+  assert.match(confirm, /SystemClock\.elapsedRealtime\(\)/, '退出窗计时必须用单调时钟 elapsedRealtime()');
+  assert.match(confirm, /isWithinBackExitWindow\s*\(/, '时间窗判断交给纯 Java helper');
+  assert.match(confirm, /finish\s*\(\s*\)/, '时间窗内第二次返回才 finish()');
+  assert.match(confirm, /Toast\.makeText\([\s\S]*再按一次退出 Hana/, '第一次返回弹轻量 Toast 提示');
+});
+
+t('接入方式弹窗适配深浅色模式、20dp+ 圆角暖纸/深色背景与石板蓝胶囊按钮', () => {
+  const stylesXml = read('../android/res/values/styles.xml');
+  assert.match(stylesXml, /name="HanaDialogLight"/, 'styles.xml 应声明浅色弹窗主题');
+  assert.match(stylesXml, /name="HanaDialogDark"/, 'styles.xml 应声明深色弹窗主题');
+
+  const prompt = method(java, 'private void promptForStartUrl(String reason, String attempted)');
+  assert.ok(prompt, '找不到 promptForStartUrl()');
+  assert.match(prompt, /isDarkTheme\s*\(/, '弹窗应根据当前页面主题 / 系统深色模式配色');
+  assert.match(prompt, /setButtonTintList\s*\(/, '单选框应应用自定义石板蓝 tint，避免默认绿圈');
+  assert.match(prompt, /pillRippleDrawable\s*\(/, '测试按钮与主按钮应使用圆角胶囊涟漪背景');
+
+  assert.match(java, /DIALOG_LIGHT_BG\s*=\s*0xFFF8F4ED/, '浅色弹窗底色应为 warm-paper #F8F4ED');
+  assert.match(java, /DIALOG_DARK_BG\s*=\s*0xFF1C1917/, '深色弹窗底色应为 #1C1917');
+  assert.match(java, /DIALOG_LIGHT_ACCENT\s*=\s*0xFF4B6B7C/, '浅色强调色应为石板蓝 #4B6B7C');
+  assert.match(java, /DIALOG_DARK_ACCENT\s*=\s*0xFF7CA3B8/, '深色强调色应为 #7CA3B8');
+  assert.match(java, /DIALOG_CORNER_RADIUS_DP\s*=\s*2[0-9]f/, '弹窗圆角应 >= 20dp');
+  assert.match(java, /new\s+GradientDrawable\s*\(/, '应使用 GradientDrawable 绘制圆角卡片背景');
+  assert.match(java, /UI_MODE_NIGHT_YES/, '尚未收到页面主题时应读取系统深色模式');
 });
 
 t('外页面对话框：标题 + 三选项，可取消，且不换页', () => {
@@ -377,6 +423,19 @@ t('超时文案与实测行为一致（连接、读取各 4 秒）', () => {
   assert.match(probe, /"超时（连接或读取超过 4 秒）"/, '文案要说明是连接或读取超过 4 秒，而不是硬说 4 秒整');
   assert.doesNotMatch(probe, /"超时（4 秒）"/, '旧的「超时（4 秒）」与实际不符');
   assert.match(java, /PROBE_TIMEOUT_MS\s*=\s*4000;/, '常量还是 4 秒');
+});
+
+t('WebView 锁定字体缩放，字号交给 App 内置四档', () => {
+  assert.match(
+    java,
+    /s\.setTextZoom\s*\(\s*100\s*\)\s*;/,
+    'MainActivity 必须调 setTextZoom(100)：不锁的话 WebView 默认跟随系统「字体大小」，把按 px 排版的页面整体放大',
+  );
+  assert.doesNotMatch(
+    java,
+    /setDefaultFontSize\s*\(|setMinimumFontSize\s*\(/,
+    '不要在壳里另设默认／最小字号：阅读字号由页面四档变量（--chat-message-font-size）控制',
+  );
 });
 
 if (bad > 0) {

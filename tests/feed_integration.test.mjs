@@ -45,7 +45,9 @@ const state = {
   signalCalls: [],
 };
 const h = createHarness();
-// 共享 fake DOM 不解析首页真实层级；本测试只显式装配本次入口合同涉及的 composer dock。
+// 共享 fake DOM 不解析首页真实层级；按四段式布局显式装配首页槽位、输入区和抽屉里的刷新按钮。
+h.getEl('drawerPanel').appendChild(h.getEl('btnRefresh'));
+h.getEl('homeFeedSlot');
 h.getEl('homeComposerDock').appendChild(h.getEl('homeComposer'));
 
 function deferred() {
@@ -271,7 +273,7 @@ const S = hana.S;
 await h.waitFor(() => S.currentAgent, 'boot 完成', 5000);
 const feed = hana.features.get('feed');
 const row = (itemId) => h.findAll(h.doc.body, '.feed-item').find((node) => node.dataset.itemId === itemId) || null;
-const feedButton = () => h.getEl('homeComposerDock').children.find((node) => node.id === 'btnFeed') || null;
+const feedButton = () => h.getEl('homeFeedSlot').children.find((node) => node.id === 'btnFeed') || null;
 const entryBadge = () => h.find(feedButton(), '.feed-entry-badge');
 const promptFrames = () => h.MockWebSocket.instances.flatMap((ws) => ws.frames('prompt'));
 const waitForRequestsToSettle = async () => {
@@ -331,14 +333,16 @@ async function accumulatePartialDwell(ms = 250) {
   assert.equal(state.signalCalls.length, 0, '不足 600ms 不得结算');
 }
 
-test('真实 app 注册 home 入口，登录后角标轻量刷新并在无 session 时转发 feed-changed', async () => {
+test('真实 app 注册 home 入口，登录后摘要同步刷新并在无 session 时转发 feed-changed', async () => {
   assert.ok(feed, 'feed 必须由正式 feature registry 组装');
+  assert.ok(hana.features.get('home-widgets'), 'home-widgets 必须以同名键暴露在 feature registry 上');
+  assert.equal(h.getEl('homeMemoryHint').textContent, '新 Chat 记忆：开启', 'bootstrap 完成后必须联动更新陪伴区记忆提示');
   const button = feedButton();
-  const dock = h.getEl('homeComposerDock');
+  const feedSlot = h.getEl('homeFeedSlot');
   assert.ok(button, '日报入口必须挂载');
-  assert.equal(button.parentNode, dock, '入口必须挂到输入岛左上沿的局部定位容器');
-  assert.ok(button.parentNode.children.indexOf(button) < button.parentNode.children.indexOf(h.getEl('homeComposer')));
-  assert.equal(h.getEl('btnRefresh').parentNode, h.getEl('homeHeadActions'), '首页刷新仍留在顶部操作区');
+  assert.equal(button.parentNode, feedSlot, '入口必须挂载到首页摘要槽位 #homeFeedSlot');
+  assert.equal(h.getEl('homeComposer').parentNode, h.getEl('homeComposerDock'), '输入岛仍留在底部输入容器');
+  assert.equal(h.getEl('btnRefresh').parentNode, h.getEl('drawerPanel'), '首页刷新已迁移至历史抽屉，不留在顶部操作区');
   await feed.refresh();
   await h.waitFor(() => state.slateCalls.length > 0, '登录轻量刷新');
   const before = state.slateCalls.length;
@@ -347,8 +351,13 @@ test('真实 app 注册 home 入口，登录后角标轻量刷新并在无 sessi
   hana.handleEvent({ type: 'app_event', event: { type: 'feed-changed', reason: 'server-duplicate' } });
   await waitForRequestsToSettle();
   assert.equal(state.slateCalls.length, before + 1, '无 session 的全局事件也应短窗合并后刷新一次');
-  assert.equal(entryBadge().textContent, '2');
+  assert.equal(entryBadge().textContent, '未读待办 2');
   assert.equal(entryBadge().hidden, false);
+  const lines = h.getEl('homeFeedLines');
+  assert.ok(lines && lines.children.length >= 1, '首页摘要卡应同步展示 1-2 条日报标题');
+  assert.equal(lines.children[0].children[1].textContent, '日报 A');
+  assert.equal(state.cardCalls.length, 0, '首页摘要预览不得请求完整卡片正文');
+  assert.equal(state.signalCalls.length, 0, '首页摘要预览不得发送已读信号');
 });
 
 test('实际 view action：open/more/favorite/task 走控制器与客户端的正式路由', async () => {

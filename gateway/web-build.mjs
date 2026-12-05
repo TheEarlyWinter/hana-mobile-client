@@ -33,6 +33,9 @@ export const ASSET_NAME = {
 /** 按需分块（esbuild splitting）的名字：chunk-<内容哈希>.js，可能带 .map。 */
 export const CHUNK_NAME = /^chunk-[A-Z0-9]+\.js(\.map)?$/;
 
+/** 预压缩伴生产物（内容寻址的 js / css / 非 .map 分块 + .br / .gz）。 */
+export const COMPRESSED_NAME = /^(app\.[0-9a-f]{8}\.(?:js|css)|chunk-[A-Z0-9]+\.js)\.(br|gz)$/;
+
 export function distDir(webRoot) {
   return path.join(webRoot, DIST_DIRNAME);
 }
@@ -40,7 +43,7 @@ export function distDir(webRoot) {
 /**
  * 读清单；任何一步不对就返回 null（缺失、不是合法 JSON、名字形状不对）。
  * 调用方把它当作「没构建」处理，而不是当异常。
- * @returns {Promise<{js: string, css: string, builtAt: string, hash: string}|null>}
+ * @returns {Promise<{js: string, css: string, chunks: string[], compressed: string[], builtAt: string, hash: string}|null>}
  */
 export async function readDistManifest(webRoot) {
   let text;
@@ -63,10 +66,14 @@ export async function readDistManifest(webRoot) {
   const chunks = Array.isArray(parsed.chunks)
     ? parsed.chunks.filter((name) => typeof name === 'string' && CHUNK_NAME.test(name))
     : [];
+  const compressed = Array.isArray(parsed.compressed)
+    ? parsed.compressed.filter((name) => typeof name === 'string' && COMPRESSED_NAME.test(name))
+    : [];
   return {
     js,
     css,
     chunks,
+    compressed,
     builtAt: typeof parsed.builtAt === 'string' ? parsed.builtAt : '',
     hash: typeof parsed.hash === 'string' ? parsed.hash : '',
   };

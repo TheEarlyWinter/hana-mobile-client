@@ -613,6 +613,141 @@ test('entry 是冻结的只读快照：改它必须抛错（避免有人就地�
   assert.equal(cache.get(key).entry.etag, 'W/"a"', '缓存里的值不能被外部改掉');
 });
 
+test('lastWriteAt：只跟成功写入走，供外层做条件失效', () => {
+  const { cache, clock } = makeCache();
+  assert.equal(cache.lastWriteAt(), 0, '没写过就是 0');
+
+  const key = cache.key('cookie', 'sess', 50);
+  clock.advance(4_000);
+  cache.set(key, 'v1');
+  assert.equal(cache.lastWriteAt(), clock.now());
+
+  const stamped = cache.lastWriteAt();
+  assert.equal(cache.set(cache.key('cookie', 'sess', 20), Buffer.alloc(0)), false, '空 body 不进缓存');
+  assert.equal(cache.lastWriteAt(), stamped, '没存下的写入不能推进时间戳');
+
+  clock.advance(3_000);
+  cache.set(key, 'v2');
+  assert.equal(cache.lastWriteAt(), clock.now(), '覆盖写也算一次写入');
+  assert.equal(cache.lastWriteAt(), cache.get(key).entry.storedAt, '与 entry.storedAt 可直接比');
+});
+
+/* --------------------------- 按会话作废（ws 层接线） --------------------------- */
+
+/*
+ * ws 帧里只有会话坐标（sessionId / sessionPath），没有 Cookie 哈希也没有 limit，
+ * key 是 sha256 反推不出来。所以 `set` 时把坐标抄一份进 entry，ws 层用
+ * `invalidateSession({ sessionId, path })` 作废——这几条锁的就是这条路的全部契约。
+ */
+
+test('invalidateSession：按 sessionId 作废该会话的所有 limit 与身份，别的会话不动', () => {
+  const { cache } = makeCache();
+  const first = cache.key('cookie-a', 'sess-1', 50);
+  const second = cache.key('cookie-a', 'sess-1', 20);
+  const otherUser = cache.key('cookie-b', 'sess-1', 50);
+  const neighbour = cache.key('cookie-a', 'sess-2', 50);
+
+  cache.set(first, 'v1', { sessionId: 'sess-1', path: 'C:/sessions/s1.jsonl' });
+  cache.set(second, 'v2', { sessionId: 'sess-1', path: 'C:/sessions/s1.jsonl' });
+  cache.set(otherUser, 'v3', { sessionId: 'sess-1', path: 'C:/sessions/s1.jsonl' });
+  cache.set(neighbour, 'v4', { sessionId: 'sess-2', path: 'C:/sessions/s2.jsonl' });
+
+  assert.equal(cache.invalidateSession({ sessionId: 'sess-1' }), 3, '同一个会话的三条快照都要作废');
+  assert.equal(cache.get(first).state, 'miss');
+  assert.equal(cache.get(second).state, 'miss');
+  assert.equal(cache.get(otherUser).state, 'miss');
+  assert.equal(cache.get(neighbour).state, 'fresh', '别的会话不能被误伤');
+  assert.equal(cache.stats().bytes, Buffer.byteLength('v4'), '字节预算跟着退回');
+
+  assert.equal(cache.invalidateSession({ sessionId: 'sess-1' }), 0, '已经没有了就返回 0，不是出错');
+  assert.equal(cache.invalidateSession({ sessionId: 'nobody' }), 0);
+});
+
+test('invalidateSession：按 path 作废，斜杠方向与大小写视为同一个文件', () => {
+  const { cache } = makeCache();
+  const key = cache.key('cookie', 'sess-1', 50);
+  cache.set(key, 'v', { sessionId: 'sess-1', path: 'C:\\Users\\x\\.hana\\sessions\\abc.jsonl' });
+
+  // 只是大小写/斜杠写法不同的同一个 transcript。
+  assert.equal(
+    cache.invalidateSession({ path: 'c:/users/x/.hana/sessions/ABC.jsonl' }),
+    1,
+    '帧里的 sessionPath 与 query 里的 path 写法可以不一样（Windows 上很常见）',
+  );
+  assert.equal(cache.get(key).state, 'miss');
+});
+
+test('invalidateSession：只给 path（帧里没有 sessionId）也能作废', () => {
+  const { cache } = makeCache();
+  const key = cache.key('cookie', 'sess-1', 50);
+  cache.set(key, 'v', { path: 'C:/sessions/only-path.jsonl' });
+
+  assert.equal(cache.invalidateSession({ sessionId: '', path: 'C:/sessions/only-path.jsonl' }), 1);
+  assert.equal(cache.size, 0);
+});
+
+test('invalidateSession：两个坐标都没有就什么都不做（绝不能变成全表清空）', () => {
+  const { cache } = makeCache();
+  const a = cache.key('cookie', 'sess-1', 50);
+  const b = cache.key('cookie', 'sess-2', 50);
+  cache.set(a, 'A', { sessionId: 'sess-1' });
+  cache.set(b, 'B', { sessionId: 'sess-2' });
+
+  assert.equal(cache.invalidateSession(), 0);
+  assert.equal(cache.invalidateSession({}), 0);
+  assert.equal(cache.invalidateSession({ sessionId: '   ', path: '' }), 0);
+  assert.equal(cache.size, 2, '没坐标就一条也不能删');
+});
+
+test('invalidateSession 连刷新标记一起清：作废后同一个 key 能立刻重起刷新', () => {
+  const { cache } = makeCache();
+  const key = cache.key('cookie', 'sess-1', 50);
+  cache.set(key, 'v', { sessionId: 'sess-1' });
+  assert.equal(cache.beginRefresh(key), true);
+
+  assert.equal(cache.invalidateSession({ sessionId: 'sess-1' }), 1);
+  assert.equal(cache.size, 0);
+  assert.equal(cache.beginRefresh(key), true, '不作废刷新标记的话后台刷新永远起不来');
+});
+
+test('没记坐标的条目不会被坐标作废扫到（只能靠 invalidate(key)）', () => {
+  const { cache } = makeCache();
+  const key = cache.key('cookie', 'sess-1', 50);
+  cache.set(key, 'v'); // 不传坐标
+
+  assert.equal(cache.invalidateSession({ sessionId: 'sess-1' }), 0);
+  assert.equal(cache.get(key).state, 'fresh');
+  // 坐标只是反查用，不能影响条目本身的其他契约。
+  assert.equal(cache.get(key).entry.sessionId, '');
+  assert.equal(cache.get(key).entry.path, '');
+});
+
+test('set 记录 stat 且 peek 只读探测不影响统计与 LRU 顺序', () => {
+  const { cache, clock } = makeCache({ freshMs: 100, maxStaleMs: 1_000, maxEntries: 2 });
+  const a = cache.key('cookie', 'sess-a', 50);
+  const b = cache.key('cookie', 'sess-b', 50);
+  const c = cache.key('cookie', 'sess-c', 50);
+
+  cache.set(a, 'A', { stat: '100:200', sessionId: 'sess-a' });
+  cache.set(b, 'B', { stat: '300:400', sessionId: 'sess-b' });
+
+  const peeked = cache.peek(a);
+  assert.equal(peeked.stat, '100:200');
+  assert.equal(cache.peek('missing'), null);
+  assert.deepEqual(
+    { hits: cache.stats().hits, staleHits: cache.stats().staleHits, misses: cache.stats().misses },
+    { hits: 0, staleHits: 0, misses: 0 },
+    'peek 不能污染命中/未命中统计',
+  );
+
+  // peek(a) 没有刷新 a 的 LRU 顺序：插入 c 后仍应淘汰最先写入的 a。
+  clock.advance(200);
+  assert.equal(cache.peek(a).stat, '100:200', 'peek 也不触发过期删除');
+  cache.set(c, 'C', { stat: '500:600', sessionId: 'sess-c' });
+  assert.equal(cache.get(a).state, 'miss');
+  assert.equal(cache.get(b).state, 'stale');
+});
+
 /* --------------------------- 运行 --------------------------- */
 
 let failed = 0;

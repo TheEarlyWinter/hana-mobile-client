@@ -1,4 +1,4 @@
-# 生成 App 图标：192x192 PNG，纸色底 + 蓝色圆形 + 白 H
+﻿# 生成 App 图标：192x192 PNG，纸色底 + 蓝色圆形 + 白 H
 Add-Type -AssemblyName System.Drawing
 
 $outDir = Join-Path $PSScriptRoot "res\drawable"

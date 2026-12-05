@@ -29,12 +29,36 @@ export function renderStickerThumb(doc, sticker) {
   return makeImage(doc, sticker, 'casual-sticker-thumb');
 }
 
-/** 创建表情选择抽屉。loadPacks 由宿主注入；本模块不发请求。 */
+/**
+ * @typedef {object} StickerItem
+ * @property {string} [id]
+ * @property {string} [url]
+ * @property {string} [note]
+ */
+
+/**
+ * @typedef {object} StickerPack
+ * @property {string} id
+ * @property {string} [name]
+ * @property {boolean} [editable]
+ * @property {StickerItem[]} [stickers]
+ */
+
+/**
+ * 创建表情选择抽屉。loadPacks 由宿主注入；本模块不发请求。
+ *
+ * @param {object} [options]
+ * @param {Document} [options.document]
+ * @param {() => Promise<StickerPack[]>} [options.loadPacks]
+ * @param {(selection: { packId: string, sticker: StickerItem }) => void} [options.onPick]
+ * @param {() => void} [options.onClose]
+ */
 export function createStickerPanel({ document: doc, loadPacks, onPick, onClose } = {}) {
-  const getPacks = typeof loadPacks === 'function' ? loadPacks : async () => [];
+  const getPacks = typeof loadPacks === 'function' ? loadPacks : async () => /** @type {StickerPack[]} */ ([]);
   const pick = typeof onPick === 'function' ? onPick : () => {};
   const closeCallback = typeof onClose === 'function' ? onClose : () => {};
 
+  /** @type {StickerPack[]} */
   let packs = [];
   let selectedPackId = null;
   let state = 'idle';

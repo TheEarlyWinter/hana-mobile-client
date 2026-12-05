@@ -26,6 +26,11 @@ interface HanaDebugHooks {
     agent: string | null;
   };
   events(): string[];
+  /** 带时间戳的完整缓冲（C2 诊断面板用的就是它）。events() 保持旧的 string[] 形状。 */
+  report(): {
+    events: { at: number, type: string }[];
+    failures: { at: number, method: string, path: string, status: number | null, kind: string }[];
+  };
   resumes(): number;
   clear(): void;
 }

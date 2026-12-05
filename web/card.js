@@ -193,13 +193,21 @@ export function extractCardTitle(ev) {
 }
 
 /**
+ * @typedef {object} CardHostBridge
+ * @property {(iframe: HTMLIFrameElement, context?: object) => { nonce?: string } | null | undefined} [register]
+ * @property {(iframe: HTMLIFrameElement) => void} [unregister]
+ * @property {() => void} [clear]
+ */
+
+/**
  * 渲染一张卡片。
  * @param {string} html 卡片 HTML
  * @param {object} [options]
  * @param {string} [options.title] 卡片标题
  * @param {number} [options.maxHeight] 最大高度限制
- * @param {object} [options.hostBridge] 宿主桥控制器实例
- * @param {object} [options.context] 冻结卡片上下文
+ * @param {CardHostBridge | null} [options.hostBridge] 宿主桥控制器实例
+ * @param {object | null} [options.context] 冻结卡片上下文
+ * @param {(fn: () => void, ms: number) => () => void} [options.schedule] 首帧兜底调度器
  * @returns {{ node: HTMLElement, iframe: HTMLIFrameElement, dispose: () => void }}
  */
 export function renderCard(html, { title = '卡片', maxHeight = 0, hostBridge = null, context = null, schedule = defaultSchedule } = {}) {
@@ -251,7 +259,7 @@ export function installCardHeightBridge({ window: win = globalThis.window, docum
     // 只处理来自我们自己的卡片 iframe
     const frames = doc.querySelectorAll('iframe.card-frame');
     for (const f of frames) {
-      if (f.contentWindow === e.source) {
+      if ('contentWindow' in f && f.contentWindow === e.source) {
         const capped = Math.min(Math.max(h, 80), 4000);
         // 首次写高度顺便置就绪、淡入；之后就只是平滑变高。
         applyCardHeight(f, capped);
@@ -288,8 +296,15 @@ export function extractCardDir(ev) {
 }
 
 /** 按目录渲染卡片（走网关的 /gw/card 虚拟路由，相对资源自然解析）。
+ * @param {string} dirPath 卡片目录路径
  * @param {object} [options]
- * @param {string} [options.sourceUrl] 父控制器 HEAD 校验后的同源最终 token URL；用于追加 nonce fragment。
+ * @param {string} [options.title] 卡片标题
+ * @param {number} [options.maxHeight] 最大高度限制
+ * @param {CardHostBridge | null} [options.hostBridge] 宿主桥控制器实例
+ * @param {object | null} [options.context] 冻结卡片上下文
+ * @param {string | null} [options.sourceUrl] 父控制器 HEAD 校验后的同源最终 token URL；用于追加 nonce fragment。
+ * @param {(fn: () => void, ms: number) => () => void} [options.schedule] 首帧兜底调度器
+ * @returns {{ node: HTMLElement, iframe: HTMLIFrameElement, dispose: () => void }}
  */
 export function renderCardByPath(dirPath, { title = '卡片', maxHeight = 0, hostBridge = null, context = null, sourceUrl = null, schedule = defaultSchedule } = {}) {
   cardSeq += 1;

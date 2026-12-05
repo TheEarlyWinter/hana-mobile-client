@@ -165,18 +165,37 @@ export function createHistoryPaginationView({
     if (lost > 0) shrinkBudget += lost;
   }
 
+  /** 容器内当前是否仅显示空会话提示（「这个会话还没有消息。」）且无实质消息节点。 */
+  function hasEmptyHintOnly() {
+    let sawEmptyHint = false;
+    for (const child of container.children || []) {
+      if (!child || child === bar || child === prependAnchor) continue;
+      const isEmptyHint = Boolean(
+        (/** @type {any} */ (child)).dataset?.emptyHint === '1' || child.classList?.contains?.('msg-empty-hint'),
+      );
+      if (isEmptyHint) {
+        sawEmptyHint = true;
+        continue;
+      }
+      return false;
+    }
+    return sawEmptyHint;
+  }
+
   function setState({ loading = false, hasMore = false, error = null, phase = null } = {}) {
     if (disposed) return;
     ensureBar();
 
-    const visible = Boolean(loading || hasMore || error);
+    // 空态（0 条消息提示）已呈现在屏上且没有历史报错时，不要再顶部同屏挂出「加载中…」。
+    const effectiveLoading = Boolean(loading) && (Boolean(hasMore) || Boolean(error) || !hasEmptyHintOnly());
+    const visible = Boolean(effectiveLoading || hasMore || error);
     applyBarVisibility(visible);
     if (!visible) {
       status.textContent = '';
       setButton(copy.loadOlder, false);
       return;
     }
-    if (loading) {
+    if (effectiveLoading) {
       // 生成中/加载中都不允许再点，避免并发；按钮文案明确表示还在进行。
       setButton(copy.loading, true);
       status.textContent = '';

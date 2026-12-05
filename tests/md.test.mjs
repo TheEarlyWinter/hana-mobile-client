@@ -75,6 +75,34 @@ const imgSafe = !/src="javascript:/.test(imgSrc);
 if (!imgSafe) bad += 1;
 console.log(`${imgSafe ? 'PASS' : 'FAIL'}  image scheme whitelist`);
 
+/* ---- 回归：URL 只能转义一次（属性里是 &amp;，不是 &amp;amp;） ---- */
+
+// 4. 带查询参数的 markdown 链接：& 只转义一层
+const ampLink = renderMarkdown('[x](https://e.com/?a=1&b=2)');
+const ampLinkOk = ampLink.includes('href="https://e.com/?a=1&amp;b=2"') && !ampLink.includes('&amp;amp;');
+if (!ampLinkOk) bad += 1;
+console.log(`${ampLinkOk ? 'PASS' : 'FAIL'}  md-link keeps one &amp; (${ampLink})`);
+
+// 5. 裸链接同上
+const ampBare = renderMarkdown('看这里 https://e.com/?a=1&b=2 就行');
+const ampBareOk = ampBare.includes('href="https://e.com/?a=1&amp;b=2"') && !ampBare.includes('&amp;amp;');
+if (!ampBareOk) bad += 1;
+console.log(`${ampBareOk ? 'PASS' : 'FAIL'}  bare-link keeps one &amp; (${ampBare})`);
+
+// 6. 图片地址同上（属性里不能出现 &amp;amp;）
+const ampImg = renderMarkdown('![图](https://e.com/i.png?a=1&b=2)');
+const ampImgOk = ampImg.includes('src="https://e.com/i.png?a=1&amp;b=2"') && !ampImg.includes('&amp;amp;');
+if (!ampImgOk) bad += 1;
+console.log(`${ampImgOk ? 'PASS' : 'FAIL'}  image src keeps one &amp; (${ampImg})`);
+
+// 7. 相对 / 协议相对地址不再渲染成可导航链接（会把 WebView 主 frame 导走）
+const relLink = renderMarkdown('[内页](/some/path)');
+const protoRel = renderMarkdown('[外站](//evil.example/x)');
+const relOk = relLink.includes('href="#"') && !relLink.includes('href="/some/path"')
+  && protoRel.includes('href="#"') && !protoRel.includes('evil.example/x"');
+if (!relOk) bad += 1;
+console.log(`${relOk ? 'PASS' : 'FAIL'}  relative link is not navigable`);
+
 /* ---- 回归：两个会直接看到的渲染 bug ---- */
 
 // 1. 段落紧跟表格（模型很常这么写，中间不空行）

@@ -162,6 +162,7 @@ export function createFeatureRegistry(options = {}) {
         }
         disposeStarted();
         services.clear();
+        /** @type {Error & { feature?: string }} */
         const wrapped = new Error(`特性 ${feature.name} 启动失败：${err && err.message ? err.message : err}`);
         wrapped.cause = err;
         wrapped.feature = feature.name;

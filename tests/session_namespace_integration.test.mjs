@@ -796,6 +796,54 @@ await t('边界：首页快捷发送也是新建 Chat，从 Code 出发成功后
   );
 });
 
+await t('open_preserves_relation_and_code_namespace', async () => {
+  const prevAgentId = S.currentAgent?.id ?? null;
+  const mark = state.log.length;
+  const wsMark = wsInstances.length;
+
+  const codeSubchat = {
+    sessionId: 'sub-code-42',
+    path: 'C:/sessions/code/sub-code-42.jsonl',
+    title: 'Code 专项子对话',
+    namespace: 'code',
+    relation: 'subchat',
+    parentSessionId: 'topic-code-1',
+    subConversationCount: 2,
+    agentId: 'agent-code-other',
+    agentName: 'CodeBot',
+    cwd: 'C:/repo/demo',
+    workspaceMountId: 'mount-demo',
+    workspaceLabel: 'demo',
+  };
+
+  await hana.openSession(codeSubchat);
+
+  assert.equal(S.session?.sessionId, 'sub-code-42');
+  assert.equal(S.session?.path, 'C:/sessions/code/sub-code-42.jsonl');
+  assert.equal(S.session?.namespace, 'code', 'Code 子对话必须保留 code 命名空间');
+  assert.equal(S.session?.relation, 'subchat', 'state.session 必须保留 relation');
+  assert.equal(S.session?.parentSessionId, 'topic-code-1', 'state.session 必须保留 parentSessionId');
+  assert.equal(S.session?.subConversationCount, 2, 'state.session 必须保留 subConversationCount');
+  assert.equal(S.session?.agentId, 'agent-code-other', '跨 agent 打开必须保留目标 agentId');
+  assert.equal(S.session?.agentName, 'CodeBot', '跨 agent 打开必须保留目标 agentName');
+  assert.equal(S.currentAgent?.id ?? null, prevAgentId, '不能修改 currentAgent 来迁就打开目标');
+
+  const histReq = state.log.slice(mark).find((r) => r.path === '/api/sessions/messages');
+  assert.ok(histReq, '打开子对话应请求历史消息');
+  assert.equal(histReq.url.includes('sessionId=sub-code-42'), true, '历史请求应指向目标 sessionId');
+  assert.equal(histReq.url.includes(encodeURIComponent('C:/sessions/code/sub-code-42.jsonl')), true, '历史请求应指向目标 path');
+
+  await waitFor(() => wsInstances.length > wsMark, '打开子对话应建立新 WS');
+  openSocket();
+  const wsFrames = lastWs()?.sent || [];
+  const targetFrame = wsFrames.find(
+    (f) => f && (f.sessionPath === 'C:/sessions/code/sub-code-42.jsonl' || f.sessionId === 'sub-code-42'),
+  );
+  assert.ok(targetFrame, `新 WS 应指向目标 path/sessionId，实际帧：${JSON.stringify(wsFrames)}`);
+  assert.equal(targetFrame.sessionPath, 'C:/sessions/code/sub-code-42.jsonl');
+  if (targetFrame.sessionId) assert.equal(targetFrame.sessionId, 'sub-code-42');
+});
+
 /* ------------------------------------------------------------------ */
 
 if (unhandled.length) {

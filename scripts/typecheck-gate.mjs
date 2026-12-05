@@ -49,18 +49,28 @@ function runTsc() {
   return out;
 }
 
-/** 解析 `web/x.js(12,3): error TS2339: ...`，按文件聚合条数。 */
+/**
+ * 解析 `web/x.js(12,3): error TS2339: ...`，按文件聚合条数。
+ * 同时数出「带 error TS 但没位置」的行（unparsed）：tsc 的配置级/全局错误（如
+ * TS18003 “No inputs were found in config file”）就是这个形状。旧版直接丢掉它们，
+ * 于是 jsconfig 一坏、一条都解不出来，脚本就报“0 条”并成功放行。
+ */
 export function parseErrors(output) {
   const files = {};
   let total = 0;
+  let unparsed = 0;
   for (const line of String(output).split(/\r?\n/)) {
-    const match = /^(.+?)\((\d+),(\d+)\):\s*error\s+TS\d+:/u.exec(line.trim());
-    if (!match) continue;
+    const text = line.trim();
+    const match = /^(.+?)\((\d+),(\d+)\):\s*error\s+TS\d+:/u.exec(text);
+    if (!match) {
+      if (/\berror\s+TS\d+:/u.test(text)) unparsed += 1;
+      continue;
+    }
     const file = match[1].replace(/\\/g, '/').replace(/^\.\//, '');
     files[file] = (files[file] || 0) + 1;
     total += 1;
   }
-  return { total, files };
+  return { total, files, unparsed };
 }
 
 function readBaseline() {
@@ -74,9 +84,23 @@ function readBaseline() {
 }
 
 function main() {
-  const current = parseErrors(runTsc());
+  const rawOutput = runTsc();
+  const current = parseErrors(rawOutput);
+
+  // 解不出位置的 error TS 行不能当成“没有错误”：那正是 tsc 报配置错了的样子。
+  // 棘轮只认能归到文件上的错误，剩下的必须当场失败，否则闸门就是 fail-open。
+  if (current.unparsed > 0) {
+    console.error(`tsc 报了 ${current.unparsed} 条没有文件/行号的错误（多半是 jsconfig 或全局配置坏了），棘轮判不了，先修它：`);
+    console.error('  跑一次 node node_modules/typescript/bin/tsc -p jsconfig.json --pretty false 看原文');
+    process.exit(2);
+  }
 
   if (update) {
+    // tsc 有输出却一条都没解出来：等于把棘轮基线清成 0，以后的正常错误全变成“新错误”。
+    if (current.total === 0 && rawOutput.trim() !== '') {
+      console.error('tsc 有输出但一条带位置的错误都没解出来，--update 拒绝把基线写成 0。先看上面 tsc 到底报了什么。');
+      process.exit(2);
+    }
     const payload = {
       // 基线的含义写在这里，别让人以为这是「允许的错误数」
       note: 'typecheck 棘轮基线：只允许每个文件的错误数下降。由 scripts/typecheck-gate.mjs --update 生成。',

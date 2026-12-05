@@ -32,15 +32,27 @@ export function agentAvatarUrl(agent) {
  *
  * 闭包仅持有传入的 document 工厂，杜绝隐式全局读取；
  * 保持原生 error 兜底、alt、eager/async 配置，严格使用 DOM 操作避免 innerHTML 注入。
+ *
+ * @param {{ document?: Document }} [options]
  */
 export function createAvatarView({ document: doc } = {}) {
   if (!doc) {
     throw new Error('createAvatarView requires { document }');
   }
 
+  /**
+   * host → 最近一次 paint 的序号。
+   * 旧 img 的 404 可能比新一次 paint 更晚才回来（慢链路下 200ms 起）：
+   * 没有这个序号，迟到的失败会把已经换成新地址的头像又清成首字。
+   */
+  const paintSeq = new WeakMap();
+
   function paintAvatar(host, { url = null, name = '', fallback = '' } = {}) {
     if (!host) return;
     const initial = initialOf(fallback || name || 'H');
+    // 每次重画换一版：迟到的 error 只允许降级自己那一版
+    const token = (paintSeq.get(host) || 0) + 1;
+    paintSeq.set(host, token);
     host.textContent = '';
     if (!url) {
       host.textContent = initial;
@@ -51,6 +63,7 @@ export function createAvatarView({ document: doc } = {}) {
     img.loading = 'eager';
     img.decoding = 'async';
     img.addEventListener('error', () => {
+      if (paintSeq.get(host) !== token) return;   // 已换成别的头像了，别抢
       img.remove();
       host.textContent = initial;
     }, { once: true });

@@ -1119,12 +1119,15 @@ await t('原有 Chat / Code 切换不回退：换目录筛选不动活动会话�
   button.dispatchEvent('click');
   await waitFor(() => transcriptText().includes('EARLY-A-1'), '早期消息应渲染');
 
-  const listBefore = state.log.filter((r) => r.path === '/api/sessions').length;
+  // 启动后首页最近对话会后台补拉 code 目录，因此切换前后需按各自 namespace 计数比较。
+  const sessionListCount = (ns) => state.log.filter((r) => r.path === '/api/sessions' && r.params.namespace === ns).length;
+  const codeBefore = sessionListCount('code');
+  const homeBefore = sessionListCount('home');
   const historyBefore = historyRequests().length;
 
   getEl('btnNamespaceCode').dispatchEvent('click');
   await waitFor(
-    () => state.log.filter((r) => r.path === '/api/sessions' && r.params.namespace === 'code').length > 0,
+    () => sessionListCount('code') > codeBefore,
     '点 Code 应请求 namespace=code 的目录',
   );
   await settle(4);
@@ -1134,7 +1137,7 @@ await t('原有 Chat / Code 切换不回退：换目录筛选不动活动会话�
 
   getEl('btnNamespaceHome').dispatchEvent('click');
   await waitFor(
-    () => state.log.filter((r) => r.path === '/api/sessions' && r.params.namespace === 'home').length > listBefore,
+    () => sessionListCount('home') > homeBefore,
     '点 Chat 应请求 namespace=home 的目录',
   );
   await settle(4);

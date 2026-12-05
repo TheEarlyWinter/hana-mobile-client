@@ -16,12 +16,17 @@
  *
  * 3. 图片、贴纸、字体是异步撑高的。
  *    滚完要补一帧；但如果这一帧里用户已经自己翻了，就不补，绝不把人拽下来。
+ *
+ * 4. 布局收缩会把 scrollTop 变小，而且不是用户干的。
+ *    内容变矮，或者可视区域变大（键盘收起），最大可滚位置就变小，浏览器把位置夹回去
+ *    （旧 top 越界了），照样抛 scroll 事件。这就是第 1 条的例外：回退量能被「滚动范围变小」
+ *    解释时，意图不变，也不进用户滚动序号。
  */
 
 /**
  * @param {object} [options]
- * @param {object} [options.element]   滚动容器（固定元素）
- * @param {() => object} [options.getElement] 滚动容器（每次现取，容器可能被替换时用这个）
+ * @param {Element|null} [options.element]   滚动容器（固定元素）
+ * @param {() => Element|null} [options.getElement] 滚动容器（每次现取，容器可能被替换时用这个）
  * @param {number} [options.threshold] 距底部多少像素内算「贴着底」，默认 48
  * @param {(fn: Function) => void} [options.raf] 下一帧回调，默认全局 requestAnimationFrame
  */
@@ -39,7 +44,12 @@ export function createScrollPin(options = {}) {
   let pinTarget = -1;
   /** 上一次观测到的 scrollTop，用来判断用户是往上还是往下。 */
   let lastTop = -1;
+  /** 上一次观测到的可视高度与内容总高度，用来识别「键盘收起/内容缩容导致的非手势回退」。 */
+  let lastView = -1;
+  let lastTotal = -1;
+  let followRafPending = false;
   /** 已经绑过 scroll 的元素，防止重复绑定。 */
+  /** @type {Element|null} */
   let attached = null;
 
   function resolveElement() {
@@ -63,6 +73,8 @@ export function createScrollPin(options = {}) {
     node.scrollTop = node.scrollHeight;
     pinTarget = node.scrollTop;
     lastTop = node.scrollTop;
+    lastView = Number(node.clientHeight) || 0;
+    lastTotal = Number(node.scrollHeight) || 0;
     return true;
   }
 
@@ -91,6 +103,16 @@ export function createScrollPin(options = {}) {
     }
     if (!pinned) return false;
     pinNow();
+    if (!followRafPending) {
+      followRafPending = true;
+      const seq = scrollSeq;
+      scheduleFrame(() => {
+        followRafPending = false;
+        if (scrollSeq !== seq) return;
+        if (!pinned) return;
+        pinNow();
+      });
+    }
     return true;
   }
 
@@ -102,19 +124,49 @@ export function createScrollPin(options = {}) {
     const node = resolveElement();
     if (!node) return pinned;
     const top = Number(node.scrollTop) || 0;
-
-    // 程序滚底也会走到这里：位置和 pinTarget 一样就不是用户干的。
-    if (top !== pinTarget) scrollSeq += 1;
+    const total = Number(node.scrollHeight) || 0;
+    const view = Number(node.clientHeight) || 0;
+    const prevTop = lastTop;
+    const prevView = lastView;
+    const prevTotal = lastTotal;
+    lastTop = top;
+    lastView = view;
+    lastTotal = total;
 
     // 往上拖 = 用户要看历史，立刻脱钩，不看他离底部还有多远。
     // 以前只看距离（默认 48px / 聊天 160px），而流式内容涨得比手指快，
     // 用户永远被按在阈值内、怎么翻都被拽回去。方向才是意图。
-    const wentUp = lastTop >= 0 && top < lastTop - DRIFT;
-    lastTop = top;
-    if (wentUp) {
+    if (prevTop >= 0 && top < prevTop - DRIFT) {
+      // 但「位置变小」并不只有手指办得到：内容变矮、或者可视区域变大（键盘收起）时，
+      // 最大可滚位置变小，浏览器会把 scrollTop 夹回去，同时抛一次 scroll。
+      // 即使此时内容同时略微长高（例如收起键盘并插入思考占位块），只要回退量不超过
+      // 本次布局缩容额度（viewGrew + contentShrank），仍属于非手势重排。
+      const maxScroll = Math.max(0, total - view);
+      const drop = prevTop - top;
+      const viewGrew = prevView >= 0 && view > prevView + DRIFT ? view - prevView : 0;
+      const contentShrank = prevTotal >= 0 && total < prevTotal - DRIFT ? prevTotal - total : 0;
+      const layoutShrinkAllowance = viewGrew + contentShrank;
+      if (
+        (prevTop > maxScroll + DRIFT && top >= maxScroll - DRIFT)
+        || (layoutShrinkAllowance > 0 && drop <= layoutShrinkAllowance + DRIFT)
+      ) {
+        // 布局收缩：意图不变，也不计进用户滚动序号——pin() 排的补帧还欠着，
+        // 用户没动过就不该作废；已经翻历史的人也不会被一次重排重新挂上。
+        return pinned;
+      }
+      if (top !== pinTarget) scrollSeq += 1;
       pinned = false;
       return pinned;
     }
+
+    if (pinned && pinTarget >= 0 && Math.abs(top - pinTarget) <= DRIFT) {
+      // 程序滚底对应的异步 scroll 事件：到达时即便快速流式输出已把 scrollHeight 撑高超阈值，
+      // 也不能把贴底意图误翻成 false。
+      return pinned;
+    }
+
+    // 程序滚底也会走到这里：位置和 pinTarget 一样就不是用户干的。
+    if (top !== pinTarget) scrollSeq += 1;
 
     // 其余情况（往下翻、程序改位置、位置本来就停在历史处）依旧按距离判。
     pinned = nearBottom();
@@ -150,7 +202,14 @@ export function createScrollPin(options = {}) {
     nearBottom,
     isPinned: () => pinned,
     setPinned: (value) => { pinned = Boolean(value); },
-    reset: () => { pinned = true; },
+    reset: () => {
+      pinned = true;
+      lastTop = -1;
+      lastView = -1;
+      lastTotal = -1;
+      pinTarget = -1;
+      followRafPending = false;
+    },
     threshold,
   };
 }

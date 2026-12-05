@@ -12,8 +12,9 @@
 
 import assert from 'node:assert/strict';
 import { createHarness } from './support/app_harness.mjs';
-import { createFeedView } from '../web/feed/view.js';
+import { createFeedView, resolveFeedBadge } from '../web/feed/view.js';
 import { createFeedCards } from '../web/feed/cards.js';
+import { createFeedFeature } from '../web/features/feed.js';
 
 const ID_A = 'fi_0123456789ABCDEFGHJKMNPQRS';
 const ID_B = 'fi_ZYXWVTSRQPNMKJHGFEDCBA9876';
@@ -137,7 +138,7 @@ t('render：列表只给元数据与阅读入口，不铸任何卡片；render �
   const rows = h.findAll(h.doc.body, '.feed-item');
   assert.equal(rows.length, 2);
   assert.equal(h.find(rowOf(h, ID_A), '.feed-item-title').textContent, '标题-S');
-  assert.equal(h.find(panelOf(h), '.feed-badge').textContent, '3');
+  assert.equal(h.find(panelOf(h), '.feed-badge').textContent, '未读待办 3');
   assert.equal(h.find(panelOf(h), '.feed-badge').hidden, false);
   // 列表零卡片：不调 renderCard、不留 iframe，避免进列表就批量取正文。
   assert.equal(cardCalls.length, 0, '列表阶段不得请求任何卡片正文');
@@ -902,6 +903,335 @@ t('cards：缺少 IntersectionObserver 不崩、不自动加载；用户点重�
   assert.equal(s.prepares.length, 1, '重试是用户手势，允许直接准备');
   assert.ok(s.h.find(node, '.feed-card-frame'));
   s.cards.destroy();
+});
+
+t('溢出菜单：顶栏图标钮保留无障碍标签；卡片更多菜单展开互斥并在各退出路径收起', () => {
+  const { h, view, actions } = setupView();
+  view.open();
+  view.render(snapshot([
+    makeItem(ID_A, { explain: '命中关键词' }),
+    makeItem(ID_B, { explain: '关注项目' }),
+  ], { unreadTaskCount: 120 }));
+
+  assert.equal(h.find(panelOf(h), '.feed-badge').textContent, '未读待办 99+');
+  assert.equal(h.find(panelOf(h), '.feed-back').getAttribute('aria-label'), '返回日报列表');
+  assert.equal(h.find(panelOf(h), '.feed-refresh').getAttribute('aria-label'), '刷新日报');
+  assert.ok(h.find(h.find(panelOf(h), '.feed-back'), '.liquid-btn'), '列表返回使用统一视觉核');
+  assert.ok(h.find(h.find(panelOf(h), '.feed-refresh'), '.liquid-btn'), '刷新按钮使用统一视觉核');
+
+  const rowA = rowOf(h, ID_A);
+  const rowB = rowOf(h, ID_B);
+  const moreA = h.find(rowA, '.feed-more-actions-btn');
+  const menuA = h.find(rowA, '.feed-overflow-menu');
+  const moreB = h.find(rowB, '.feed-more-actions-btn');
+  const menuB = h.find(rowB, '.feed-overflow-menu');
+
+  assert.equal(menuA.hidden, true, '初始隐藏溢出菜单');
+  moreA.click();
+  assert.equal(menuA.hidden, false, '点击更多展开当前卡片菜单');
+  assert.equal(moreA.getAttribute('aria-expanded'), 'true');
+
+  moreB.click();
+  assert.equal(menuA.hidden, true, '打开另一张卡片菜单时先关闭前一张');
+  assert.equal(menuB.hidden, false);
+
+  // 点击菜单项关闭菜单并派发动作
+  h.find(rowB, '.feed-less-like').click();
+  assert.equal(menuB.hidden, true, '选择少推后立即关闭菜单');
+  assert.equal(actions.some((a) => a.type === 'less-like' && a.itemId === ID_B), true);
+
+  // back() 在菜单展开时优先收起菜单，不直接关掉日报
+  moreA.click();
+  assert.equal(menuA.hidden, false);
+  view.back();
+  assert.equal(menuA.hidden, true, 'back 先关溢出菜单');
+  assert.equal(view.isOpen(), true, '仅收起溢出菜单时不退出日报');
+
+  // openQuestion / openReader 会收起菜单
+  moreA.click();
+  assert.equal(menuA.hidden, false);
+  h.find(rowA, '.feed-ask-open').click();
+  assert.equal(menuA.hidden, true, '打开提问编辑收起菜单');
+  view.back(); // cancel question
+
+  moreA.click();
+  assert.equal(menuA.hidden, false);
+  h.find(rowA, '.feed-read').click();
+  assert.equal(menuA.hidden, true, '打开阅读层收起菜单');
+  const readerNode = h.find(panelOf(h), '.feed-reader');
+  assert.ok(h.find(readerNode, '.feed-reader-hint'), '阅读层底栏保留提示语');
+  assert.ok(h.find(h.find(readerNode, '.feed-reader-back'), '.liquid-btn'), '阅读层返回使用统一视觉核');
+
+  view.destroy();
+});
+
+t('溢出菜单：点击外侧与 Escape 收起，destroy 释放全局监听', () => {
+  const { h, view } = setupView();
+  const docListeners = { click: [], keydown: [] };
+  h.doc.addEventListener = (type, fn) => {
+    if (docListeners[type]) docListeners[type].push(fn);
+  };
+  h.doc.removeEventListener = (type, fn) => {
+    if (!docListeners[type]) return;
+    docListeners[type] = docListeners[type].filter((item) => item !== fn);
+  };
+
+  view.open();
+  view.render(snapshot([makeItem(ID_A)], { unreadTaskCount: 1 }));
+  assert.equal(docListeners.click.length, 1);
+  assert.equal(docListeners.keydown.length, 1);
+
+  const rowA = rowOf(h, ID_A);
+  const moreA = h.find(rowA, '.feed-more-actions-btn');
+  const menuA = h.find(rowA, '.feed-overflow-menu');
+  moreA.click();
+  assert.equal(menuA.hidden, false);
+
+  // 点击外部收起
+  for (const fn of [...docListeners.click]) fn({ target: h.doc.body });
+  assert.equal(menuA.hidden, true, '点击菜单外区域收起溢出菜单');
+
+  // Escape 收起
+  moreA.click();
+  assert.equal(menuA.hidden, false);
+  for (const fn of [...docListeners.keydown]) fn({ key: 'Escape' });
+  assert.equal(menuA.hidden, true, 'Escape 收起溢出菜单');
+
+  view.destroy();
+  assert.equal(docListeners.click.length, 0, 'destroy 解除 document click 监听');
+  assert.equal(docListeners.keydown.length, 0, 'destroy 解除 document keydown 监听');
+});
+
+t('溢出菜单：按 feed-body 可用空间选方向，两侧都不够时限高并内部滚动', () => {
+  const { h, view } = setupView();
+  view.open();
+  view.render(snapshot([makeItem(ID_A, { explain: '命中关键词' })], { unreadTaskCount: 1 }));
+
+  const bodyEl = h.find(panelOf(h), '.feed-body');
+  const rowA = rowOf(h, ID_A);
+  const moreA = h.find(rowA, '.feed-more-actions-btn');
+  const menuA = h.find(rowA, '.feed-overflow-menu');
+
+  // 迷你布局：列表可视区 100–336，按钮高 36，菜单自然高度 134、间距 6，全部量自真实边界。
+  const BODY_BOTTOM = 336;
+  const BODY_TOP = 100;
+  const MENU_HEIGHT = 134;
+  const BUTTON_HEIGHT = 36;
+  bodyEl.getBoundingClientRect = () => ({ left: 0, right: 320, top: BODY_TOP, bottom: BODY_BOTTOM, width: 320, height: BODY_BOTTOM - BODY_TOP });
+  let buttonTop = 0;
+  const buttonRect = () => ({ left: 260, right: 296, top: buttonTop, bottom: buttonTop + BUTTON_HEIGHT, width: 36, height: BUTTON_HEIGHT });
+  moreA.getBoundingClientRect = buttonRect;
+  menuA.getBoundingClientRect = () => ({
+    left: 148,
+    right: 296,
+    top: buttonRect().bottom + 6,
+    bottom: buttonRect().bottom + 6 + MENU_HEIGHT,
+    width: 148,
+    height: MENU_HEIGHT,
+  });
+
+  // 向下放得下：保持向下，不加高度限制。
+  buttonTop = 114; // 下边 150，向下可用 336-150-6=180
+  moreA.click();
+  assert.equal(menuA.hidden, false);
+  assert.equal(menuA.classList.contains('open-up'), false, '向下放得下时不翻转');
+  assert.equal(menuA.style.maxHeight, '', '放得下时不限制高度');
+  moreA.click();
+
+  // 只有向上放得下：翻到上侧，不加高度限制。
+  buttonTop = 250; // 上边 250，向上可用 250-6-100=144
+  moreA.click();
+  assert.equal(menuA.classList.contains('open-up'), true, '下方放不下时翻到上侧');
+  assert.equal(menuA.style.maxHeight, '', '上侧放得下时不限制高度');
+  moreA.click();
+
+  // 两侧都不够、向上更大：翻到上侧并限高。
+  buttonTop = 214; // 下边 250，向下 78，向上 108
+  moreA.click();
+  assert.equal(menuA.classList.contains('open-up'), true, '两侧都不够时向上空间更大');
+  assert.equal(menuA.style.maxHeight, '108px', '按上侧可用空间限制高度');
+  moreA.click();
+  assert.equal(menuA.style.maxHeight, '', '收起后清掉高度限制以便重新量自然高度');
+
+  // 两侧都不够、向下更大：保持向下并限高。
+  buttonTop = 180; // 下边 216，向下 114，向上 74
+  moreA.click();
+  assert.equal(menuA.classList.contains('open-up'), false, '两侧都不够时向下空间更大');
+  assert.equal(menuA.style.maxHeight, '114px', '按下方可用空间限制高度');
+  view.back();
+  assert.equal(menuA.hidden, true, 'back 仍先收起菜单');
+  assert.equal(view.isOpen(), true, '收起菜单不退出日报');
+
+  view.destroy();
+});
+
+t('溢出菜单：列表滚动与窗口尺寸变化收起旧菜单，菜单内滚动保留；destroy 解绑外部监听', () => {
+  const { h, view } = setupView();
+  const resizeListeners = [];
+  const addWindowListener = h.window.addEventListener;
+  const removeWindowListener = h.window.removeEventListener;
+  h.window.addEventListener = (type, fn) => {
+    if (type === 'resize') resizeListeners.push(fn);
+    addWindowListener(type, fn);
+  };
+  h.window.removeEventListener = (type, fn) => {
+    if (type === 'resize') {
+      const index = resizeListeners.indexOf(fn);
+      if (index !== -1) resizeListeners.splice(index, 1);
+    }
+    removeWindowListener(type, fn);
+  };
+
+  view.open();
+  view.render(snapshot([makeItem(ID_A, { explain: '命中关键词' })], { unreadTaskCount: 1 }));
+
+  const bodyEl = h.find(panelOf(h), '.feed-body');
+  const scrollListeners = [];
+  const addBodyListener = bodyEl.addEventListener;
+  const removeBodyListener = bodyEl.removeEventListener;
+  bodyEl.addEventListener = (type, fn) => {
+    if (type === 'scroll') scrollListeners.push(fn);
+    addBodyListener(type, fn);
+  };
+  bodyEl.removeEventListener = (type, fn) => {
+    if (type === 'scroll') {
+      const index = scrollListeners.indexOf(fn);
+      if (index !== -1) scrollListeners.splice(index, 1);
+    }
+    removeBodyListener(type, fn);
+  };
+
+  const rowA = rowOf(h, ID_A);
+  const moreA = h.find(rowA, '.feed-more-actions-btn');
+  const menuA = h.find(rowA, '.feed-overflow-menu');
+
+  moreA.click();
+  assert.equal(menuA.hidden, false);
+  assert.equal(scrollListeners.length, 1, '菜单展开后监听列表自身滚动');
+  assert.equal(resizeListeners.length, 1, '菜单展开后监听窗口尺寸变化');
+
+  // 菜单自己的滚动不应被当成列表滚动（监听挂在列表容器上，不挂 document）。
+  menuA.dispatchEvent('scroll');
+  assert.equal(menuA.hidden, false, '菜单内部滚动保持展开');
+
+  bodyEl.dispatchEvent('scroll');
+  assert.equal(menuA.hidden, true, '列表自身滚动收起旧定位菜单');
+  assert.equal(scrollListeners.length, 0, '收起后解绑列表滚动监听');
+  assert.equal(resizeListeners.length, 0, '收起后解绑窗口尺寸监听');
+
+  moreA.click();
+  assert.equal(menuA.hidden, false);
+  for (const fn of [...resizeListeners]) fn({ type: 'resize' });
+  assert.equal(menuA.hidden, true, '窗口尺寸变化收起旧定位菜单');
+
+  moreA.click();
+  assert.equal(menuA.hidden, false);
+  view.destroy();
+  assert.equal(menuA.hidden, true, 'destroy 收起菜单');
+  assert.equal(scrollListeners.length, 0, 'destroy 解绑列表滚动监听');
+  assert.equal(resizeListeners.length, 0, 'destroy 解绑窗口尺寸监听');
+
+  h.window.addEventListener = addWindowListener;
+  h.window.removeEventListener = removeWindowListener;
+});
+
+t('角标口径：纯摘要/content 与待办文案分离，unreadTaskCount=0 时不漏掉未读摘要', async () => {
+  const digestA = makeItem(ID_A, { lane: 'content', laneKind: 'content', ask: '', unread: true });
+  const digestB = makeItem(ID_B, { lane: 'content', laneKind: 'content', ask: '', unread: true });
+  const readDigest = makeItem(ID_C, { lane: 'content', laneKind: 'content', ask: '', unread: false });
+
+  assert.deepEqual(resolveFeedBadge(null, { withLabel: true }), {
+    count: 0,
+    kind: 'unread',
+    text: '未读 0',
+    hidden: true,
+  });
+  assert.deepEqual(
+    resolveFeedBadge(snapshot([digestA, digestB, readDigest], { unreadTaskCount: 0 })),
+    { count: 2, kind: 'unread', text: '未读 2', hidden: false }
+  );
+  assert.deepEqual(
+    resolveFeedBadge(snapshot([digestA], { unreadTaskCount: 3 })),
+    { count: 3, kind: 'unread', text: '未读 3', hidden: false }
+  );
+  assert.deepEqual(
+    resolveFeedBadge(snapshot([readDigest], { lane: 'content', unreadTaskCount: 4 })),
+    { count: 0, kind: 'unread', text: '未读 0', hidden: true }
+  );
+  assert.deepEqual(
+    resolveFeedBadge(snapshot([makeItem(ID_A), digestB], { unreadTaskCount: 2 })),
+    { count: 2, kind: 'task', text: '未读待办 2', hidden: false }
+  );
+  assert.deepEqual(
+    resolveFeedBadge(snapshot([digestA, digestB], { unreadTaskCount: 120 }), { withLabel: false }),
+    { count: 120, kind: 'unread', text: '99+', hidden: false }
+  );
+
+  // feed/view.js 面板角标渲染
+  const { h, view } = setupView();
+  view.open();
+  view.render(snapshot([digestA, digestB], { unreadTaskCount: 0 }));
+  const panelBadge = h.find(panelOf(h), '.feed-badge');
+  assert.equal(panelBadge.hidden, false);
+  assert.equal(panelBadge.textContent, '未读 2');
+  view.destroy();
+
+  // features/feed.js 首页卡槽角标同步
+  const hSlot = createHarness();
+  const slot = hSlot.doc.getElementById('homeFeedSlot');
+  hSlot.doc.body.appendChild(slot);
+  let phase = 'digest';
+  const feed = createFeedFeature({
+    api: async (pathname) => {
+      if (String(pathname).startsWith('/api/feed/slate?')) {
+        if (phase === 'digest') {
+          return {
+            slateId: 'slate-digest',
+            unreadTaskCount: 0,
+            cursor: null,
+            nextPatrolAt: null,
+            items: [digestA, digestB],
+          };
+        }
+        return {
+          slateId: 'slate-task',
+          unreadTaskCount: 2,
+          cursor: null,
+          nextPatrolAt: null,
+          items: [makeItem(ID_A), makeItem(ID_B)],
+        };
+      }
+      throw new Error(`unexpected api call: ${pathname}`);
+    },
+    document: hSlot.doc,
+    window: hSlot.window,
+    getIdentity: () => IDENTITY,
+    getNavigationEpoch: () => 0,
+    getSession: () => null,
+    openSession: async () => {},
+    sendPrepared: async () => ({ frameWritten: false, committed: false }),
+  });
+
+  feed.mount();
+  const entryBadge = slot.querySelector('.feed-badge');
+  assert.ok(entryBadge, '首页日报卡槽应挂载角标');
+  assert.equal(entryBadge.hidden, true);
+  assert.equal(entryBadge.textContent, '未读 0');
+
+  await feed.open();
+  assert.equal(entryBadge.hidden, false);
+  assert.equal(entryBadge.textContent, '未读 2');
+
+  feed.reset();
+  assert.equal(entryBadge.hidden, true);
+  assert.equal(entryBadge.textContent, '未读 0');
+
+  phase = 'task';
+  await feed.open();
+  assert.equal(entryBadge.hidden, false);
+  assert.equal(entryBadge.textContent, '未读待办 2');
+
+  feed.dispose();
 });
 
 /* ---- 运行 ---- */

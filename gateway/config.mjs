@@ -17,9 +17,13 @@
  *   HANA_GATEWAY_LOG    设 off 则整体关闭结构化日志（gateway/logs/*.jsonl）
  *   HANA_GATEWAY_LOG_DIR  结构化日志目录，默认 <仓库>/gateway/logs
  *   HANA_GATEWAY_LOG_MAX_BYTES  单文件上限，默认 5242880（5MB），超过就滚动到下一段
- *   HANA_GATEWAY_LOG_KEEP_FILES  只留最近多少份，默认 5；与单文件上限相乘就是硬上限
+ *   HANA_GATEWAY_LOG_KEEP_FILES  只留最近多少份，默认 5；与单文件上限相乘就是日志目录的硬上限（见 logger.mjs）
  *   HANA_GW_CARD_HOST_TOOL_IDLE_MS  card-host 工具调用 idle timeout，默认 160000（测试可调短）
- *   HANA_GW_WS_UPSTREAM_TIMEOUT_MS  WS 上游连接/握手超时，默认 10000（测试可调短）
+ *   HANA_GW_WS_UPSTREAM_TIMEOUT_MS  WS 上游连接/握手、拒绝响应收尾各自的最长等待，默认 10000
+ *   HANA_GW_AUTH_MODE   认证模式：auto（默认，存在 auth 文件则用 local）| local | upstream
+ *   HANA_GW_AUTH_FILE   本地认证凭据文件，默认 <仓库>/gateway/auth.local.json
+ *   HANA_GW_SESSION_FILE  本地会话持久化文件；设 off 关闭持久化，默认同目录下 sessions.local.json
+ *   HANA_GW_SESSION_TTL_MS  本地会话有效期（毫秒），默认 30 天
  *   HANA_HOME           宿主数据目录，默认 ~/.hanako
  *
  * 卡片令牌的 TTL/上限、读取鉴权超时等细节配置放在用到它们的模块里。
@@ -57,7 +61,24 @@ function positiveIntEnv(name, fallback) {
 }
 
 /**
- * 轮转参数：单文件上限 × 保留份数 = 日志目录的硬上限（默认 5 × 5MB = 25MB）。
+ * 端口环境变量：不合法就启动失败，不允许默默变成 NaN。
+ * 为什么不能放任 NaN：HANA_GW_PORT 是 NaN 时 server.listen 抛 RangeError（裸栈崩溃，
+ * 守护会反复重启）；HANA_UPSTREAM_PORT 是 NaN 时网关“启动成功”，但每个代理请求都失败。
+ * 0 仍然合法：那是 Node 的“让内核挑一个空闲端口”（测试与临时调试在用，别改）。
+ */
+function portEnv(name, fallback) {
+  const raw = process.env[name];
+  if (raw === undefined || String(raw).trim() === '') return fallback;
+  const value = Number(raw);
+  if (!Number.isInteger(value) || value < 0 || value > 65535) {
+    startupError(`${name} must be an integer between 0 and 65535, got ${JSON.stringify(raw)}`);
+    return fallback;
+  }
+  return value;
+}
+
+/**
+ * 轮转参数：单文件上限 × 保留份数 = 日志目录的单进程硬上限（默认 5 × 5MB = 25MB）。
  * 默认值写在 logger.mjs 里；这里只在环境变量确实给了合法值时覆盖。
  */
 export const LOG_MAX_BYTES = positiveIntEnv('HANA_GATEWAY_LOG_MAX_BYTES', 5 * 1024 * 1024);
@@ -65,12 +86,12 @@ export const LOG_KEEP_FILES = positiveIntEnv('HANA_GATEWAY_LOG_KEEP_FILES', 5);
 
 export const UPSTREAM = {
   host: process.env.HANA_UPSTREAM_HOST || '127.0.0.1',
-  port: Number(process.env.HANA_UPSTREAM_PORT || 23917),
+  port: portEnv('HANA_UPSTREAM_PORT', 23917),
 };
 
 export const LISTEN = {
   host: process.env.HANA_GW_HOST || '127.0.0.1',
-  port: Number(process.env.HANA_GW_PORT || 24000),
+  port: portEnv('HANA_GW_PORT', 24000),
 };
 
 export const ALLOW_INSECURE_LAN = process.env.HANA_GW_ALLOW_INSECURE_LAN === '1';
@@ -148,14 +169,18 @@ if (bindPolicy.insecureLan) {
   );
 }
 
-/** 反代到上游的空闲超时。普通请求 60s；card-host 工具确认/执行单独放宽，默认 160s。 */
+/** 反代到上游的空闲超时。普通请求 60s；card-host 工具确认/执行 160s；文件上传放宽到 300s。 */
 export const UPSTREAM_IDLE_MS = 60_000;
 export const CARD_HOST_TOOL_IDLE_MS = (() => {
   const raw = Number(process.env.HANA_GW_CARD_HOST_TOOL_IDLE_MS);
   return Number.isFinite(raw) && raw > 0 ? raw : 160_000;
 })();
+export const UPLOAD_IDLE_MS = (() => {
+  const raw = Number(process.env.HANA_GW_UPLOAD_IDLE_MS);
+  return Number.isFinite(raw) && raw > 0 ? raw : 300_000;
+})();
 
-/** WS 上游连接 + 握手超时：连不上或迟迟不回 101 都不能把客户端 socket 永远挂着。 */
+/** WS 上游握手和非 101 正文收尾的时间上限；成功升级后不中断连接。 */
 export const WS_UPSTREAM_TIMEOUT_MS = (() => {
   const raw = Number(process.env.HANA_GW_WS_UPSTREAM_TIMEOUT_MS);
   return Number.isFinite(raw) && raw > 0 ? raw : 10_000;
@@ -163,3 +188,42 @@ export const WS_UPSTREAM_TIMEOUT_MS = (() => {
 
 /** 宿主数据目录：卡片、会话文件、上传都在它下面。 */
 export const HANA_HOME = process.env.HANA_HOME || path.join(os.homedir(), '.hanako');
+
+/**
+ * 网关自管认证配置（适配 HanaAgent 1.6.x 移除 /api/web-auth/*）。
+ *
+ * auto（默认）：如果存在 AUTH_FILE 则启用 local，否则维持 upstream 透传模式；
+ * local：强制由网关自管账号密码与 Cookie，转发上游时注入 loopback_token；
+ * upstream：强制沿用旧版上游 /api/web-auth/session Cookie 透传（测试/老宿主用）。
+ */
+const RAW_AUTH_FILE = typeof process.env.HANA_GW_AUTH_FILE === 'string'
+  ? process.env.HANA_GW_AUTH_FILE.trim()
+  : '';
+export const AUTH_FILE = RAW_AUTH_FILE
+  ? path.resolve(RAW_AUTH_FILE)
+  : path.join(__dirname, 'auth.local.json');
+
+const RAW_AUTH_MODE = typeof process.env.HANA_GW_AUTH_MODE === 'string'
+  ? process.env.HANA_GW_AUTH_MODE.trim().toLowerCase()
+  : 'auto';
+const AUTH_MODE_INPUT = RAW_AUTH_MODE || 'auto';
+if (AUTH_MODE_INPUT !== 'auto' && AUTH_MODE_INPUT !== 'local' && AUTH_MODE_INPUT !== 'upstream') {
+  startupError(`HANA_GW_AUTH_MODE must be one of auto, local, upstream; got ${JSON.stringify(process.env.HANA_GW_AUTH_MODE)}`);
+}
+export const AUTH_MODE = (() => {
+  if (AUTH_MODE_INPUT === 'local') return 'local';
+  if (AUTH_MODE_INPUT === 'upstream') return 'upstream';
+  if (RAW_AUTH_FILE) return 'local';
+  return fs.existsSync(AUTH_FILE) ? 'local' : 'upstream';
+})();
+
+const RAW_SESSION_FILE = typeof process.env.HANA_GW_SESSION_FILE === 'string'
+  ? process.env.HANA_GW_SESSION_FILE.trim()
+  : '';
+export const SESSION_FILE = (() => {
+  if (RAW_SESSION_FILE.toLowerCase() === 'off') return null;
+  if (RAW_SESSION_FILE) return path.resolve(RAW_SESSION_FILE);
+  return path.join(path.dirname(AUTH_FILE), 'sessions.local.json');
+})();
+
+export const SESSION_TTL_MS = positiveIntEnv('HANA_GW_SESSION_TTL_MS', 30 * 24 * 60 * 60 * 1000);

@@ -1,0 +1,273 @@
+/* web/slash-commands.css — Chat 斜杠命令补全浮层（浅色暖纸 + 深色主题）
+ *
+ * 非模态轻量补全浮层，锚定在聊天输入框上方，z-index 245（低于 250 级选择面板/抽屉）。
+ * 配色一律复用 warm-paper / dark 主题 token，并带安全回退值，兼容 320px~430px 窄屏。
+ */
+
+.slash-commands {
+  position: fixed;
+  left: var(--space-12, 12px);
+  right: var(--space-12, 12px);
+  bottom: calc(var(--kb, 0px) + var(--safe-bottom, 0px) + 92px);
+  z-index: 245;
+  width: min(440px, calc(100vw - 24px));
+  max-width: calc(100vw - 24px);
+  box-sizing: border-box;
+  display: flex;
+  flex-direction: column;
+  border-radius: var(--radius-lg, 16px);
+  border: 1px solid var(--border-soft, rgba(122, 96, 88, 0.16));
+  background: var(--bg-glass, rgba(252, 250, 245, 0.96));
+  backdrop-filter: blur(14px) saturate(130%);
+  -webkit-backdrop-filter: blur(14px) saturate(130%);
+  box-shadow: 0 10px 32px rgba(46, 40, 36, 0.16), 0 2px 8px rgba(46, 40, 36, 0.06);
+  font-family: var(--font-ui, system-ui, sans-serif);
+  color: var(--text, #3B3D3F);
+  overflow: hidden;
+  animation: slashPopIn var(--duration-fast, 0.15s) var(--ease-out, cubic-bezier(0.16, 1, 0.3, 1));
+}
+
+.slash-commands[hidden] {
+  display: none !important;
+}
+
+@keyframes slashPopIn {
+  from {
+    opacity: 0;
+    transform: translateY(4px) scale(0.98);
+  }
+  to {
+    opacity: 1;
+    transform: translateY(0) scale(1);
+  }
+}
+
+.slash-commands-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: var(--space-8, 8px);
+  flex-shrink: 0;
+  padding: var(--space-8, 8px) var(--space-12, 12px) var(--space-6, 6px);
+  border-bottom: 1px solid var(--border-soft, rgba(122, 96, 88, 0.10));
+}
+
+.slash-commands-title {
+  font-size: var(--fs-caption, 0.78rem);
+  font-weight: 600;
+  color: var(--text-light, #6B6F73);
+}
+
+.slash-commands-count {
+  font-size: var(--fs-micro, 0.7rem);
+  color: var(--text-muted, #6B6F73);
+}
+
+.slash-commands-status {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: var(--space-8, 8px);
+  padding: var(--space-10, 10px) var(--space-12, 12px);
+  font-size: var(--fs-caption, 0.78rem);
+  color: var(--text-light, #6B6F73);
+}
+
+.slash-commands-status[hidden] {
+  display: none !important;
+}
+
+.slash-commands-status-text {
+  min-width: 0;
+  overflow-wrap: anywhere;
+}
+
+.slash-commands-retry {
+  flex: 0 0 auto;
+  min-height: 28px;
+  padding: 2px var(--space-10, 10px);
+  border: 1px solid var(--border-soft, rgba(122, 96, 88, 0.18));
+  border-radius: 999px;
+  background: transparent;
+  color: var(--accent, #537D96);
+  font-family: inherit;
+  font-size: var(--fs-caption, 0.78rem);
+  font-weight: 500;
+  cursor: pointer;
+}
+
+.slash-commands-retry[hidden] {
+  display: none !important;
+}
+
+.slash-commands-list {
+  flex: 1 1 auto;
+  min-height: 0;
+  max-height: min(40vh, 224px);
+  overflow-y: auto;
+  overscroll-behavior: contain;
+  -webkit-overflow-scrolling: touch;
+  scrollbar-width: thin;
+  scrollbar-color: var(--border-soft, rgba(122, 96, 88, 0.24)) transparent;
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  padding: var(--space-6, 6px) var(--space-6, 6px) var(--space-16, 16px);
+  scroll-padding-bottom: var(--space-16, 16px);
+  -webkit-mask-image: linear-gradient(to bottom, #000 0, #000 calc(100% - 18px), transparent 100%);
+  mask-image: linear-gradient(to bottom, #000 0, #000 calc(100% - 18px), transparent 100%);
+}
+
+.slash-commands-list[hidden] {
+  display: none !important;
+}
+
+.slash-commands-list::-webkit-scrollbar {
+  width: 4px;
+}
+
+.slash-commands-list::-webkit-scrollbar-thumb {
+  border-radius: 999px;
+  background: var(--border-soft, rgba(122, 96, 88, 0.24));
+}
+
+.slash-commands-item {
+  width: 100%;
+  min-height: 44px;
+  box-sizing: border-box;
+  display: flex;
+  flex-direction: column;
+  justify-content: center;
+  gap: 2px;
+  padding: var(--space-8, 8px) var(--space-10, 10px);
+  border: 0;
+  border-radius: var(--radius-md, 10px);
+  background: transparent;
+  color: var(--hana-text, #2B3A4E);
+  font-family: inherit;
+  text-align: left;
+  cursor: pointer;
+  transition: background var(--duration-fast, 0.15s), transform var(--duration-fast, 0.15s);
+}
+
+.slash-commands-item:active {
+  transform: scale(0.99);
+}
+
+.slash-commands-item:not(.is-active):hover {
+  background: var(--overlay-subtle, rgba(0, 0, 0, 0.04));
+}
+
+.slash-commands-item.is-active {
+  background: var(--accent-light, rgba(83, 125, 150, 0.12));
+}
+
+.slash-commands-item-main {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 6px;
+  min-width: 0;
+}
+
+.slash-commands-name {
+  min-width: 0;
+  overflow-wrap: anywhere;
+  font-size: var(--fs-ui, 0.84rem);
+  font-weight: 600;
+  line-height: 1.3;
+  color: var(--hana-text, #2B3A4E);
+}
+
+.slash-commands-item.is-active .slash-commands-name {
+  color: var(--accent, #537D96);
+}
+
+.slash-commands-aliases {
+  display: inline-flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 4px;
+  min-width: 0;
+}
+
+.slash-commands-alias {
+  display: inline-flex;
+  align-items: center;
+  max-width: 100%;
+  padding: 1px 6px;
+  border-radius: 999px;
+  border: 1px solid var(--border-soft, rgba(122, 96, 88, 0.14));
+  background: var(--overlay-subtle, rgba(0, 0, 0, 0.04));
+  color: var(--text-light, #6B6F73);
+  font-size: var(--fs-micro, 0.7rem);
+  line-height: 1.3;
+  overflow-wrap: anywhere;
+}
+
+.slash-commands-desc {
+  min-width: 0;
+  overflow-wrap: anywhere;
+  word-break: break-word;
+  font-size: var(--fs-caption, 0.76rem);
+  line-height: 1.35;
+  color: var(--text-light, #6B6F73);
+}
+
+/* ---------------- 深色主题适配 ---------------- */
+
+:root[data-theme="dark"] .slash-commands {
+  border-color: rgba(var(--border-rgb, 229, 216, 200), 0.16);
+  background: rgba(var(--card-rgb, 30, 26, 22), 0.96);
+  color: var(--text, #E5DFD4);
+  box-shadow: 0 12px 34px rgba(0, 0, 0, 0.48), 0 2px 8px rgba(0, 0, 0, 0.28);
+}
+
+:root[data-theme="dark"] .slash-commands-head {
+  border-bottom-color: rgba(var(--border-rgb, 229, 216, 200), 0.12);
+}
+
+:root[data-theme="dark"] .slash-commands-title,
+:root[data-theme="dark"] .slash-commands-count,
+:root[data-theme="dark"] .slash-commands-status {
+  color: var(--text-muted, #9C9387);
+}
+
+:root[data-theme="dark"] .slash-commands-name {
+  color: var(--hana-text, #F0EAE0);
+}
+
+:root[data-theme="dark"] .slash-commands-desc {
+  color: var(--text-light, #B5ADA1);
+}
+
+:root[data-theme="dark"] .slash-commands-alias {
+  border-color: rgba(var(--border-rgb, 229, 216, 200), 0.14);
+  background: rgba(255, 255, 255, 0.06);
+  color: var(--text-light, #B5ADA1);
+}
+
+:root[data-theme="dark"] .slash-commands-item:not(.is-active):hover {
+  background: rgba(255, 255, 255, 0.05);
+}
+
+:root[data-theme="dark"] .slash-commands-item.is-active {
+  background: rgba(var(--accent-rgb, 143, 180, 203), 0.16);
+}
+
+:root[data-theme="dark"] .slash-commands-item.is-active .slash-commands-name {
+  color: var(--accent, #8FB4CB);
+}
+
+:root[data-theme="dark"] .slash-commands-retry {
+  border-color: rgba(var(--border-rgb, 229, 216, 200), 0.18);
+  color: var(--accent, #8FB4CB);
+}
+
+:root[data-theme="dark"] .slash-commands-list {
+  scrollbar-color: rgba(var(--border-rgb, 229, 216, 200), 0.22) transparent;
+}
+
+:root[data-theme="dark"] .slash-commands-list::-webkit-scrollbar-thumb {
+  background: rgba(var(--border-rgb, 229, 216, 200), 0.22);
+}

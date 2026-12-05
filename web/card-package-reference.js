@@ -14,6 +14,63 @@
 
 const ENTRY_NAME = 'index.html';
 
+/**
+ * 投影事件来自外部数据，先按 unknown 接收；现有逻辑会在运行时逐项校验。
+ * 这里列出可选字段，不暗示这些字段一定存在。
+ * @typedef {Record<string, unknown> & {
+ *   type?: unknown,
+ *   packageRef?: ReferenceData | null,
+ *   details?: ReferenceData | null,
+ *   receipt?: ReferenceData | null,
+ *   code?: unknown,
+ *   sessionId?: unknown,
+ *   sessionPath?: unknown,
+ *   cardId?: unknown,
+ *   cardDir?: unknown,
+ *   sessionFile?: ReferenceData | null,
+ *   id?: unknown,
+ *   fileId?: unknown,
+ *   entryName?: unknown,
+ *   realPath?: unknown,
+ *   filePath?: unknown,
+ *   kind?: unknown,
+ *   isDirectory?: unknown,
+ *   status?: unknown
+ * }} ReferenceData
+ */
+
+/** @typedef {{ sessionId?: unknown, sessionPath?: unknown }} SessionSnapshot */
+
+/** @typedef {keyof typeof MESSAGES} PackageReferenceRejectReason */
+
+/**
+ * @typedef {{ status: 'ignore' }
+ *   | { status: 'resolved', dirPath: string, sessionFile: ResolvedSessionFile }
+ *   | { status: 'rejected', reason: PackageReferenceRejectReason, message: string }} PackageReferenceResolution
+ */
+
+/**
+ * @typedef {object} ResolvedSessionFile
+ * @property {string} id
+ * @property {string} fileId
+ * @property {string} sessionId
+ * @property {string} sessionPath
+ * @property {string} realPath
+ * @property {string} filePath
+ * @property {'directory'} kind
+ * @property {true} isDirectory
+ * @property {'available'} status
+ */
+
+/**
+ * @typedef {object} ResolvePackageReferenceOptions
+ * @property {unknown} [event]
+ * @property {ReferenceData | null} [receipt]
+ * @property {SessionSnapshot | null} [snapshot]
+ * @property {unknown[] | null} [sessionFiles]
+ * @property {unknown} [inlineCode]
+ */
+
 const MESSAGES = Object.freeze({
   'missing-snapshot': '卡片引用不可用：当前会话缺少可核对的 sessionId/sessionPath',
   'invalid-reference': '卡片引用不可用：引用或身份字段格式不合法',
@@ -32,30 +89,37 @@ const MESSAGES = Object.freeze({
   'missing-path': '卡片引用不可用：目录缺少真实路径',
 });
 
+/** @param {unknown} value @returns {value is ReferenceData} */
 function isPlainObject(value) {
   return value !== null && typeof value === 'object' && !Array.isArray(value);
 }
 
+/** @param {unknown} value @returns {string} */
 function text(value) {
   return typeof value === 'string' ? value.trim() : '';
 }
 
+/** @param {unknown} value @returns {string} */
 function normalizePath(value) {
   return text(value).replace(/\\/g, '/').toLowerCase();
 }
 
+/** @param {unknown} a @param {unknown} b @returns {boolean} */
 function pathEquals(a, b) {
   return normalizePath(a) === normalizePath(b);
 }
 
+/** @param {unknown} value @returns {string} */
 function normalizeDir(value) {
   return normalizePath(value).replace(/\/+$/, '');
 }
 
+/** @param {unknown} a @param {unknown} b @returns {boolean} */
 function dirEquals(a, b) {
   return normalizeDir(a) === normalizeDir(b);
 }
 
+/** @param {PackageReferenceRejectReason} reason @returns {PackageReferenceResolution} */
 function reject(reason) {
   return {
     status: 'rejected',
@@ -64,7 +128,11 @@ function reject(reason) {
   };
 }
 
-/** 收集各层显式字符串；非字符串非空值视为格式非法。 */
+/**
+ * 收集各层显式字符串；非字符串非空值视为格式非法。
+ * @param {Array<[string, unknown]>} pairs
+ * @returns {{ invalid: boolean, values: string[] }}
+ */
 function explicitTexts(pairs) {
   const values = [];
   for (const [, value] of pairs) {
@@ -76,6 +144,12 @@ function explicitTexts(pairs) {
   return { invalid: false, values };
 }
 
+/**
+ * @param {ReferenceData} event
+ * @param {ReferenceData | null | undefined} receipt
+ * @param {unknown} extractedCode
+ * @returns {boolean}
+ */
 function declaresInlineSource(event, receipt, extractedCode) {
   if (typeof extractedCode === 'string') {
     if (extractedCode.trim()) return true;
@@ -101,13 +175,8 @@ function declaresInlineSource(event, receipt, extractedCode) {
 /**
  * 解析 projected interactive_card 的 packageRef。
  *
- * @param {object} [options]
- * @param {object} [options.event] - 历史投影块（type: 'interactive_card'）
- * @param {object} [options.receipt] - controller 解析出的 receipt（缺省由 event 自身承担）
- * @param {object} [options.snapshot] - 当前活动会话 { sessionId, sessionPath }
- * @param {object[]} [options.sessionFiles] - 官方 sessionFiles 目录元数据数组
- * @param {string|null} [options.inlineCode=null] - controller 已提取的 inline 源（html/srcdoc 等）
- * @returns {{status:'ignore'} | {status:'resolved', dirPath:string, sessionFile:object} | {status:'rejected', reason:string, message:string}}
+ * @param {ResolvePackageReferenceOptions} [options]
+ * @returns {PackageReferenceResolution}
  */
 export function resolvePackageReference({ event, receipt, snapshot, sessionFiles, inlineCode = null } = {}) {
   if (!isPlainObject(event) || event.type !== 'interactive_card') return { status: 'ignore' };
@@ -194,6 +263,7 @@ export function resolvePackageReference({ event, receipt, snapshot, sessionFiles
   }
 
   // 按 ref.fileId 精确匹配；同一条记录 id/fileId 冲突且命中时直接拒绝。
+  /** @type {ReferenceData | null} */
   let match = null;
   for (const record of sessionFiles) {
     if (!isPlainObject(record)) continue;
@@ -233,6 +303,7 @@ export function resolvePackageReference({ event, receipt, snapshot, sessionFiles
     if (!dirEquals(hint, dirPath)) return reject('dir-path-conflict');
   }
 
+  /** @type {ResolvedSessionFile} */
   const sessionFile = Object.freeze({
     id: text(match.id) || text(match.fileId),
     fileId: text(match.fileId) || text(match.id),

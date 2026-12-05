@@ -333,8 +333,17 @@ export function createSubagentBar({ document: doc, mount = null, avatarUrlById =
     // 计时起点：胶囊上的起点 → 记性里的起点 → 现在。
     // 第三档只在实时事件里取：从历史回灌的块没有时间戳，宁可不显，也不编一个从 0:00 起的假数。
     // 判空一律用 == null：注入的假时钟可以从 0 起，0 是合法起点，不能被当成「没有」。
+    const hostStartedAt = (typeof info.startedAt === 'number' && Number.isFinite(info.startedAt) && info.startedAt >= 0)
+      ? info.startedAt
+      : null;
     let startedAt = prev.startedAt;
+    if (hostStartedAt != null && (startedAt == null || hostStartedAt < startedAt)) {
+      startedAt = hostStartedAt;
+    }
     if (startedAt == null && memory) startedAt = memory.startedAt;
+    if (hostStartedAt != null && startedAt != null && hostStartedAt < startedAt) {
+      startedAt = hostStartedAt;
+    }
     if (startedAt == null && !startUnknown) startedAt = nowFn();
     // 起点一学到就记在胶囊之外：clearChips() 把胶囊全收掉之后（历史整页替换），
     // 重灌的块还认得出同一个分身从什么时候开始跑。
@@ -634,12 +643,17 @@ export function createSubagentBar({ document: doc, mount = null, avatarUrlById =
       if (!entries.has(info.taskId)) return false;
       return remove(info.taskId);
     }
-    // block_update 里形形色色的补丁都有（workflow 也发同一种），只有带子代理身份的补丁
-    // 才说明「这是个刚派出去的分身」：子会话路径 / 执行者名字 / 执行者 id。别的补丁一律
-    // 不建胶囊——没有卡片对应、也没有后续终态的胶囊会永远挂在输入框上方。
+    // block_update 里形形色色的补丁都有（workflow 也发同一种），只有带子代理身份或子会话
+    // 引用的补丁，或上游活动/后台任务通道明确标明 source === 'subagent' 的补丁才建胶囊，
+    // 别的补丁一律忽略——没有对应身份也没有后续终态的补丁绝不能挂出幽灵胶囊。
     if (ev.type === 'block_update' && !entries.has(info.taskId)) {
-      const patch = ev.patch || {};
-      if (!str(patch.streamKey) && !namedFrom(patch) && !avatarIdOf(patch)) return false;
+      if (!hasSubagentIdentity(info) && ev.source !== 'subagent') return false;
+    }
+    const hostStart = ev.type === 'content_block'
+      ? (ev.block?.startedAt ?? ev.block?.createdAt)
+      : (ev.patch?.startedAt ?? ev.patch?.createdAt);
+    if (typeof hostStart === 'number' && Number.isFinite(hostStart) && hostStart >= 0 && info.startedAt == null) {
+      info.startedAt = hostStart;
     }
     // 终态记忆里已经有的 taskId，upsert 会拒绝；如实返回 false，不要报「我处理了」
     upsert(info, { startUnknown });
@@ -688,6 +702,10 @@ export function createSubagentBar({ document: doc, mount = null, avatarUrlById =
   }
 
   return { consume, clear, clearChips, list, remove, destroy, element: root };
+}
+
+function hasSubagentIdentity(info) {
+  return Boolean(info && (info.sessionPath || info.sessionId || info.name || info.agentId || info.label));
 }
 
 function str(value) {

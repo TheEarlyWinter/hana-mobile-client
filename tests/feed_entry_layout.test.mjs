@@ -45,12 +45,13 @@ function bootstrapScript() {
 import { createFeedFeature } from '/features/feed.js';
 const fakeItem = {
   itemId: '${FAKE_ITEM_ID}', revision: 1, lane: 'content', laneKind: 'content', template: 'folio-card',
-  title: '${FAKE_ITEM_TITLE}', ask: '', topics: ['隔离测试'],
+  title: '${FAKE_ITEM_TITLE}', ask: '', explain: '隔离说明：菜单三项需要一段真实说明', topics: ['隔离测试'],
   source: { sourceId: 'fake-source', displayName: '隔离假日报' },
   createdAt: '2026-11-06T08:00:00.000Z', unread: true, favorite: false,
 };
 window.__feedApiCalls = [];
 window.__feedUnread = 0;
+window.__feedFixtureCursor = false;
 window.__feedReaderFixtureEnabled = false;
 window.__feedReaderErrors = [];
 window.__feedRenderedCards = [];
@@ -65,7 +66,7 @@ const api = async (url, options = {}) => {
     return {
       slateId: 'fake-slate',
       items: window.__feedReaderFixtureEnabled ? [fakeItem] : [],
-      unreadTaskCount: window.__feedUnread, cursor: null, nextPatrolAt: null,
+      unreadTaskCount: window.__feedUnread, cursor: window.__feedFixtureCursor ? 'isolated-next-page' : null, nextPatrolAt: null,
     };
   }
   if (path === '/api/feed/items/${FAKE_ITEM_ID}/card' && options.method === 'POST') {
@@ -330,11 +331,16 @@ async function inspectLayout(cdp) {
     }
     const b = rect(button);
     const c = rect(composer);
+    const d = rect(dock);
+    const s = rect(stage);
     const t = rect(textarea);
     const sendRect = rect(send);
     const hintRect = rect(hint);
     const wrapperRect = rect(carouselWrapper);
-    const exposedY = Math.min(b.bottom, c.top) - 12;
+    const refreshBtn = document.getElementById('btnRefresh');
+    const headActions = document.getElementById('homeHeadActions');
+    const drawerPanel = document.getElementById('drawerPanel');
+    const exposedY = b.top + b.height / 2;
     const exposedX = b.left + b.width / 2;
     const exposedTarget = document.elementFromPoint(exposedX, exposedY);
     const inputTarget = document.elementFromPoint(t.left + t.width / 2, t.top + t.height / 2);
@@ -343,10 +349,13 @@ async function inspectLayout(cdp) {
       mounted:true,
       parentId:button.parentElement?.id || null,
       dockComposerChild:composer.parentElement === dock,
+      stageContainsButton:Boolean(stage && stage.contains(button)),
+      dockBelowStage:Boolean(s && d && d.top >= s.bottom - 1),
+      refreshInDrawer:Boolean(refreshBtn && drawerPanel && drawerPanel.contains(refreshBtn) && !(headActions && headActions.contains(refreshBtn))),
       duplicateCount:document.querySelectorAll('#btnFeed').length,
       viewport:{ width:innerWidth, height:innerHeight },
       button:b,
-      dock:rect(dock),
+      dock:d,
       composer:c,
       textarea:t,
       send:sendRect,
@@ -356,10 +365,10 @@ async function inspectLayout(cdp) {
       carouselWrapper:wrapperRect,
       overlapHintArea:hintRect ? Number(overlapArea(b, hintRect).toFixed(2)) : null,
       overlapWrapperArea:wrapperRect ? Number(overlapArea(b, wrapperRect).toFixed(2)) : null,
-      paperTopInsideDock:b.top >= rect(dock).top - 0.5,
+      overlapDockArea:Number(overlapArea(b, d).toFixed(2)),
       dockPaddingTop:getComputedStyle(dock).paddingTop,
       scroll:{ needed:needsScroll, before:beforeScroll, after:stage ? stage.scrollTop : null },
-      exposedHeight:Math.max(0, Math.min(b.bottom, c.top) - b.top),
+      exposedHeight:b.height,
       exposedTargetIsButton:button.contains(exposedTarget),
       inputTargetIsTextarea:textarea.contains(inputTarget),
       sendTargetIsButton:send.contains(sendTarget),
@@ -437,47 +446,63 @@ try {
       hint: layout.hint,
       hero: layout.hero,
       wrapper: layout.carouselWrapper,
-      exposed: layout.exposedHeight,
       overlapHintArea: layout.overlapHintArea,
       overlapWrapperArea: layout.overlapWrapperArea,
+      overlapDockArea: layout.overlapDockArea,
+      dockBelowStage: layout.dockBelowStage,
       dockPaddingTop: layout.dockPaddingTop,
       scroll: layout.scroll,
     })}`);
     check(layout.mounted === true, `${width}x${height}: button mounted`);
-    check(layout.parentId === 'homeComposerDock', `${width}x${height}: button belongs to local dock`);
+    check(layout.parentId === 'homeFeedSlot', `${width}x${height}: button belongs to homeFeedSlot`);
+    check(layout.stageContainsButton === true, `${width}x${height}: feed card lives inside scrollable homeStage`);
     check(layout.dockComposerChild === true, `${width}x${height}: composer remains inside dock`);
+    check(layout.dockBelowStage === true, `${width}x${height}: composer dock sits below scrollable homeStage without overlay`);
+    check(layout.refreshInDrawer === true, `${width}x${height}: btnRefresh migrated into drawerPanel`);
     check(layout.duplicateCount === 1, `${width}x${height}: one entry after repeated init`);
     check(layout.button.width >= 44 && layout.button.height >= 44, `${width}x${height}: target is at least 44px`);
-    check(layout.exposedHeight >= 44, `${width}x${height}: exposed hit region is at least 44px high (got ${layout.exposedHeight})`);
     check(layout.button.left >= 0 && layout.button.right <= width, `${width}x${height}: entry stays inside horizontal viewport`);
     check(layout.button.top >= 0 && layout.button.bottom <= height, `${width}x${height}: entry stays inside vertical viewport`);
-    check(layout.button.top < layout.composer.top, `${width}x${height}: paper is above composer edge`);
+    check(layout.button.bottom <= layout.composer.top, `${width}x${height}: feed card sits cleanly above composer edge`);
     check(Boolean(layout.hint && layout.hint.height > 0), `${width}x${height}: memory hint is visible for overlap check`);
     check(Boolean(layout.hero && layout.hero.height > 0 && layout.heroText), `${width}x${height}: companion hero text is present, not hidden`);
-    check(layout.overlapHintArea === 0, `${width}x${height}: paper must not cover memory hint (area ${layout.overlapHintArea}, paper ${JSON.stringify(layout.button)}, hint ${JSON.stringify(layout.hint)})`);
-    check(layout.overlapWrapperArea === 0, `${width}x${height}: paper must not cover agent carousel wrapper (area ${layout.overlapWrapperArea}, paper ${JSON.stringify(layout.button)}, wrapper ${JSON.stringify(layout.carouselWrapper)})`);
-    check(layout.paperTopInsideDock === true, `${width}x${height}: paper top must stay inside dock (paper ${JSON.stringify(layout.button)}, dock ${JSON.stringify(layout.dock)})`);
-    check(layout.exposedTargetIsButton === true, `${width}x${height}: exposed paper point resolves to entry`);
+    check(layout.overlapHintArea === 0, `${width}x${height}: feed card must not cover memory hint (area ${layout.overlapHintArea})`);
+    check(layout.overlapWrapperArea === 0, `${width}x${height}: feed card must not cover agent carousel wrapper (area ${layout.overlapWrapperArea})`);
+    check(layout.overlapDockArea === 0, `${width}x${height}: feed card and composer dock must not overlap (area ${layout.overlapDockArea})`);
+    check(layout.exposedTargetIsButton === true, `${width}x${height}: feed card center resolves to entry`);
     check(layout.inputTargetIsTextarea === true, `${width}x${height}: textarea retains hit target`);
     check(layout.sendTargetIsButton === true, `${width}x${height}: send retains hit target`);
     check(layout.composer.top >= 0 && layout.composer.bottom <= height, `${width}x${height}: composer stays in viewport (${JSON.stringify(layout.composer)})`);
     if ((width === 360 && height === 800) || (width === 320 && height === 568)) {
       const badge = await evaluate(cdp, 'window.__feedLayoutTest.setUnread(3, { keepOpen:true })');
-      check(badge?.hidden === false && badge?.text === '3', 'screenshot badge uses fake slate count 3');
+      check(badge?.hidden === false && badge?.text === '未读 3', 'screenshot badge uses pure unread label 未读 3');
       await evaluate(cdp, `(() => { const view = document.querySelector('.feed-view'); if (view) view.hidden = true; return true; })()`);
       await capture(cdp, width === 360 ? 'feed-entry-360x800-r1.png' : 'feed-entry-320x568-r1.png');
       await evaluate(cdp, 'window.__feedLayoutTest.feature.close()');
     }
     if (layout.exposedTargetIsButton) {
       await clickAt(cdp, layout.exposedPoint);
-      check(true, `${width}x${height}: exposed newspaper click opened feed`);
+      check(true, `${width}x${height}: feed card click opened feed`);
     } else {
-      check(false, `${width}x${height}: cannot click exposed newspaper point (not the entry)`);
+      check(false, `${width}x${height}: cannot click feed card center (not the entry)`);
     }
     console.log(`VIEWPORT ${width}x${height} checks recorded`);
   }
 
-  for (const [count, expected] of [[0, { hidden: true, text: '0' }], [3, { hidden: false, text: '3' }], [137, { hidden: false, text: '99+' }]]) {
+  // 小屏 + 软键盘弹起（--kb 避让）验收：复用 .view-home 既有 bottom: var(--kb, 0px)，不悬浮遮盖中区。
+  await setViewport(cdp, 360, 640);
+  await evaluate(cdp, `(() => { document.documentElement.style.setProperty('--kb', '200px'); return true; })()`);
+  await sleep(60);
+  const kbLayout = await inspectLayout(cdp);
+  check(kbLayout.dockBelowStage === true, '360x640 + 200px --kb: dock stays below homeStage without covering middle content');
+  check(kbLayout.overlapDockArea === 0, '360x640 + 200px --kb: feed card and composer dock stay non-overlapping');
+  check(kbLayout.composer.bottom <= 440 + 1, `360x640 + 200px --kb: composer lifts above keyboard (bottom=${kbLayout.composer.bottom})`);
+  check(kbLayout.inputTargetIsTextarea === true && kbLayout.sendTargetIsButton === true, '360x640 + 200px --kb: input and send remain interactive');
+  await evaluate(cdp, `(() => { document.documentElement.style.setProperty('--kb', '0px'); return true; })()`);
+  await sleep(40);
+  console.log(`VIEWPORT 360x640 (--kb=200px) checks recorded`);
+
+  for (const [count, expected] of [[0, { hidden: true, text: '未读 0' }], [3, { hidden: false, text: '未读 3' }], [137, { hidden: false, text: '未读 99+' }]]) {
     const actual = await evaluate(cdp, `window.__feedLayoutTest.setUnread(${count})`);
     assert.deepEqual(actual, expected, `unread badge for ${count}`);
     checks += 1;
@@ -529,13 +554,20 @@ try {
       const refresh = document.querySelector('.feed-refresh');
       const itemTitle = document.querySelector('.feed-item-title');
       const h = rect(head), b = rect(back), t = rect(title), n = rect(badge), f = rect(refresh);
-      const textRects = [back, refresh].map((button) => {
-        const r = rect(button), label = text(button), css = getComputedStyle(button);
-        return { rect:r, lines:label.lines, textWidth:label.width,
-          contentWidthEnough:r && r.width + 0.5 >= label.width + parseFloat(css.paddingLeft) + parseFloat(css.paddingRight) };
+      const buttonMetrics = [back, refresh].map((button) => {
+        const r = rect(button);
+        const orb = button ? button.querySelector('.liquid-btn') : null;
+        const orbRect = rect(orb);
+        const svg = orb ? orb.querySelector('svg') : null;
+        return {
+          rect: r,
+          orbRect,
+          hasSvg: Boolean(svg),
+          orbContained: !!(r && orbRect && orbRect.left >= r.left - 0.5 && orbRect.right <= r.right + 0.5 && orbRect.top >= r.top - 0.5 && orbRect.bottom <= r.bottom + 0.5),
+        };
       });
       return {
-        back:textRects[0], refresh:textRects[1],
+        back:buttonMetrics[0], refresh:buttonMetrics[1],
         title:{ rect:t, text:title?.textContent, width:t?.width || 0, inHeader:!!(t && h && t.left >= h.left && t.right <= h.right) },
         badge:{ rect:n, text:badge?.textContent, hidden:badge?.hidden, inHeader:!!(n && h && n.left >= h.left && n.right <= h.right) },
         titleBadgeSeparate:!!(t && n && (t.right <= n.left || n.right <= t.left)),
@@ -547,13 +579,12 @@ try {
       };
     })()`);
     console.log(`FEED_TOPBAR ${width}x${height} ${JSON.stringify(layout)}`);
-    check(layout.back.lines === 1, `${width}: 返回文字必须单行（${layout.back.lines} 行）`);
-    check(layout.refresh.lines === 1, `${width}: 刷新文字必须单行（${layout.refresh.lines} 行）`);
+    check(layout.back.hasSvg && layout.back.orbContained, `${width}: 返回使用 .liquid-btn 图标核并被触控区完整包裹`);
+    check(layout.refresh.hasSvg && layout.refresh.orbContained, `${width}: 刷新使用 .liquid-btn 图标核并被触控区完整包裹`);
     check(layout.back.rect.width >= 44 && layout.back.rect.height >= 44, `${width}: 返回触控区至少 44x44 (${JSON.stringify(layout.back.rect)})`);
     check(layout.refresh.rect.width >= 44 && layout.refresh.rect.height >= 44, `${width}: 刷新触控区至少 44x44 (${JSON.stringify(layout.refresh.rect)})`);
-    check(layout.back.contentWidthEnough && layout.refresh.contentWidthEnough, `${width}: 文字按钮宽度应容纳标签与内边距`);
     check(layout.title.width >= 32 && layout.title.inHeader, `${width}: 顶栏标题未被挤出 (${JSON.stringify(layout.title)})`);
-    check(layout.badge.hidden === false && layout.badge.text === '3' && layout.badge.inHeader, `${width}: 未读角标未被挤出 (${JSON.stringify(layout.badge)})`);
+    check(layout.badge.hidden === false && layout.badge.text === '未读 3' && layout.badge.inHeader, `${width}: 未读角标未被挤出且与首页同口径 (${JSON.stringify(layout.badge)})`);
     check(layout.titleBadgeSeparate, `${width}: 标题与未读角标不重叠`);
     check(layout.horizontalOverflow === false, `${width}: 页面/顶栏不得横向溢出 (${JSON.stringify(layout.header)})`);
     check(layout.item.title === FAKE_ITEM_TITLE && layout.item.visible, `${width}: 非空日报标题保持可见`);
@@ -665,6 +696,164 @@ try {
     check(!afterBack.errors.some((message) => message.includes('TypeError')), `${width}: 顶栏返回 click 不应报 TypeError（${JSON.stringify(afterBack.errors)}）`);
     await evaluate(cdp, 'window.__feedLayoutTest.feature.close()');
   }
+
+  // ——— 日报溢出菜单的可点击边界：320×390、带「加载更多」底栏、三项菜单 ———
+  // 只看真实命中结果：菜单项必须能被 elementFromPoint 命中自己，而不是底栏/分栏。
+  const menuProbe = (targetBottom, overflow = false) => `(async () => {
+    const frames = () => new Promise((resolve) => requestAnimationFrame(() => requestAnimationFrame(resolve)));
+    const body = document.querySelector('.feed-body');
+    const row = document.querySelector('.feed-item');
+    const button = row.querySelector('.feed-more-actions-btn');
+    const menu = row.querySelector('.feed-overflow-menu');
+    const spacerId = '__feedMenuProbeSpacer';
+    const staleSpacer = document.getElementById(spacerId);
+    if (staleSpacer) staleSpacer.remove();
+    if (${overflow ? 'true' : 'false'}) {
+      // 只为了造出「列表自身真的能滚」的夹具，不改页面结构以外的任何东西。
+      const spacer = document.createElement('div');
+      spacer.id = spacerId;
+      spacer.style.height = '520px';
+      document.querySelector('.feed-list').appendChild(spacer);
+    }
+    if (!menu.hidden) button.click();
+    row.style.marginTop = '0px';
+    body.scrollTop = 0;
+    await frames();
+    const base = button.getBoundingClientRect();
+    // 把触发按钮放到指定位置：向下裁切与向上裁切各用一次真实容器边界。
+    row.style.marginTop = String(${targetBottom} - base.bottom) + 'px';
+    await frames();
+    button.click();
+    await frames();
+    const br = body.getBoundingClientRect();
+    const listEl = document.querySelector('.feed-list');
+    const lr = listEl.getBoundingClientRect();
+    const footEl = document.querySelector('.feed-foot');
+    const fr = footEl.getBoundingClientRect();
+    const btn = button.getBoundingClientRect();
+    const mr = menu.getBoundingClientRect();
+    const describe = (node) => (node ? String(node.className || node.tagName) : null);
+    const itemState = () => [...menu.querySelectorAll('.feed-overflow-item:not([hidden])')].map((el) => {
+      const r = el.getBoundingClientRect();
+      const x = (r.left + r.right) / 2;
+      const probe = (y) => (y < br.top || y > br.bottom ? null : describe(document.elementFromPoint(x, y)));
+      return {
+        label: el.textContent,
+        className: String(el.className),
+        rect: { top: r.top, bottom: r.bottom, height: r.height },
+        insideMenu: r.top >= mr.top - 0.5 && r.bottom <= mr.bottom + 0.5,
+        insideContainer: r.top >= br.top - 0.5 && r.bottom <= br.bottom + 0.5,
+        topHit: probe(r.top + 2),
+        centerHit: probe((r.top + r.bottom) / 2),
+        bottomHit: probe(r.bottom - 2),
+      };
+    });
+    const snapshot = () => ({
+      menuHidden: menu.hidden,
+      opensUp: menu.classList.contains('open-up'),
+      inlineMaxHeight: menu.style.maxHeight,
+      menu: {
+        top: mr.top, bottom: mr.bottom, height: mr.height,
+        scrollTop: menu.scrollTop, scrollHeight: menu.scrollHeight, clientHeight: menu.clientHeight,
+      },
+      body: { top: br.top, bottom: br.bottom, height: br.height, scrollHeight: body.scrollHeight, clientHeight: body.clientHeight },
+      list: { top: lr.top, bottom: lr.bottom },
+      foot: {
+        top: fr.top,
+        bottom: fr.bottom,
+        height: fr.height,
+        moreVisible: document.querySelector('.feed-more').hidden === false,
+        insideBody: body.contains(footEl),
+      },
+      button: { top: btn.top, bottom: btn.bottom, height: btn.height },
+      viewport: { width: innerWidth, height: innerHeight },
+      menuInsideContainer: mr.top >= br.top - 0.5 && mr.bottom <= br.bottom + 0.5,
+      items: itemState(),
+    });
+    const atTop = snapshot();
+    menu.scrollTop = menu.scrollHeight;
+    await frames();
+    const atBottom = snapshot();
+    const scrolledKeepsOpen = atBottom.menuHidden === false;
+    menu.scrollTop = 0;
+    await frames();
+    const bodyScrollable = body.scrollHeight > body.clientHeight + 1;
+    if (bodyScrollable) body.scrollTop = body.scrollTop + 24;
+    else body.dispatchEvent(new Event('scroll'));
+    await frames();
+    const result = {
+      atTop,
+      atBottom,
+      scrolledKeepsOpen,
+      bodyScrollable,
+      listScrollTop: body.scrollTop,
+      menuHiddenAfterListScroll: menu.hidden,
+    };
+    const ownSpacer = document.getElementById(spacerId);
+    if (ownSpacer) ownSpacer.remove();
+    return result;
+  })()`;
+
+  const menuItemHits = (label, caseName, item) => {
+    check(item.insideMenu === true, `${caseName}: ${label} 完整落在菜单框内 (${item.rect.top.toFixed(1)}-${item.rect.bottom.toFixed(1)})`);
+    check(item.insideContainer === true, `${caseName}: ${label} 落在列表可视区内`);
+    check(item.topHit === item.className, `${caseName}: ${label} 上沿可点，命中 ${item.topHit}`);
+    check(item.centerHit === item.className, `${caseName}: ${label} 中心可点，命中 ${item.centerHit}`);
+    check(item.bottomHit === item.className, `${caseName}: ${label} 下沿可点，命中 ${item.bottomHit}`);
+  };
+
+  const menuCases = [
+    { name: '320x330 向下裁切', width: 320, height: 330, targetBottom: 215, expectUp: false, expectLimited: true, shot: 'feed-menu-down-clip-320x330.png' },
+    { name: '320x330 向上裁切', width: 320, height: 330, targetBottom: 245, expectUp: true, expectLimited: true, shot: 'feed-menu-up-clip-320x330.png' },
+    { name: '360x800 空间充足', width: 360, height: 800, targetBottom: 400, expectUp: false, expectLimited: false, shot: null },
+    // 再短一档：列表自身真的能滚动，用来验「外层滚动收起旧菜单」不是靠合成事件。
+    { name: '320x250 列表真滚动', width: 320, height: 250, targetBottom: 170, expectUp: false, expectLimited: true, expectRealListScroll: true, shot: null },
+  ];
+  for (const menuCase of menuCases) {
+    await setViewport(cdp, menuCase.width, menuCase.height);
+    await evaluate(cdp, 'window.__feedFixtureCursor = true; window.__feedReaderFixtureEnabled = true; window.__feedUnread = 3; window.__feedLayoutTest.feature.close(); window.__feedLayoutTest.feature.open(); true');
+    await waitFor(cdp, `document.querySelector('.feed-item-title')?.textContent === ${JSON.stringify(FAKE_ITEM_TITLE)}`, `${menuCase.name}: fixture row`);
+    await waitFor(cdp, 'document.querySelector(".feed-more")?.hidden === false', `${menuCase.name}: load-more footer`);
+    const data = await evaluate(cdp, menuProbe(menuCase.targetBottom, Boolean(menuCase.expectRealListScroll)));
+    console.log(`FEED_MENU ${menuCase.name} ${JSON.stringify({ atTop: data.atTop, atBottom: { scrollTop: data.atBottom.menu.scrollTop, items: data.atBottom.items.map((item) => ({ label: item.label, rect: item.rect, hits: [item.topHit, item.centerHit, item.bottomHit] })) }, bodyScrollable: data.bodyScrollable })}`);
+    const { atTop, atBottom } = data;
+    check(atTop.menuHidden === false, `${menuCase.name}: 菜单展开`);
+    check(atTop.foot.moreVisible === true, `${menuCase.name}: 「加载更多」按钮存在`);
+    check(atTop.viewport.width === menuCase.width && atTop.viewport.height === menuCase.height, `${menuCase.name}: 真实视口尺寸`);
+    check(atTop.items.length === 3, `${menuCase.name}: 三项菜单齐全（${atTop.items.length}）`);
+    check(atTop.menuInsideContainer === true, `${menuCase.name}: 菜单整体在 feed-body 内 (menu ${atTop.menu.top.toFixed(1)}-${atTop.menu.bottom.toFixed(1)} / body ${atTop.body.top.toFixed(1)}-${atTop.body.bottom.toFixed(1)})`);
+    check(atTop.foot.insideBody === true && atTop.foot.top >= atTop.list.bottom - 0.5, `${menuCase.name}: 「加载更多」位于滚动流列表底部`);
+    check(atTop.opensUp === menuCase.expectUp, `${menuCase.name}: 方向按容器上下空间选择（实得 open-up=${atTop.opensUp}）`);
+    check(Boolean(atTop.inlineMaxHeight) === menuCase.expectLimited, `${menuCase.name}: 高度限制${menuCase.expectLimited ? '存在' : '不存在'} (${atTop.inlineMaxHeight || 'none'})`);
+    if (menuCase.expectLimited) {
+      check(atTop.menu.scrollHeight > atTop.menu.clientHeight, `${menuCase.name}: 空间不足时菜单内部可滚动 (${atTop.menu.scrollHeight}/${atTop.menu.clientHeight})`);
+      check(atTop.menu.height <= atTop.menu.clientHeight + 2, `${menuCase.name}: 菜单框未超出限高（含 2px 边框：${atTop.menu.height}/${atTop.menu.clientHeight}）`);
+    } else {
+      check(atTop.menu.scrollHeight <= atTop.menu.clientHeight + 1, `${menuCase.name}: 空间充足时菜单不出滚动条`);
+    }
+    menuItemHits('首项', menuCase.name, atTop.items[0]);
+    menuItemHits('末项（滚到菜单底部）', menuCase.name, atBottom.items[atBottom.items.length - 1]);
+    check(data.scrolledKeepsOpen === true, `${menuCase.name}: 菜单内部滚动不收起菜单`);
+    check(data.menuHiddenAfterListScroll === true, `${menuCase.name}: 列表自身滚动收起旧定位菜单`);
+    if (menuCase.expectRealListScroll) {
+      check(data.bodyScrollable === true, `${menuCase.name}: 这一档列表自身可滚动（真滚动而非合成事件）`);
+    }
+    // 窗口尺寸变化：旧定位直接失效。
+    await evaluate(cdp, '(() => { const row = document.querySelector(".feed-item"); const button = row.querySelector(".feed-more-actions-btn"); const menu = row.querySelector(".feed-overflow-menu"); if (menu.hidden) button.click(); return menu.hidden === false; })()');
+    await setViewport(cdp, menuCase.width, menuCase.height + 12);
+    await waitFor(cdp, 'document.querySelector(".feed-overflow-menu").hidden === true', `${menuCase.name}: resize closes menu`)
+      .then(() => check(true, `${menuCase.name}: 窗口尺寸变化收起旧定位菜单`))
+      .catch(() => check(false, `${menuCase.name}: 窗口尺寸变化收起旧定位菜单`));
+    await setViewport(cdp, menuCase.width, menuCase.height);
+    // 截图取证：重新展开同一锚点，留下受限菜单的真实位置。
+    if (menuCase.shot) {
+      await evaluate(cdp, '(() => { const row = document.querySelector(".feed-item"); const button = row.querySelector(".feed-more-actions-btn"); const menu = row.querySelector(".feed-overflow-menu"); if (menu.hidden) button.click(); return menu.hidden === false; })()');
+      await capture(cdp, menuCase.shot);
+    }
+    await evaluate(cdp, 'window.__feedLayoutTest.feature.close(); true');
+    console.log(`VIEWPORT ${menuCase.name} menu checks recorded`);
+  }
+  await evaluate(cdp, 'window.__feedFixtureCursor = false; true');
 
   assert.ok(started.requests.includes(`/gw/feed/${FAKE_ITEM_ID}/r1/`), '本地 fake card webpage must be requested by the real iframe');
   assert.ok((await evaluate(cdp, `window.__feedApiCalls.some((url) => url === "/api/feed/items/${FAKE_ITEM_ID}/card")`)), 'reading full text must request the fake card API');

@@ -15,22 +15,27 @@
  */
 
 import http from 'node:http';
-import { createGzip } from 'node:zlib';
+import { Transform } from 'node:stream';
+import { createGunzip, createGzip } from 'node:zlib';
 import {
   CARD_HOST_TOOL_IDLE_MS,
   EXTERNAL_SCHEME,
   UPSTREAM,
+  UPLOAD_IDLE_MS,
   UPSTREAM_IDLE_MS,
 } from './config.mjs';
 import {
   isLogoutPath,
+  isUploadBlobPath,
   isWorkspaceContentPath,
+  rewriteUpstreamApiPath,
   secureSetCookieHeaders,
   stripHopByHopHeaders,
   upstreamIdleTimeoutFor,
 } from './security-policy.mjs';
-import { upstreamHeaders } from './upstream-access.mjs';
+import { isLocalAuthEnabled, resolveLocalUpstreamBearer, upstreamHeaders } from './upstream-access.mjs';
 import { revokeCardTokens } from './card-host.mjs';
+import { revokeCardPackageTokens } from './card-package-host.mjs';
 
 const WORKSPACE_CONTENT_CSP = "sandbox; default-src 'none'; frame-ancestors 'none'";
 const API_DOCUMENT_CSP = "sandbox; default-src 'none'";
@@ -41,6 +46,13 @@ const STREAMING_MIME = new Set(['text/event-stream', 'application/x-ndjson']);
 const GZIP_MIME = new Set(['application/json', 'application/javascript']);
 /** 旁路收集响应体的上限（尾部快照用）。超了就不存：宁可下一次慢，也不把内存当仓库。 */
 const BODY_COLLECT_MAX_BYTES = 2 * 1024 * 1024;
+/** upload-blob 请求体 gzip 解压后的硬上限：宿主单文件最大 9MB（base64 JSON ~12MB），留足余量并防炸弹。 */
+const MAX_UPLOAD_GUNZIP_BYTES = 20 * 1024 * 1024;
+
+function isGzipRequestEncoding(raw) {
+  const value = Array.isArray(raw) ? raw.join(',') : raw;
+  return typeof value === 'string' && value.trim().toLowerCase() === 'gzip';
+}
 
 function mimeOf(headers = {}) {
   const raw = Array.isArray(headers['content-type']) ? headers['content-type'][0] : headers['content-type'];
@@ -268,30 +280,72 @@ export function createHttpProxy({ isApiPath, shouldCollectBody = null, onRespons
   }
 
   function proxyHttp(req, res) {
+    const localAuthMode = isLocalAuthEnabled();
+    let bearerToken = null;
+    if (localAuthMode) {
+      const owner = resolveLocalUpstreamBearer();
+      if (!owner?.ok || !owner.token) {
+        req.resume();
+        const body = JSON.stringify({ error: 'upstream_auth_unavailable' });
+        res.writeHead(503, {
+          'content-type': 'application/json; charset=utf-8',
+          'content-length': Buffer.byteLength(body),
+          'cache-control': 'no-store',
+          'referrer-policy': 'no-referrer',
+          'x-content-type-options': 'nosniff',
+        });
+        res.end(body);
+        return;
+      }
+      bearerToken = owner.token;
+    }
+
     // hop-by-hop 头只描述“客户端↔网关”这一跳，不能带到上游去
-    const headers = stripHopByHopHeaders(upstreamHeaders(req.headers));
+    const headers = stripHopByHopHeaders(
+      upstreamHeaders(
+        req.headers,
+        localAuthMode
+          ? { bearerToken, stripCookie: true, stripOrigin: true }
+          : undefined,
+      ),
+    );
+    const gunzipUpload =
+      req.method === 'POST' &&
+      isUploadBlobPath(req.url || '') &&
+      isGzipRequestEncoding(req.headers['content-encoding']);
+    if (gunzipUpload) {
+      // 网关替宿主解压：发给上游的是明文 JSON，清掉压缩头和压缩后长度，交由 chunked 传输。
+      dropHeader(headers, 'content-encoding');
+      dropHeader(headers, 'content-length');
+    }
 
     // 幂等收尾：客户端断开、上游断开、正常结束都走同一条路，
     // 否则客户端一走开，上游 socket 会一直挂到 idle timeout。
     let upstreamResRef = null;
     let gzipRef = null;
+    let reqGunzipRef = null;
+    let reqGuardRef = null;
     let settled = false;
     let upstreamReq = null;
     const teardown = () => {
       if (settled) return;
       settled = true;
-      // 先停压缩流再断上游：反过来的话 gzip 还会继续写已销毁的 res。
+      // 先停压缩/解压流再断上游：反过来的话流还会继续写已销毁的 socket/res。
+      if (reqGunzipRef) reqGunzipRef.destroy();
+      if (reqGuardRef) reqGuardRef.destroy();
       if (gzipRef) gzipRef.destroy();
       if (upstreamResRef) upstreamResRef.destroy();
       if (upstreamReq) upstreamReq.destroy();
     };
+
+    const upstreamPath = localAuthMode ? rewriteUpstreamApiPath(req.url || '') : req.url;
 
     upstreamReq = http.request(
       {
         host: UPSTREAM.host,
         port: UPSTREAM.port,
         method: req.method,
-        path: req.url,
+        path: upstreamPath,
         headers,
       },
       (upstreamRes) => {
@@ -308,6 +362,19 @@ export function createHttpProxy({ isApiPath, shouldCollectBody = null, onRespons
         });
 
         const st = upstreamRes.statusCode || 502;
+        if (localAuthMode && st === 401) {
+          upstreamRes.resume();
+          const body = JSON.stringify({ error: 'upstream_auth_failed' });
+          res.writeHead(502, {
+            'content-type': 'application/json; charset=utf-8',
+            'content-length': Buffer.byteLength(body),
+            'cache-control': 'no-store',
+            'referrer-policy': 'no-referrer',
+            'x-content-type-options': 'nosniff',
+          });
+          res.end(body);
+          return;
+        }
         // 工作区下载入口不能把 Cookie 带进任何 3xx：不复制 Location、不跟随、不请求目标。
         // 304 也按失败处理，避免客户端缓存/条件请求改变下载路径。
         if (isWorkspaceContentPath(req.url || '') && st >= 300 && st < 400) {
@@ -330,13 +397,19 @@ export function createHttpProxy({ isApiPath, shouldCollectBody = null, onRespons
         // 只有服务端明确成功的 logout 才立即撤销所有卡片短时令牌。
         if (isLogoutPath(req.url || '') && st >= 200 && st < 300) {
           revokeCardTokens();
+          // 卡片包托管令牌与它同一生命周期：登出必须一起作废
+          revokeCardPackageTokens();
         }
         const responseHeaders = stripHopByHopHeaders(hardenProxyResponseHeaders(req, upstreamRes.headers, st));
-        const setCookieKey = Object.keys(responseHeaders).find((key) => key.toLowerCase() === 'set-cookie');
-        if (setCookieKey) {
-          responseHeaders[setCookieKey] = secureSetCookieHeaders(responseHeaders[setCookieKey], {
-            secure: EXTERNAL_SCHEME === 'https',
-          });
+        if (localAuthMode) {
+          dropHeader(responseHeaders, 'set-cookie');
+        } else {
+          const setCookieKey = Object.keys(responseHeaders).find((key) => key.toLowerCase() === 'set-cookie');
+          if (setCookieKey) {
+            responseHeaders[setCookieKey] = secureSetCookieHeaders(responseHeaders[setCookieKey], {
+              secure: EXTERNAL_SCHEME === 'https',
+            });
+          }
         }
         if (res.destroyed || res.writableEnded) {
           teardown();
@@ -369,10 +442,13 @@ export function createHttpProxy({ isApiPath, shouldCollectBody = null, onRespons
         // 尾部快照：转给客户端的同时留一份明文原体（压缩前）。
         // 只给明确点名的路径留（shouldCollectBody 返回 true），而且是旁路——
         // 收集失败、超限、回调抛错都不影响已经写好头的响应。
+        // 判定的头用**上游原始头**而不是 responseHeaders：收集的是上游原体，
+        // 而 responseHeaders 里的 content-encoding 可能是网关自己刚加的 gzip
+        // （正文此时还是明文），拿它去判「上游压没压过」会得出相反的结论。
         if (typeof shouldCollectBody === 'function') {
           let collect = null;
           try {
-            if (shouldCollectBody(req, st, responseHeaders)) {
+            if (shouldCollectBody(req, st, upstreamRes.headers)) {
               collect = { chunks: [], bytes: 0, overflow: false };
             }
           } catch {
@@ -393,7 +469,7 @@ export function createHttpProxy({ isApiPath, shouldCollectBody = null, onRespons
             upstreamRes.on('end', () => {
               const body = collect.overflow ? null : Buffer.concat(collect.chunks);
               try {
-                onResponseBody?.(req, res, st, responseHeaders, body);
+                onResponseBody?.(req, res, st, upstreamRes.headers, body);
               } catch {
                 // 缓存层自己出错不能影响请求
               }
@@ -428,6 +504,7 @@ export function createHttpProxy({ isApiPath, shouldCollectBody = null, onRespons
     const idleMs = upstreamIdleTimeoutFor(req.url || '', {
       defaultMs: UPSTREAM_IDLE_MS,
       toolInvokeMs: CARD_HOST_TOOL_IDLE_MS,
+      uploadMs: UPLOAD_IDLE_MS,
     });
     upstreamReq.setTimeout(idleMs, () => {
       upstreamReq.destroy(new Error(`upstream idle > ${idleMs}ms`));
@@ -445,18 +522,56 @@ export function createHttpProxy({ isApiPath, shouldCollectBody = null, onRespons
         return;
       }
       // 交给 server.mjs 的请求日志：5xx 记录带 errorCode（ECONNREFUSED / ETIMEDOUT …）。
+      // 细节只走这条日志通道：err.message 里是 127.0.0.1:<上游端口> / errno，不能被回进响应体。
       res.gatewayError = err;
       res.writeHead(502, { 'content-type': 'application/json; charset=utf-8' });
-      res.end(
-        JSON.stringify({
-          error: 'upstream_unreachable',
-          detail: err.message,
-          hint: 'hana-server 没在跑？确认桌面端已启动，且端口与 HANA_UPSTREAM_PORT 一致。',
-        }),
-      );
+      res.end(JSON.stringify({ error: 'upstream_unreachable' }));
     });
 
-    req.pipe(upstreamReq);
+    if (!gunzipUpload) {
+      req.pipe(upstreamReq);
+      return;
+    }
+
+    const failUploadRequest = (status, code, err) => {
+      if (settled) return;
+      res.gatewayError = err;
+      teardown();
+      req.resume();
+      if (res.destroyed || res.writableEnded || res.headersSent) return;
+      const body = JSON.stringify({ error: code });
+      res.writeHead(status, {
+        'content-type': 'application/json; charset=utf-8',
+        'content-length': Buffer.byteLength(body),
+        connection: 'close',
+      });
+      res.end(body);
+    };
+
+    const reqGunzip = createGunzip();
+    let decodedBytes = 0;
+    const reqGuard = new Transform({
+      transform(chunk, _encoding, callback) {
+        decodedBytes += chunk.length;
+        if (decodedBytes > MAX_UPLOAD_GUNZIP_BYTES) {
+          callback(Object.assign(new Error('upload gunzip payload too large'), { statusCode: 413, code: 'payload_too_large' }));
+          return;
+        }
+        callback(null, chunk);
+      },
+    });
+    reqGunzipRef = reqGunzip;
+    reqGuardRef = reqGuard;
+
+    reqGunzip.on('error', (err) => {
+      failUploadRequest(400, 'invalid_compressed_body', err);
+    });
+    reqGuard.on('error', (err) => {
+      const status = err?.statusCode === 413 ? 413 : 400;
+      const code = err?.code || 'invalid_compressed_body';
+      failUploadRequest(status, code, err);
+    });
+    req.pipe(reqGunzip).pipe(reqGuard).pipe(upstreamReq);
   }
 
   return { proxyHttp };

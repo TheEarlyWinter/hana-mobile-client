@@ -1065,17 +1065,18 @@ await t('20. 同 frame 单副作用互斥锁：同一时刻只允许一个 invok
   assert.equal(resp1.ok, true);
 });
 
-await t('21. handleHostConfirmation 宿主第二道确认：匹配 pending invoke 并 POST /api/confirm', async () => {
+await t('21. handleHostConfirmation 宿主第二道确认：匹配 pending invoke 并 POST pending-decisions card_capability', async () => {
   const env = createMockHostEnvironment();
   let releaseInvokeApi;
   const invokeApiPromise = new Promise(resolve => { releaseInvokeApi = resolve; });
+  const claimedIds = [];
 
   env.apiHandler.mockResponse = async (path) => {
     if (path === '/api/card-host/tools/invoke') {
       await invokeApiPromise;
       return { ok: true, result: { invoked: 'final_tool_output' } };
     }
-    if (path.startsWith('/api/confirm/')) {
+    if (path.startsWith('/api/pending-decisions/card_capability/')) {
       return { ok: true };
     }
   };
@@ -1089,7 +1090,8 @@ await t('21. handleHostConfirmation 宿主第二道确认：匹配 pending invok
       return true;
     },
     getActiveContext: () => ({ sessionId: 'sess-1', sessionPath: '/path/sess-1', isVisible: true }),
-    getPrincipal: () => ({ scopes: ['chat', 'tools.run'] })
+    getPrincipal: () => ({ scopes: ['chat', 'tools.run'] }),
+    onClaimConfirmation: (confirmId) => claimedIds.push(confirmId)
   });
 
   const iframe = env.createMockIframe();
@@ -1134,9 +1136,10 @@ await t('21. handleHostConfirmation 宿主第二道确认：匹配 pending invok
   await bridge.handleHostConfirmation(hostEvent);
 
   assert.equal(confirmedTitles.length, 2, '第2道：host confirmation 必须独立弹出确认');
-  const confirmPost = env.apiCalls.find(c => c.path === '/api/confirm/conf_xyz_777');
-  assert.ok(confirmPost, '必须向 /api/confirm/conf_xyz_777 发送 POST');
-  assert.deepEqual(confirmPost.body, { action: 'confirmed' });
+  assert.deepEqual(claimedIds, ['conf_xyz_777'], '本地认领后必须回调 onClaimConfirmation');
+  const confirmPost = env.apiCalls.find(c => c.path === '/api/pending-decisions/card_capability/conf_xyz_777/answer');
+  assert.ok(confirmPost, '必须向 /api/pending-decisions/card_capability/conf_xyz_777/answer 发送 POST');
+  assert.deepEqual(confirmPost.body, { optionId: 'approve_once', surface: 'mobile' });
 
   // 释放 invoke API
   releaseInvokeApi();
@@ -1148,10 +1151,11 @@ await t('21. handleHostConfirmation 宿主第二道确认：匹配 pending invok
   assert.equal(invokeResp.result.invoked, 'final_tool_output');
 });
 
-await t('22. handleHostConfirmation 防御：用户拒绝时 POST rejected、跨会话忽略、防重复 confirmId、注销后不放行', async () => {
+await t('22. handleHostConfirmation 防御：用户拒绝时 POST deny、跨会话忽略、防重复 confirmId、注销后不放行', async () => {
   const env = createMockHostEnvironment();
   let userApprovedSecond = false;
   let triggerUnregisterDuringConfirm = false;
+  const claimedIds = [];
 
   let releaseInvokeApi22;
   const invokeApiPromise22 = new Promise(resolve => { releaseInvokeApi22 = resolve; });
@@ -1160,6 +1164,9 @@ await t('22. handleHostConfirmation 防御：用户拒绝时 POST rejected、跨
     if (path === '/api/card-host/tools/invoke') {
       await invokeApiPromise22;
       return { ok: true, result: { invoked: true } };
+    }
+    if (path.startsWith('/api/pending-decisions/card_capability/')) {
+      return { ok: true };
     }
   };
 
@@ -1176,7 +1183,8 @@ await t('22. handleHostConfirmation 防御：用户拒绝时 POST rejected、跨
       return true;
     },
     getActiveContext: () => ({ sessionId: 'sess-1', isVisible: true }),
-    getPrincipal: () => ({ scopes: ['chat', 'tools.run'] })
+    getPrincipal: () => ({ scopes: ['chat', 'tools.run'] }),
+    onClaimConfirmation: (confirmId) => claimedIds.push(confirmId)
   });
 
   const iframe = env.createMockIframe();
@@ -1209,8 +1217,9 @@ await t('22. handleHostConfirmation 防御：用户拒绝时 POST rejected、跨
   };
   await bridge.handleHostConfirmation(crossSessionEvent);
   assert.ok(!env.apiCalls.some(c => c.path.includes('conf_cross_1')), '跨会话事件不应触发任何 POST');
+  assert.equal(claimedIds.includes('conf_cross_1'), false, '跨会话未匹配时不得调用 onClaimConfirmation');
 
-  // 2. 用户第二道拒绝：发送 rejected
+  // 2. 用户第二道拒绝：发送 deny
   userApprovedSecond = false;
   const legitEvent = {
     type: 'content_block',
@@ -1223,13 +1232,13 @@ await t('22. handleHostConfirmation 防御：用户拒绝时 POST rejected、跨
     }
   };
   await bridge.handleHostConfirmation(legitEvent);
-  const rejectPost = env.apiCalls.find(c => c.path === '/api/confirm/conf_refused_1');
-  assert.ok(rejectPost, '拒绝时必须 POST rejected');
-  assert.deepEqual(rejectPost.body, { action: 'rejected' });
+  const rejectPost = env.apiCalls.find(c => c.path === '/api/pending-decisions/card_capability/conf_refused_1/answer');
+  assert.ok(rejectPost, '拒绝时必须 POST deny');
+  assert.deepEqual(rejectPost.body, { optionId: 'deny', surface: 'mobile' });
 
   // 3. 重复 confirmId 必须忽略
   await bridge.handleHostConfirmation(legitEvent);
-  const countRefused = env.apiCalls.filter(c => c.path === '/api/confirm/conf_refused_1').length;
+  const countRefused = env.apiCalls.filter(c => c.path === '/api/pending-decisions/card_capability/conf_refused_1/answer').length;
   assert.equal(countRefused, 1, '重复的 confirmId 绝不二次 POST');
 
   releaseInvokeApi22();
@@ -1440,7 +1449,7 @@ await t('26. 宿主确认 HTTP 200 ok:false 必须抛错；已完成的 pendingI
       await invokePromise;
       return { ok: true, result: { invoked: true } };
     }
-    if (path.startsWith('/api/confirm/')) {
+    if (path.startsWith('/api/pending-decisions/card_capability/')) {
       return { ok: false, error: 'host refused confirmation' };
     }
   };
@@ -1483,7 +1492,7 @@ await t('26. 宿主确认 HTTP 200 ok:false 必须抛错；已完成的 pendingI
   await new Promise(r => setTimeout(r, 30));
   // 已完成 invoke 后再来旧 confirmId，不得再次 POST confirmed
   await bridge.handleHostConfirmation({ ...hostEvent, block: { ...hostEvent.block, confirmId: 'conf_after_done' } });
-  assert.ok(!env.apiCalls.some(c => c.path === '/api/confirm/conf_after_done'), '已完成 invoke 不得被旧确认放行');
+  assert.ok(!env.apiCalls.some(c => c.path === '/api/pending-decisions/card_capability/conf_after_done/answer'), '已完成 invoke 不得被旧确认放行');
 });
 
 if (bad > 0) {

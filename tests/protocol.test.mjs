@@ -9,6 +9,7 @@ import {
   belongsToSession,
   parseSocketPayload,
   unwrapReplayEvent,
+  subagentBlocksFromToolEnd,
 } from '../web/protocol.js';
 
 const failures = [];
@@ -188,6 +189,146 @@ check('unwrapReplayEvent: 已有冲突标识时保留 event 原引用与字段',
   assert.equal(result.event, event);
   assert.equal(result.event.sessionId, 'inner');
   assert.equal(result.event.sessionPath, 'inner/path');
+});
+
+/* subagentBlocksFromToolEnd: subagent_reply / codemode / bridgedTool / error 回落。 */
+check('subagentBlocksFromToolEnd: 非 tool_end 或无 details / 无关工具返回空数组', () => {
+  assert.deepEqual(subagentBlocksFromToolEnd(null), []);
+  assert.deepEqual(subagentBlocksFromToolEnd([]), []);
+  assert.deepEqual(subagentBlocksFromToolEnd({ type: 'content_block', details: { taskId: 't0' } }), []);
+  assert.deepEqual(subagentBlocksFromToolEnd({ type: 'tool_end', name: 'subagent' }), []);
+  assert.deepEqual(subagentBlocksFromToolEnd({ type: 'tool_end', name: 'read', details: { path: 'a.js' } }), []);
+});
+
+check('subagentBlocksFromToolEnd: 抽取 subagent_reply 并归一化 childSession/title 字段', () => {
+  const blocks = subagentBlocksFromToolEnd({
+    type: 'tool_end',
+    toolName: 'subagent_reply',
+    details: {
+      taskId: 'task-reply-1',
+      task: '跟进后续检查',
+      taskTitle: '复查状态',
+      requestedAgentId: 'agent-req',
+      requestedAgentNameSnapshot: '日下晴',
+      executorAgentId: 'agent-exec',
+      executorAgentNameSnapshot: '小晴',
+      childSessionId: 'child-sess-1',
+      childSessionPath: 'agents/sub/session.jsonl',
+      title: '复查实例',
+      model: 'gpt-5',
+      executorModel: 'gpt-5-mini',
+      threadId: 'thread-7',
+      threadKind: 'fork',
+    },
+  });
+  assert.deepEqual(blocks, [{
+    type: 'subagent',
+    taskId: 'task-reply-1',
+    task: '跟进后续检查',
+    taskTitle: '复查状态',
+    agentId: 'agent-exec',
+    agentName: '小晴',
+    requestedAgentId: 'agent-req',
+    requestedAgentName: '日下晴',
+    executorAgentId: 'agent-exec',
+    executorAgentNameSnapshot: '小晴',
+    sessionId: 'child-sess-1',
+    streamKey: 'agents/sub/session.jsonl',
+    streamStatus: 'running',
+    summary: null,
+    label: '复查实例',
+    model: 'gpt-5',
+    executorModel: 'gpt-5-mini',
+    threadId: 'thread-7',
+    threadKind: 'fork',
+  }]);
+});
+
+check('subagentBlocksFromToolEnd: tool_result + bridgedTool + 失败回落与缺 taskId 跳过', () => {
+  assert.deepEqual(subagentBlocksFromToolEnd({
+    type: 'tool_result',
+    name: 'subagent',
+    details: { streamKey: 'only-key' },
+  }), []);
+
+  const blocks = subagentBlocksFromToolEnd({
+    type: 'tool_result',
+    name: 'mcp_bridge',
+    success: false,
+    error: 'worker crashed',
+    result: {
+      details: {
+        bridgedTool: { name: 'subagent_reply' },
+        taskId: 'task-bridged-1',
+        agentId: 'agent-a',
+        agentName: 'WorkerA',
+        sessionId: 'sess-b',
+        sessionPath: 'sessions/b.jsonl',
+        reuseInstance: 'reuse-1',
+      },
+    },
+  });
+  assert.equal(blocks.length, 1);
+  assert.equal(blocks[0].taskId, 'task-bridged-1');
+  assert.equal(blocks[0].streamStatus, 'failed');
+  assert.equal(blocks[0].summary, 'worker crashed');
+  assert.equal(blocks[0].error, 'worker crashed');
+  assert.equal(blocks[0].streamKey, 'sessions/b.jsonl');
+  assert.equal(blocks[0].label, 'reuse-1');
+});
+
+check('subagentBlocksFromToolEnd: codemode.nestedCalls 提取 subagent/subagent_reply 且跳过 cancelled', () => {
+  const blocks = subagentBlocksFromToolEnd({
+    type: 'tool_end',
+    name: 'codemode',
+    details: {
+      codemode: {
+        nestedCalls: [
+          {
+            toolName: 'read',
+            status: 'done',
+            details: { taskId: 'not-a-subagent' },
+          },
+          {
+            toolName: 'subagent',
+            status: 'cancelled',
+            details: { taskId: 'task-cancelled', agentName: 'Ghost' },
+          },
+          {
+            toolName: 'subagent',
+            status: 'done',
+            details: {
+              taskId: 'task-nested-1',
+              agentName: 'Worker1',
+              sessionId: 's-1',
+              streamKey: 'k-1',
+              streamStatus: 'running',
+            },
+          },
+          {
+            name: 'subagent_reply',
+            status: 'failed',
+            details: {
+              taskId: 'task-nested-2',
+              agentName: 'Worker2',
+              sessionPath: 'p-2',
+            },
+          },
+          {
+            toolName: 'subagent',
+            status: 'done',
+            details: { agentName: 'MissingTaskId' },
+          },
+        ],
+      },
+    },
+  });
+  assert.equal(blocks.length, 2);
+  assert.equal(blocks[0].taskId, 'task-nested-1');
+  assert.equal(blocks[0].streamStatus, 'running');
+  assert.equal(blocks[1].taskId, 'task-nested-2');
+  assert.equal(blocks[1].streamStatus, 'failed');
+  assert.equal(blocks[1].streamKey, 'p-2');
 });
 
 if (failures.length) {

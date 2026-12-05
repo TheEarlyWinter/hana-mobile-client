@@ -31,6 +31,31 @@ function serverEntry({ id, sourceEntryId, actor = 'agent', occurredAt, item, cli
   return entry;
 }
 
+/**
+ * 通话回执条目（1.6.20-beta）：actor 固定 system，item.kind 固定 call。
+ * 默认是「摘要还在整理」的状态，方便测 pending → ready 的原地刷新。
+ */
+function callEntry({
+  id = 'e-call',
+  sourceEntryId = 's-call',
+  callId = 'call_1',
+  cards = [],
+  summaryStatus = 'pending',
+  shortSummary,
+  occurredAt,
+} = {}) {
+  const item = {
+    kind: 'call',
+    callId,
+    durationMs: 61000,
+    turns: [{ role: 'user', text: '你好' }],
+    cards,
+    summaryStatus,
+  };
+  if (shortSummary) item.shortSummary = shortSummary;
+  return serverEntry({ id, sourceEntryId, actor: 'system', occurredAt, item });
+}
+
 function createClock() {
   let seq = 0;
   const timers = new Map();
@@ -69,6 +94,8 @@ function createFakeClient({ agentId = 'agent-1', summary, page } = {}) {
     agentChanges: [],
     onSend: null,
     onMarkRead: null,
+    saveCallCardCalls: [],
+    onSaveCallCard: null,
     getAgentId() {
       return client.agentId;
     },
@@ -97,6 +124,11 @@ function createFakeClient({ agentId = 'agent-1', summary, page } = {}) {
       client.readCalls.push(entryId);
       if (typeof client.onMarkRead === 'function') return client.onMarkRead(entryId, client);
       return { ok: true, reset: false };
+    },
+    async saveCallCard(input) {
+      client.saveCallCardCalls.push(input);
+      if (typeof client.onSaveCallCard === 'function') return client.onSaveCallCard(input, client);
+      return { ok: true, entryId: 'e-call', cardId: input.cardId, entries: [] };
     },
   };
   return client;
@@ -1205,6 +1237,159 @@ await t('回执不带 clientMessageId 时，本地乐观条目也不能和服务
   assert.equal(snap.entries.length, 1, '同一条消息只能留一份，不能乐观条目 + 服务端条目各一条');
   assert.equal(snap.entries[0].id, 'srv-9', '留下的应该是服务端那份');
   assert.equal(snap.entries[0].local, undefined, '不应残留本地乐观标记');
+});
+
+/* ---- 通话回执：推送刷新与保存卡片 ---- */
+
+await t('casual_entry 推送同 sourceEntryId：通话摘要 pending → ready 原地刷新，无重复', async () => {
+  const clock = createClock();
+  const pending = callEntry({ id: 'e-call', sourceEntryId: 's-call', summaryStatus: 'pending' });
+  const client = createFakeClient({
+    summary: { preview: null, unread: 0 },
+    page: { entries: [pending], hasMore: false, typing: false },
+  });
+  const { store } = createStore(client, clock);
+  await store.open();
+
+  const ready = callEntry({
+    id: 'e-call',
+    sourceEntryId: 's-call',
+    summaryStatus: 'ready',
+    shortSummary: '聊了三分钟',
+  });
+  assert.equal(store.applyEvent({ type: 'casual_entry', agentId: 'agent-1', entry: ready }), true);
+
+  const entries = store.getState().entries;
+  assert.equal(entries.length, 1, '同 sourceEntryId 必须原地覆盖，不能追加第二条');
+  assert.equal(entries[0].item.summaryStatus, 'ready');
+  assert.equal(entries[0].item.shortSummary, '聊了三分钟');
+
+  // 同一个对象再来一次：没有变化，不重复 emit
+  assert.equal(store.applyEvent({ type: 'casual_entry', agentId: 'agent-1', entry: ready }), false);
+});
+
+await t('ingestEntries 把外部条目并入列表：去重、排序、旧条目不变', async () => {
+  const clock = createClock();
+  const client = createFakeClient({ summary: { preview: null, unread: 0 }, page: page1 });
+  const { store } = createStore(client, clock);
+  await store.open();
+
+  const added = serverEntry({ id: 'e3', sourceEntryId: 's3', occurredAt: '2026-11-04T03:00:00.000Z' });
+  assert.equal(store.ingestEntries([added]), true);
+  assert.deepEqual(store.getState().entries.map((entry) => entry.id), ['e1', 'e2', 'e3']);
+
+  assert.equal(store.ingestEntries([added]), false, '同一条再来一次不算变化');
+  assert.equal(store.ingestEntries([]), false);
+  assert.equal(store.ingestEntries(null), false);
+});
+
+await t('markCallCardSaved 只翻目标卡片，旧快照不被就地改动', async () => {
+  const clock = createClock();
+  const original = callEntry({
+    cards: [
+      { cardId: 'c1', title: '一' },
+      { cardId: 'c2', title: '二' },
+    ],
+    summaryStatus: 'ready',
+  });
+  const client = createFakeClient({
+    summary: { preview: null, unread: 0 },
+    page: { entries: [original], hasMore: false, typing: false },
+  });
+  const { store } = createStore(client, clock);
+  await store.open();
+
+  const before = store.getState().entries[0];
+  assert.equal(store.markCallCardSaved('call_1', 'c1'), true);
+  const after = store.getState().entries[0];
+
+  assert.notEqual(after, before, '必须换新对象，旧快照不变');
+  assert.equal(before.item.cards[0].savedToChat, undefined, '旧条目不得被就地改动');
+  assert.equal(after.item.cards[0].savedToChat, true);
+  assert.equal(after.item.cards[1].savedToChat, undefined);
+  assert.equal(store.markCallCardSaved('call_1', 'c1'), false, '已经保存过不算变化');
+  assert.equal(store.markCallCardSaved('call_x', 'c1'), false);
+  assert.equal(store.markCallCardSaved('', 'c1'), false);
+});
+
+await t('saveCallCard：并入回执条目、翻已保存；失败与换 Agent 迟到结果处理正确', async () => {
+  const clock = createClock();
+  const original = callEntry({ cards: [{ cardId: 'c1', title: '一' }] });
+  const client = createFakeClient({
+    summary: { preview: null, unread: 0 },
+    page: { entries: [original], hasMore: false, typing: false },
+  });
+  const { store } = createStore(client, clock);
+  await store.open();
+
+  const savedEcho = callEntry({
+    id: 'e-call',
+    sourceEntryId: 's-call',
+    cards: [{ cardId: 'c1', title: '一', savedToChat: true }],
+    summaryStatus: 'ready',
+  });
+  const freshCard = serverEntry({
+    id: 'e-new',
+    sourceEntryId: 's-new',
+    actor: 'agent',
+    item: { kind: 'card', cardId: 'c1', title: '已存卡片' },
+    occurredAt: '2026-11-04T05:00:00.000Z',
+  });
+  client.onSaveCallCard = async (input) => ({
+    ok: true,
+    entryId: 'e-call',
+    cardId: input.cardId,
+    entries: [savedEcho, freshCard],
+  });
+
+  const result = await store.saveCallCard({ callId: 'call_1', cardId: 'c1' });
+  assert.equal(result.ok, true);
+  assert.equal(client.saveCallCardCalls.length, 1);
+  assert.deepEqual(client.saveCallCardCalls[0], { callId: 'call_1', cardId: 'c1' });
+
+  const ids = store.getState().entries.map((entry) => entry.id);
+  assert.ok(ids.includes('e-new'), '回执里的新条目必须立即并入');
+  const callAfter = store.getState().entries.find((entry) => entry.id === 'e-call');
+  assert.equal(callAfter.item.cards[0].savedToChat, true, '卡片要立刻翻成已保存');
+  assert.equal(callAfter.item.summaryStatus, 'ready', '同 sourceEntryId 用回执版本覆盖');
+
+  // callEntryId 透传给 client
+  await store.saveCallCard({ callId: 'call_1', cardId: 'c1', callEntryId: 'entry-1' });
+  assert.deepEqual(client.saveCallCardCalls[1], { callId: 'call_1', cardId: 'c1', callEntryId: 'entry-1' });
+
+  // 失败：返回 error，不改状态
+  const snapshotBefore = store.getState().entries.map((entry) => entry.id);
+  client.onSaveCallCard = async () => {
+    throw new Error('网络不通');
+  };
+  const failed = await store.saveCallCard({ callId: 'call_1', cardId: 'c2' });
+  assert.equal(failed.ok, false);
+  assert.match(String(failed.error?.message || failed.error), /网络不通/);
+  assert.deepEqual(store.getState().entries.map((entry) => entry.id), snapshotBefore);
+
+  // 换 Agent 后结果迟到：丢弃，不污染新会话
+  const pendingSave = deferred();
+  client.onSaveCallCard = () => pendingSave.promise;
+  const inFlight = store.saveCallCard({ callId: 'call_1', cardId: 'c3' });
+  client.page = { entries: [], hasMore: false, typing: false };
+  await store.setAgentId('agent-2');
+  pendingSave.resolve({ ok: true, entryId: 'e-call', cardId: 'c3', entries: [savedEcho] });
+
+  assert.deepEqual(await inFlight, { ok: false, stale: true });
+  assert.equal(store.getState().agentId, 'agent-2');
+  assert.equal(store.getState().entries.length, 0, '旧会话的回执不得污染新 agent');
+});
+
+await t('client 没有 saveCallCard（旧 mock / 旧版本）时返回可读错误，不乱发请求', async () => {
+  const clock = createClock();
+  const client = createFakeClient({ summary: { preview: null, unread: 0 }, page: page1 });
+  const { store } = createStore(client, clock);
+  await store.open();
+
+  delete client.saveCallCard;
+  const result = await store.saveCallCard({ callId: 'call_1', cardId: 'c1' });
+  assert.equal(result.ok, false);
+  assert.match(String(result.error?.message || result.error), /不支持/);
 });
 
 console.log(bad === 0 ? '\nALL PASS' : `\n${bad} FAILED`);

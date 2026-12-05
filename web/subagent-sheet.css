@@ -113,7 +113,7 @@
   height: 34px;
   overflow: hidden;
   border-radius: 50%;
-  background: rgba(83, 125, 150, 0.12);
+  background: rgba(var(--accent-rgb), 0.12);
   color: var(--accent, #537D96);
   font-family: var(--font-serif, Georgia, serif);
   font-size: 15px;
@@ -311,7 +311,7 @@
      内容不满时 flex 本来就会把剩余高度给它，不存在「白抹 22vh」的问题。 */
   min-height: 22vh;
   padding: var(--space-10, 10px) var(--space-16, 16px)
-           calc(var(--space-24, 24px) + env(safe-area-inset-bottom, 0px));
+           calc(var(--space-24, 24px) + var(--safe-bottom, 0px));
   overflow-y: auto;
   overscroll-behavior: contain;
   -webkit-overflow-scrolling: touch;

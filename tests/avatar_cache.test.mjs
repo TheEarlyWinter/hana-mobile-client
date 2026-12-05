@@ -20,6 +20,9 @@
  * 6. `/api/avatar/user` 按账号隔离：不同 Cookie 不会拿到彼此的头像。
  * 7. 同 id 旧文件清理（最多留 2 份）、内容未变不重编码、缓存文件被手工删掉后自动重建、
  *    缓存目录不可写时仍然照常出图（只是不缓存）。
+ * 8. `scaledAvatar`（供 avatar-pack 复用的进程内入口）：原图量级 PNG → 十几 KB WebP、
+ *    与 handle 发出去的字节同一份、二次调用不回源、user 按账号隔离、失败一律回 null 不抛、
+ *    不自己鉴权。
  */
 
 import assert from 'node:assert/strict';
@@ -101,6 +104,14 @@ const PNG_C = await makePng(5551212);
 /** 与模块内部同口径：文件名里的原图内容哈希（sha256 前 16 位 hex）。 */
 function hash16(bytes) {
   return createHash('sha256').update(bytes).digest('hex').slice(0, 16);
+}
+
+/**
+ * 当前命名：`<owner>-<编码变体>-<原图哈希>.webp`。
+ * 变体键由 maxPx/quality 派生，测试不写死它，只钉「它存在且是 8 位 hex」。
+ */
+function cacheFileName(id, raw) {
+  return new RegExp(`^${id}-[0-9a-f]{8}-${hash16(raw)}\\.webp$`);
 }
 
 function makeReq({ method = 'GET', url = '/api/agents/hanako/avatar', headers = {} } = {}) {
@@ -238,7 +249,7 @@ await t('DEFAULT_AVATAR_CACHE_DIR 指向 gateway/cache/avatars', () => {
 /* 2. 首次请求：回源 → 缩放 → 写盘 → 回 WebP                            */
 /* ------------------------------------------------------------------ */
 
-await t('首次请求：回源一次，回 200 image/webp，按 <id>-<原图哈希>.webp 落盘', async () => {
+await t('首次请求：回源一次，回 200 image/webp，按 <owner>-<编码变体>-<原图哈希>.webp 落盘', async () => {
   const dir = await caseDir();
   const { cache, calls } = makeCache({ dir, fetchUpstream: async () => ({ ok: true, bytes: PNG_A }) });
   const { res, state } = makeRes();
@@ -260,7 +271,8 @@ await t('首次请求：回源一次，回 200 image/webp，按 <id>-<原图哈�
   assert.equal(state.body.subarray(8, 12).toString('latin1'), 'WEBP');
 
   const files = await listCacheFiles(dir);
-  assert.deepEqual(files, [`hanako-${hash16(PNG_A)}.webp`], '文件名 = <id>-<原图 sha256 前 16 位>.webp');
+  assert.equal(files.length, 1, `只该有一份缓存文件，实际：${files.join(', ')}`);
+  assert.match(files[0], cacheFileName('hanako', PNG_A), '文件名 = <owner>-<编码变体>-<原图 sha256 前 16 位>.webp');
   const onDisk = await fsp.readFile(path.join(dir, files[0]));
   assert.deepEqual(onDisk, state.body, '磁盘上的字节必须就是发出去的那份');
   // etag 是产物内容的哈希，和文件名里的原图哈希不同（换缩放参数时才能正确失效）
@@ -319,7 +331,9 @@ await t('二次请求命中缓存：不再调用 fetchUpstream，字节与 etag 
   assert.equal(second.state.status, 200);
   assert.deepEqual(second.state.body, first.state.body);
   assert.equal(second.state.headers.etag, first.state.headers.etag);
-  assert.deepEqual(await listCacheFiles(dir), [`hanako-${hash16(PNG_A)}.webp`], '命中不该多写文件');
+  const files = await listCacheFiles(dir);
+  assert.equal(files.length, 1, `命中不该多写文件，实际：${files.join(', ')}`);
+  assert.match(files[0], cacheFileName('hanako', PNG_A));
 });
 
 await t('If-None-Match 命中 → 304 且不带 body（弱/强/列表/* 都认）', async () => {
@@ -582,9 +596,9 @@ await t('同 id 换图：最多留 2 份文件，且发的是最新的那张', a
     files.length <= AVATAR_CACHE_FILES_PER_ID,
     `同 id 最多留 ${AVATAR_CACHE_FILES_PER_ID} 份，实际 ${files.length}：${files.join(', ')}`,
   );
-  assert.ok(files.includes(`hanako-${hash16(PNG_C)}.webp`), '最新的那份必须还在');
+  assert.ok(files.some((name) => cacheFileName('hanako', PNG_C).test(name)), '最新的那份必须还在');
   // 发的确实是 C 的产物（不是第一次的 A）
-  const fresh = await fsp.readFile(path.join(dir, `hanako-${hash16(PNG_C)}.webp`));
+  const fresh = await fsp.readFile(path.join(dir, files.find((name) => cacheFileName('hanako', PNG_C).test(name))));
   assert.deepEqual(third.state.body, fresh);
 });
 
@@ -601,7 +615,9 @@ await t('revalidateMs: 0 + 内容没变：再回源但不重编码，只留一�
   await cache.handle(makeReq(), second.res);
 
   assert.equal(calls.count, 2, '索引过期后要回源比一次内容哈希');
-  assert.deepEqual(await listCacheFiles(dir), [`hanako-${hash16(PNG_A)}.webp`], '同内容不该写第二份');
+  const files = await listCacheFiles(dir);
+  assert.equal(files.length, 1, `同内容不该写第二份，实际：${files.join(', ')}`);
+  assert.match(files[0], cacheFileName('hanako', PNG_A));
   assert.deepEqual(second.state.body, first.state.body);
   assert.equal(second.state.headers.etag, first.state.headers.etag);
 });
@@ -610,14 +626,18 @@ await t('缓存文件被手工删掉：索引失效，重新回源并重建', as
   const dir = await caseDir();
   const { cache, calls } = makeCache({ dir, fetchUpstream: async () => ({ ok: true, bytes: PNG_A }) });
   await cache.handle(makeReq(), makeRes().res);
-  await fsp.rm(path.join(dir, `hanako-${hash16(PNG_A)}.webp`));
+  const before = await listCacheFiles(dir);
+  assert.equal(before.length, 1);
+  await fsp.rm(path.join(dir, before[0]));
 
   const again = makeRes();
   const handled = await cache.handle(makeReq(), again.res);
   assert.equal(handled, true);
   assert.equal(again.state.status, 200);
   assert.equal(calls.count, 2, '文件不在就只能重来一遍');
-  assert.deepEqual(await listCacheFiles(dir), [`hanako-${hash16(PNG_A)}.webp`]);
+  const after = await listCacheFiles(dir);
+  assert.equal(after.length, 1);
+  assert.match(after[0], cacheFileName('hanako', PNG_A));
 });
 
 await t('同一 id 的并发首次请求只回源一次（in-flight 合并）', async () => {
@@ -649,8 +669,165 @@ await t('同一 id 的并发首次请求只回源一次（in-flight 合并）', 
   assert.deepEqual(one.state.body, two.state.body);
 });
 
+await t('缓存文件被写坏（0 字节 / 不是 WebP）：当未命中并重建，不把坏图发出去', async () => {
+  const dir = await caseDir();
+  const { cache, calls } = makeCache({ dir, fetchUpstream: async () => ({ ok: true, bytes: PNG_A }) });
+  await cache.handle(makeReq(), makeRes().res);
+  const [name] = await listCacheFiles(dir);
+  assert.match(name, cacheFileName('hanako', PNG_A));
+
+  // 模拟历史上「直写回落 / 写盘中断」留下的半截文件：同路径 + 内容不是 WebP
+  const corrupt = path.join(dir, name);
+  await fsp.writeFile(corrupt, Buffer.alloc(37, 0x41));
+  const rebuilt = makeRes();
+  const handled = await cache.handle(makeReq(), rebuilt.res);
+
+  assert.equal(handled, true, '读缓存要校验容器头：坏文件当未命中并重建');
+  assert.equal(rebuilt.state.status, 200);
+  assert.equal(rebuilt.state.body.subarray(0, 4).toString('latin1'), 'RIFF');
+  assert.equal(calls.count, 2, '坏文件必须回源重编码一次');
+  assert.deepEqual(await fsp.readFile(corrupt), rebuilt.state.body, '同名文件被重写成合法 WebP');
+});
+
+await t('缩放参数变了就换文件：新变体不复用旧参数的产物', async () => {
+  const dir = await caseDir();
+  const def = makeCache({ dir, fetchUpstream: async () => ({ ok: true, bytes: PNG_A }) });
+  const small = makeCache({
+    dir,
+    maxPx: 128,
+    quality: 50,
+    fetchUpstream: async () => ({ ok: true, bytes: PNG_A }),
+  });
+
+  const big = makeRes();
+  await def.cache.handle(makeReq(), big.res);
+  const tiny = makeRes();
+  await small.cache.handle(makeReq(), tiny.res);
+
+  assert.equal((await sharp(big.state.body).metadata()).width, 256);
+  assert.equal(
+    (await sharp(tiny.state.body).metadata()).width,
+    128,
+    '换了 maxPx 必须重新编码，不能命中旧参数的文件',
+  );
+  const files = await listCacheFiles(dir);
+  assert.equal(files.length, 2, `两个变体各自一份，实际：${files.join(', ')}`);
+});
+
+await t('进程留下的 .tmp 残骸会被清掉，正在写的临时文件不动', async () => {
+  const dir = await caseDir();
+  const { cache } = makeCache({ dir, fetchUpstream: async () => ({ ok: true, bytes: PNG_A }) });
+  const stale = path.join(dir, 'hanako-01234567-89abcdef01234567.webp.999.deadbeef.tmp');
+  const inflight = path.join(dir, 'hanako-89abcdef-0123456789abcdef.webp.999.cafebabe.tmp');
+  await fsp.writeFile(stale, 'partial');
+  await fsp.writeFile(inflight, 'in-flight');
+  const old = new Date(Date.now() - 2 * 60 * 60 * 1000);
+  await fsp.utimes(stale, old, old);
+
+  await cache.handle(makeReq(), makeRes().res); // 首次写盘时清扫
+
+  await assert.rejects(fsp.stat(stale), '两小时前的 .tmp 必须被清掉');
+  await assert.doesNotReject(fsp.stat(inflight), '正在写的 .tmp 不能删');
+});
+
 await t('createAvatarCache 必须注入 fetchUpstream', () => {
   assert.throws(() => createAvatarCache({}), /fetchUpstream/);
+});
+
+/* ------------------------------------------------------------------ */
+/* 8. scaledAvatar：供 avatar-pack 复用缩好的字节（不写响应）           */
+/* ------------------------------------------------------------------ */
+
+await t('scaledAvatar：1.4~2.3MB 的原图 → 十几 KB 的 WebP，不写任何响应', async () => {
+  const dir = await caseDir();
+  const { cache, calls } = makeCache({ dir, fetchUpstream: async () => ({ ok: true, bytes: PNG_A }) });
+
+  const got = await cache.scaledAvatar('hanako', { cookie: 'sid=A', userAgent: 'hana-test/1' });
+  assert.ok(got, '正常图必须能拿到缩放产物');
+  assert.equal(got.mime, 'image/webp');
+  assert.ok(Buffer.isBuffer(got.bytes));
+  assert.equal(got.bytes.subarray(0, 4).toString('latin1'), 'RIFF');
+  assert.equal(got.bytes.subarray(8, 12).toString('latin1'), 'WEBP');
+  assert.equal(calls.count, 1, '未命中就该回源一次');
+
+  // 这是这条链存在的理由：聚合端点的 128KB 单张上限必须真的过得去
+  assert.ok(PNG_A.length > 1024 * 1024, `夹具要够大（现网量级），实际 ${PNG_A.length} B`);
+  assert.ok(got.bytes.length < 128 * 1024, `缩放产物 ${got.bytes.length} B 必须远低于 128KB 单张上限`);
+  console.log(
+    `      scaledAvatar：原图 ${PNG_A.length} B → WebP ${got.bytes.length} B（${(PNG_A.length / got.bytes.length).toFixed(1)}× 更小）`,
+  );
+
+  // 与 handle() 发出去的是同一份字节：两条路不能分叉
+  const posted = makeRes();
+  await cache.handle(makeReq(), posted.res);
+  assert.deepEqual(got.bytes, posted.state.body, 'scaledAvatar 必须复用同一个缓存产物');
+
+  // 二次调用命中磁盘：不再回源
+  const again = await cache.scaledAvatar('hanako', { cookie: 'sid=A' });
+  assert.deepEqual(again.bytes, got.bytes);
+  assert.equal(calls.count, 1, '命中磁盘后不能再回源');
+});
+
+await t('scaledAvatar：user 按账号区分，agent 与 Cookie 无关', async () => {
+  const dir = await caseDir();
+  let body = PNG_A;
+  const { cache, calls } = makeCache({ dir, fetchUpstream: async () => ({ ok: true, bytes: body }) });
+
+  const a = await cache.scaledAvatar('user', { cookie: 'sid=A' });
+  body = PNG_B;
+  const b = await cache.scaledAvatar('user', { cookie: 'sid=B' });
+  assert.equal(calls.count, 2, '用户头像按账号变，换 Cookie 必须重新回源');
+  assert.notDeepEqual(a.bytes, b.bytes, 'B 不能拿到 A 的头像');
+
+  // agent 头像是全局内容：换账号也用同一份
+  await cache.scaledAvatar('hanako', { cookie: 'sid=A' });
+  await cache.scaledAvatar('hanako', { cookie: 'sid=B' });
+  assert.equal(calls.count, 3, 'agent 头像不该因为换账号重新回源');
+});
+
+await t('scaledAvatar：任何失败都回 null（不抛）——上游失败 / 坏图 / 空 id', async () => {
+  const dir = await caseDir();
+  const failCases = [
+    ['上游 404', async () => ({ ok: false, status: 404 })],
+    ['上游抛错', async () => {
+      throw new Error('ECONNREFUSED');
+    }],
+    ['bytes 不是 Buffer', async () => ({ ok: true, bytes: 'nope' })],
+  ];
+  for (const [label, fetchImpl] of failCases) {
+    const { cache } = makeCache({ dir, fetchUpstream: fetchImpl });
+    assert.equal(
+      await cache.scaledAvatar('hanako', { cookie: 'sid=A' }),
+      null,
+      `${label}：拿不到就得回 null，让聚合端点自己决定降级`,
+    );
+  }
+
+  const garbage = Buffer.from('definitely not an image'.repeat(50), 'utf8');
+  const { cache: badImage } = makeCache({ dir, fetchUpstream: async () => ({ ok: true, bytes: garbage }) });
+  assert.equal(await badImage.scaledAvatar('hanako', { cookie: 'sid=A' }), null, '缩放失败的图不能当产物发出去');
+
+  const { cache } = makeCache({ dir, fetchUpstream: async () => ({ ok: true, bytes: PNG_A }) });
+  for (const id of ['', null, undefined, 42]) {
+    assert.equal(await cache.scaledAvatar(id, {}), null, `非法 id ${JSON.stringify(id)} 不能回字节`);
+  }
+});
+
+await t('scaledAvatar：不自己鉴权（鉴权在 handle 那一层，由聚合端点先做过）', async () => {
+  const dir = await caseDir();
+  let authCalls = 0;
+  const cache = createAvatarCache({
+    cacheDir: dir,
+    checkAuth: async () => {
+      authCalls += 1;
+      return { ok: false, status: 401 };
+    },
+    fetchUpstream: async () => ({ ok: true, bytes: PNG_A }),
+  });
+
+  const got = await cache.scaledAvatar('hanako', { cookie: 'sid=A' });
+  assert.ok(got, '进程内调用不做第二遍鉴权，直接给字节');
+  assert.equal(authCalls, 0, 'scaledAvatar 不该问一次登录态（调用方已经验过）');
 });
 
 /* ------------------------------------------------------------------ */

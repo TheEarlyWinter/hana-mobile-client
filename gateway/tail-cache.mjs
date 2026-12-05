@@ -28,10 +28,13 @@
  *      删起，`get` 与 `set` 都算访问（Map 的插入顺序就是新旧顺序，命中时删了再塞回尾）。
  *      `hits` / `staleHits` 只在命中时加，miss 单独计。
  *   6. `beginRefresh` 用 Set 记「正在刷新」的 key，同一 key 已在刷返回 false；`endRefresh`
- *      清掉；`invalidate` 同时清刷新标记——不然一个被作废的 key 会永远停在「正在刷新」，
- *      后台刷新永远起不来。
+ *      清掉；`invalidate` / `invalidateSession` 同时清刷新标记——不然一个被作废的 key 会
+ *      永远停在「正在刷新」，后台刷新永远起不来。
  *   7. 不存 header 全集，只存可选 `etag`：调用方以后要用它和上游对账（304 短路），
  *      存整个 header 表等于把上游的偶发头、过期日期一起冻在这儿。
+ *   8. 额外抄一份会话坐标（`sessionId` / `path`）进 entry：`invalidate(key)` 要求调用方手里
+ *      已经有 key，而 ws 层只有坐标、没有 Cookie 哈希和 limit。坐标只用于 `invalidateSession`
+ *      的反查，不参与新鲜度、淘汰或回包，也不出现在任何响应里。
  *
  * 调用方（接线侧）必须知道的边界：
  *   - `get` 返回的 `entry` 是**冻结的只读快照**。`set` 从不改写已有的 entry 对象，只把
@@ -40,8 +43,16 @@
  *     Buffer，属于只读约定：调用方要改就自己 copy。
  *   - 这里不判断 body 是不是合法 JSON、是不是 200：那是接线侧的事。只有确实要缓存的
  *     成功响应才该调 `set`；错误体、登录页 HTML、304 空体都不该进来。
- *   - 会话来了新消息、被删除、切了分支时，接线侧必须自己 `invalidate(key)`：网关没有
- *     上游推送，这里无从知道内容已经变了。
+ *   - 会话来了新消息、被删除、切了分支时，接线侧必须自己作废：网关没有上游推送，这里
+ *     无从知道内容已经变了。作废有两条路：
+ *       · `invalidate(key)`：手里已经有 key 的调用方（后台刷新之后就还握着 key）；
+ *       · `invalidateSession({ sessionId, path })`：只有会话坐标的调用方。ws 帧里就这两个
+ *         字段，没有 Cookie 哈希也没有 limit，key 是 sha256 反推不出来，所以 `set` 时把坐标
+ *         抄进 entry、作废时按坐标扫表（条目上限 64，一次线性扫描就够）。
+ *     **现状**：`websocket-proxy.mjs` 的帧嗅探看到「这个会话有新轮次」的帧就回调
+ *     `tail-serve.mjs` 的 `invalidateSession`（接线在 `server.mjs` 的 `onSessionActivity`）；
+ *     前端带 `_nc` 的那次请求照旧旁路（它本来就要走上游）。`lastWriteAt()` 仍留给外层
+ *     做条件失效，是拿不到会话坐标时的兜底（详见 createTailCache 里那段注释）。
  *   - 判定函数两处都能拿到：模块级 `isTailRequest` / `parseTailRequest`，以及实例上的
  *     `cache.isTailRequest` / `cache.parseTailRequest`（接线层手里往往只有实例）。
  *     是同一对函数，不另存状态，因此无论从哪边问，答案必然一致。
@@ -93,6 +104,22 @@ function valuesOf(query, name) {
 /** 重复参数值不一致：谁在前谁生效取决于上游实现，这种请求不该被缓存。 */
 function isAmbiguous(values) {
   return values.length > 1 && new Set(values).size > 1;
+}
+
+/**
+ * 会话坐标里的 path 归一。
+ *
+ * 同一个 transcript 在两种来源里写法可能不同：HTTP query 里是页面传来的 `sessionPath`，
+ * ws 帧里是宿主自己拼的 `sessionPath`，Windows 上难免一个用 `\`、一个用 `/`，大小写也
+ * 未必一致。作废宁可比多不可比漏（漏 = 用户看到少一条回复），所以这里统一成
+ * 「正斜杠 + 小写」再比。
+ *
+ * 导出给 `tail-serve.mjs` 用：那里判断「这一帧指的就是那次在途刷新」必须用同一套口径，
+ * 两处各写一份迟早在路径写法上漂。
+ */
+export function normalizeSessionPath(value) {
+  if (typeof value !== 'string') return '';
+  return value.trim().replace(/\\/g, '/').toLowerCase();
 }
 
 /**
@@ -179,7 +206,7 @@ export function createTailCache({
   maxBodyBytes = DEFAULT_MAX_BODY_BYTES,
   now = () => Date.now(),
 } = {}) {
-  /** key -> { key, body, etag, storedAt, bytes }。Map 的插入顺序 = LRU 顺序，尾部最新。 */
+  /** key -> { key, body, etag, storedAt, bytes, sessionId, path }。Map 的插入顺序 = LRU 顺序，尾部最新。 */
   const entries = new Map();
   /** 正在后台刷新的 key。Set 而不是挂在 entry 上：key 失效重存后刷新仍应互斥。 */
   const refreshing = new Set();
@@ -190,6 +217,15 @@ export function createTailCache({
   let misses = 0;
   let stores = 0;
   let evictions = 0;
+  /**
+   * 最近一次成功写入的时刻。
+   *
+   * 网关没有上游推送，缓存自己不知道会话已经变了；本模块只负责把「刚写进去的时间」
+   * 露出去，让外层（ws 层看到新帧 / 会话被删时）能拿它做条件失效：
+   * `if (cache.lastWriteAt() > snapshotTakenAt) cache.invalidate(key)`。
+   * 这里不主动猜会话，也不替接线层决定什么时候该失效 —— 那是接线侧的知识。
+   */
+  let lastWriteAt = 0;
 
   /**
    * 缓存键。用 JSON 数组拼料，避免 `a\nb` 与 `a\nb\n` 这类分隔符撞车
@@ -267,13 +303,22 @@ export function createTailCache({
     return { state: 'miss' };
   }
 
+  /** 只读探测一条原始 entry：不改 LRU 顺序、不触发过期淘汰、不计入 hits/misses。 */
+  function peek(entryKey) {
+    return typeof entryKey === 'string' ? entries.get(entryKey) || null : null;
+  }
+
   /**
    * 存一条。`body` 是 Buffer 或字符串（按 UTF-8 转 Buffer）。
    * 返回 false 表示**没进缓存**：空 body、超过 `maxBodyBytes`、或者超过整个
    * `maxTotalBytes` 预算（存进去也会被自己挤掉，不如直接说存不下）。调用方可以忽略
    * 返回值——缓存不进只是慢，不是错。
+   *
+   * `sessionId` / `path` 是可选会话坐标，只给 `invalidateSession` 反查用（见规则 8）。
+   * 不传就是空串，从此只能靠 `invalidate(key)` 作废——不会误伤，但也不会被坐标扫到。
+   * `stat` 是可选源文件指纹（如 `size:mtimeMs`），供外层按磁盘变更作废旧快照。
    */
-  function set(entryKey, body, { etag = '' } = {}) {
+  function set(entryKey, body, { etag = '', stat = '', sessionId = '', path: sessionPath = '' } = {}) {
     if (typeof entryKey !== 'string' || !entryKey) return false;
 
     let buffer;
@@ -294,12 +339,18 @@ export function createTailCache({
       key: entryKey,
       body: buffer,
       etag: typeof etag === 'string' ? etag : '',
+      stat: typeof stat === 'string' ? stat : '',
       storedAt: now(),
       bytes: size,
+      // 会话坐标：`trim()` 与 parseTailRequest 的宽松口径对齐——两边只差前后空白时
+      // 它们是同一个会话，作废就该一起作废（多删一条只是多打一次上游）。
+      sessionId: typeof sessionId === 'string' ? sessionId.trim() : '',
+      path: normalizeSessionPath(sessionPath),
     });
     entries.set(entryKey, entry);
     totalBytes += size;
     stores += 1;
+    lastWriteAt = entry.storedAt;
     evict();
     return true;
   }
@@ -326,6 +377,39 @@ export function createTailCache({
     return removed;
   }
 
+  /**
+   * 按会话坐标作废（ws 层用）：把这个会话所有 limit、所有身份的尾部快照一起删掉。
+   *
+   * 为什么不复用 `invalidate(key)`：ws 帧里只有 sessionId / sessionPath，没有 Cookie 哈希
+   * 也没有 limit，key 是 sha256 反推不出来。所以 `set` 时把坐标抄进 entry，这里按坐标扫表。
+   * 条目上限只有 64，一次线性扫描比维护「坐标 → key」的反查索引更不容易写漂——索引要跟着
+   * LRU 淘汰、覆盖写、过期删除一起维护，漏一处就是永久漏失效。
+   *
+   * 匹配口径：sessionId 严格相等（帧里给的是完整 id，不是日志里的前缀）；path 按
+   * `normalizeSessionPath` 归一后相等（反斜杠/斜杠、大小写都不敏感）。两者给一个即可，
+   * 都给就是「或」：同一会话的两条坐标指向同一份内容，多删一次只是下次走上游，
+   * 漏删才是用户看到「少一条回复」。
+   *
+   * @param {{ sessionId?: string, path?: string }} [session]
+   * @returns {number} 实际作废了几条（0 表示没有条目命中，不是出错）
+   */
+  function invalidateSession({ sessionId = '', path: sessionPath = '' } = {}) {
+    const wantId = typeof sessionId === 'string' ? sessionId.trim() : '';
+    const wantPath = normalizeSessionPath(sessionPath);
+    if (!wantId && !wantPath) return 0;
+    let removed = 0;
+    // Map 迭代期间删当前项是安全的（规范保证）：删掉的项不会被回访，后面的照常遍历。
+    for (const [entryKey, entry] of entries) {
+      const hit = (wantId !== '' && entry.sessionId === wantId)
+        || (wantPath !== '' && entry.path === wantPath);
+      if (!hit) continue;
+      drop(entryKey);
+      refreshing.delete(entryKey);
+      removed += 1;
+    }
+    return removed;
+  }
+
   /** 清空内容与刷新标记。累计计数（hits/misses/…）不清：那是进程级诊断量。 */
   function clear() {
     entries.clear();
@@ -348,12 +432,16 @@ export function createTailCache({
   return {
     key,
     get,
+    peek,
     set,
     beginRefresh,
     endRefresh,
     invalidate,
+    invalidateSession,
     clear,
     stats,
+    /** 最近一次成功写入的时刻（毫秒，可与 `storedAt` 直接比）；供外层做条件失效。 */
+    lastWriteAt: () => lastWriteAt,
     // 判定也从实例上给一份：网关接线层（gateway/tail-serve.mjs）拿到的只有实例，没有模块
     // 命名空间。挂的是同一对函数，不复制逻辑，所以判定和 key 永远不会两处写漂。
     isTailRequest,

@@ -10,7 +10,9 @@
  *         .lightbox-page      每张图一屏
  *           .lightbox-img     图片本体，缩放/平移的 transform 打在它身上
  *     .lightbox-nav           左右箭头（.lightbox-prev / .lightbox-next）
- *     .lightbox-bar           顶栏：计数 + 关闭
+ *     .lightbox-bar           顶栏：计数 + 右侧一组按钮（.lightbox-actions）
+ *       .lightbox-save        「保存到相册」胶囊（只在注入 saveImage 时存在）
+ *       .lightbox-close       关闭
  *
  * 层级：压在聊天与工作区（≤150）之上，低于 toast（9998）与确认弹窗（9999）。
  */
@@ -57,9 +59,9 @@
   display: flex;
   align-items: center;
   justify-content: center;
-  padding: calc(var(--space-16, 16px) + env(safe-area-inset-top, 0px))
+  padding: calc(var(--space-16, 16px) + var(--safe-top, 0px))
            var(--space-16, 16px)
-           calc(var(--space-16, 16px) + env(safe-area-inset-bottom, 0px));
+           calc(var(--space-16, 16px) + var(--safe-bottom, 0px));
   box-sizing: border-box;
 }
 
@@ -149,7 +151,7 @@
   align-items: center;
   justify-content: space-between;
   gap: var(--space-8, 8px);
-  padding: max(env(safe-area-inset-top, 0px), var(--space-10, 10px))
+  padding: max(var(--safe-top, 0px), var(--space-10, 10px))
            calc(var(--space-10, 10px) + env(safe-area-inset-right, 0px))
            var(--space-10, 10px)
            calc(var(--space-10, 10px) + env(safe-area-inset-left, 0px));
@@ -197,6 +199,47 @@
   background: rgba(255, 255, 255, 0.2);
 }
 
+/* ---------------- 顶栏右侧按钮组 ---------------- */
+
+/* 保存与关闭必须贴在一起：顶栏是 space-between，两个按钮直接挂在栏上会被拆到两头，
+   中间那段空白看着像按钮，实际会落到遮罩上（一次点按 = 关闭）。 */
+.lightbox-actions {
+  display: flex;
+  align-items: center;
+  gap: var(--space-8, 8px);
+  margin-left: auto;
+}
+
+/* 浅底胶囊：与同排的圆形关闭钮同一套观感（半透明黑底 + 白字），
+   直接跟图片贴在一起也不会抢眼。高度对齐关闭钮，两个按钮才齐平。 */
+.lightbox-save {
+  height: 36px;
+  min-width: 0;
+  padding: 0 14px;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  border-radius: 999px;
+  background: rgba(0, 0, 0, 0.4);
+  font-size: var(--fs-caption, 0.78rem);
+  line-height: 1;
+  letter-spacing: 0.02em;
+  color: #fff;
+  white-space: nowrap;
+  transition: background var(--duration-fast, 0.15s) var(--ease-out, ease-out),
+              opacity var(--duration-fast, 0.15s) var(--ease-out, ease-out);
+}
+
+.lightbox-save:active {
+  background: rgba(255, 255, 255, 0.2);
+}
+
+/* 存图期间禁用：壳写盘要几秒，连点会存成好几张。只降一点不透明度，
+   不用 0.5 那种「整个按钮消失了」的写法——文案要看得见。 */
+.lightbox-save:disabled {
+  opacity: 0.7;
+}
+
 /* 横屏矮屏：箭头略收，别压到图上 */
 @media (max-height: 420px) {
   .lightbox-nav {
@@ -211,6 +254,7 @@
   .lightbox-img,
   .lightbox-track,
   .lightbox-nav,
+  .lightbox-save,
   .lightbox-close {
     transition: none !important;
   }

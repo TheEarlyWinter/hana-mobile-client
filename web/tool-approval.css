@@ -1,0 +1,328 @@
+/* web/tool-approval.css — 工具审批（pending_decision / session_confirmation / node_operation_approval）与扩展授权（tool_grant）卡片样式
+ *
+ * 高对比度浮层/内联卡栈，独立命名空间 .tool-approval-stack / .ta-*，
+ * 深色模式规则统一写在 :root[data-theme="dark"] 下，所有 var() 均带回退值。
+ */
+
+.tool-approval-stack {
+  position: fixed;
+  left: var(--space-12, 12px);
+  right: var(--space-12, 12px);
+  bottom: calc(var(--kb, 0px) + var(--safe-bottom, 0px) + 76px);
+  z-index: 260;
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-8, 8px);
+  max-width: 460px;
+  margin: 0 auto;
+  pointer-events: none;
+}
+
+.tool-approval-stack[hidden] {
+  display: none !important;
+}
+
+.ta-card {
+  pointer-events: auto;
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-8, 8px);
+  padding: var(--space-12, 12px) var(--space-14, 14px);
+  border-radius: var(--radius-lg, 16px);
+  border: 1px solid var(--border, rgba(122, 96, 88, 0.22));
+  background: var(--bg-card, #FCFAF5);
+  color: var(--text, #3B3D3F);
+  box-shadow: 0 14px 36px rgba(46, 40, 36, 0.18), 0 2px 8px rgba(46, 40, 36, 0.08);
+  font-family: var(--font-ui, system-ui, sans-serif);
+  animation: taSlideIn var(--duration-fast, 0.15s) var(--ease-out, cubic-bezier(0.16, 1, 0.3, 1));
+}
+
+@keyframes taSlideIn {
+  from {
+    opacity: 0;
+    transform: translateY(10px) scale(0.98);
+  }
+  to {
+    opacity: 1;
+    transform: translateY(0) scale(1);
+  }
+}
+
+.ta-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: var(--space-8, 8px);
+}
+
+.ta-kind-badge {
+  display: inline-flex;
+  align-items: center;
+  padding: 2px 8px;
+  border-radius: 999px;
+  background: var(--accent-light, rgba(83, 125, 150, 0.12));
+  color: var(--accent, #537D96);
+  font-size: var(--fs-micro, 0.72rem);
+  font-weight: 600;
+}
+
+.ta-severity-badge {
+  display: inline-flex;
+  align-items: center;
+  padding: 2px 8px;
+  border-radius: 999px;
+  font-size: var(--fs-micro, 0.72rem);
+  font-weight: 600;
+  background: rgba(var(--coral-rgb, 236, 143, 141), 0.16);
+  color: var(--danger, #8B3A3A);
+}
+
+.ta-title {
+  margin: 0;
+  font-size: var(--fs-body, 0.94rem);
+  font-weight: 600;
+  color: var(--hana-text, #2B3A4E);
+  line-height: 1.35;
+  word-break: break-word;
+}
+
+.ta-body {
+  margin: 0;
+  font-size: var(--fs-ui, 0.84rem);
+  color: var(--text-light, #5C5855);
+  line-height: 1.45;
+  white-space: pre-wrap;
+  word-break: break-word;
+}
+
+.ta-subject {
+  padding: var(--space-8, 8px) var(--space-10, 10px);
+  border-radius: var(--radius-md, 10px);
+  background: var(--overlay-subtle, rgba(0, 0, 0, 0.03));
+  border: 1px solid var(--border-soft, rgba(122, 96, 88, 0.14));
+}
+
+.ta-subject-label {
+  font-size: var(--fs-ui, 0.82rem);
+  font-weight: 600;
+  color: var(--hana-text, #2B3A4E);
+  word-break: break-word;
+}
+
+.ta-subject-detail {
+  margin-top: 2px;
+  font-size: var(--fs-caption, 0.76rem);
+  color: var(--text-muted, #6B6F73);
+  word-break: break-all;
+}
+
+.ta-payload {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+}
+
+.ta-tool-name {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  font-size: var(--fs-caption, 0.78rem);
+}
+
+.ta-tool-key {
+  color: var(--text-muted, #6B6F73);
+  font-weight: 500;
+}
+
+.ta-tool-val {
+  padding: 1px 6px;
+  border-radius: 6px;
+  background: var(--tool-bg, rgba(0, 0, 0, 0.04));
+  color: var(--hana-text, #2B3A4E);
+  font-family: var(--font-mono, monospace);
+  font-size: var(--fs-micro, 0.74rem);
+}
+
+.ta-params {
+  margin: 0;
+  padding: var(--space-8, 8px);
+  border-radius: var(--radius-sm, 8px);
+  background: var(--bg, #F8F4ED);
+  border: 1px solid var(--border-soft, rgba(122, 96, 88, 0.14));
+  color: var(--text, #3B3D3F);
+  font-family: var(--font-mono, monospace);
+  font-size: var(--fs-micro, 0.72rem);
+  line-height: 1.4;
+  max-height: 120px;
+  overflow: auto;
+  white-space: pre-wrap;
+  word-break: break-all;
+}
+
+.ta-review-note {
+  font-size: var(--fs-caption, 0.76rem);
+  color: var(--text-muted, #6B6F73);
+  font-style: italic;
+}
+
+.ta-grant-tools {
+  margin: 0;
+  padding: 0;
+  list-style: none;
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  max-height: 132px;
+  overflow-y: auto;
+}
+
+.ta-grant-tool-item {
+  padding: 6px 8px;
+  border-radius: 8px;
+  background: var(--overlay-subtle, rgba(0, 0, 0, 0.03));
+}
+
+.ta-grant-tool-name {
+  font-size: var(--fs-caption, 0.78rem);
+  font-weight: 600;
+  color: var(--hana-text, #2B3A4E);
+}
+
+.ta-grant-tool-desc {
+  margin-top: 2px;
+  font-size: var(--fs-micro, 0.72rem);
+  color: var(--text-muted, #6B6F73);
+}
+
+.ta-status {
+  font-size: var(--fs-caption, 0.78rem);
+  font-weight: 500;
+  color: var(--accent, #537D96);
+}
+
+.ta-card.is-rejected .ta-status {
+  color: var(--danger, #8B3A3A);
+}
+
+.ta-actions {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: flex-end;
+  gap: var(--space-8, 8px);
+  padding-top: 2px;
+}
+
+.ta-btn {
+  appearance: none;
+  border-radius: 999px;
+  padding: 7px 16px;
+  font-family: inherit;
+  font-size: var(--fs-ui, 0.82rem);
+  font-weight: 600;
+  cursor: pointer;
+  border: 1px solid transparent;
+  transition: background var(--duration-fast, 0.15s), opacity var(--duration-fast, 0.15s);
+}
+
+.ta-btn:disabled {
+  opacity: 0.52;
+  cursor: not-allowed;
+}
+
+.ta-btn-reject {
+  background: transparent;
+  border-color: var(--border, rgba(122, 96, 88, 0.24));
+  color: var(--text, #3B3D3F);
+}
+
+.ta-btn-reject:active:not(:disabled) {
+  background: var(--overlay-light, rgba(0, 0, 0, 0.06));
+}
+
+.ta-btn-confirm {
+  background: var(--accent, #537D96);
+  color: #FFFFFF;
+}
+
+.ta-btn-confirm:active:not(:disabled) {
+  background: var(--accent-hover, #456A80);
+}
+
+.ta-btn-link {
+  margin-right: auto;
+  padding: 6px 10px;
+  background: transparent;
+  color: var(--accent, #537D96);
+}
+
+/* ---------------- 深色主题适配 ---------------- */
+
+:root[data-theme="dark"] .ta-card {
+  border-color: rgba(var(--border-rgb, 229, 216, 200), 0.20);
+  background: var(--bg-card, #1E1A17);
+  color: var(--text, #E5DFD4);
+  box-shadow: 0 16px 40px rgba(0, 0, 0, 0.55);
+}
+
+:root[data-theme="dark"] .ta-kind-badge {
+  background: rgba(var(--accent-rgb, 143, 180, 203), 0.18);
+  color: var(--accent, #8FB4CB);
+}
+
+:root[data-theme="dark"] .ta-severity-badge {
+  background: rgba(var(--danger-rgb, 229, 154, 154), 0.18);
+  color: var(--danger, #E59A9A);
+}
+
+:root[data-theme="dark"] .ta-title,
+:root[data-theme="dark"] .ta-subject-label,
+:root[data-theme="dark"] .ta-grant-tool-name {
+  color: var(--hana-text, #F0EAE0);
+}
+
+:root[data-theme="dark"] .ta-body {
+  color: var(--text-light, #B5ADA1);
+}
+
+:root[data-theme="dark"] .ta-subject,
+:root[data-theme="dark"] .ta-grant-tool-item {
+  background: rgba(255, 255, 255, 0.05);
+  border-color: rgba(var(--border-rgb, 229, 216, 200), 0.14);
+}
+
+:root[data-theme="dark"] .ta-subject-detail,
+:root[data-theme="dark"] .ta-tool-key,
+:root[data-theme="dark"] .ta-review-note,
+:root[data-theme="dark"] .ta-grant-tool-desc {
+  color: var(--text-muted, #9C9387);
+}
+
+:root[data-theme="dark"] .ta-tool-val,
+:root[data-theme="dark"] .ta-params {
+  background: rgba(var(--bg-rgb, 23, 19, 16), 0.85);
+  border-color: rgba(var(--border-rgb, 229, 216, 200), 0.14);
+  color: var(--text, #E5DFD4);
+}
+
+:root[data-theme="dark"] .ta-btn-reject {
+  border-color: rgba(var(--border-rgb, 229, 216, 200), 0.24);
+  color: var(--text, #E5DFD4);
+}
+
+:root[data-theme="dark"] .ta-btn-confirm {
+  background: var(--accent, #8FB4CB);
+  color: #171310;
+}
+
+:root[data-theme="dark"] .ta-btn-confirm:active:not(:disabled) {
+  background: var(--accent-hover, #A6C6DA);
+}
+
+:root[data-theme="dark"] .ta-status {
+  color: var(--accent, #8FB4CB);
+}
+
+:root[data-theme="dark"] .ta-card.is-rejected .ta-status {
+  color: var(--danger, #E59A9A);
+}

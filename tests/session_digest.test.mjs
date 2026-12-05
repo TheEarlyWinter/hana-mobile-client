@@ -41,7 +41,22 @@ function fakeRes() {
   return res;
 }
 
-const okAuth = async () => ({ ok: true, principal: { id: 'me' } });
+const okAuth = async () => ({ ok: true, principal: OWNER_PRINCIPAL });
+
+// 本机 owner 记录与「合格的 owner principal」：判据在 gateway/local-owner.mjs，
+// 这里只造一对对得上的样本（serverNodeId / studioId / serverId 三项一致）。
+const OWNER_INFO = { serverNodeId: 'node-1', studioId: 'studio-1', serverId: 'server-1' };
+/** owner 本人：密码账户 + studio.owner scope + 本机 server/studio 对得上。 */
+const OWNER_PRINCIPAL = {
+  kind: 'account_user',
+  credentialKind: 'user_session',
+  authMethod: 'password',
+  scopes: ['studio.owner', 'studio.read'],
+  serverNodeId: 'node-1',
+  studioId: 'studio-1',
+  serverId: 'server-1',
+};
+const ownerLoad = () => ({ ok: true, info: OWNER_INFO });
 
 await test('路径常量稳定（前端与路由共用一份）', () => {
   assert.equal(SESSION_DIGEST_PATH, '/gw/session-digest');
@@ -203,6 +218,7 @@ await test('handle：正常回 200 + no-store', async () => {
   const digest = createSessionDigest({
     fetchRows: async () => [{ sessionId: 's1', title: 'T', messageCount: 1 }],
     checkAuth: okAuth,
+    loadOwner: ownerLoad,
   });
   const res = fakeRes();
   await digest.handle({}, res);
@@ -211,8 +227,54 @@ await test('handle：正常回 200 + no-store', async () => {
   assert.equal(JSON.parse(res.body).sessions[0].sessionId, 's1');
 });
 
+await test('handle：非 owner 身份被拒 403，且不碰上游（不吃摘要缓存）', async () => {
+  let calls = 0;
+  const digest = createSessionDigest({
+    fetchRows: async () => {
+      calls += 1;
+      return [{ sessionId: 's1', messageCount: 1 }];
+    },
+    // 登录了、但只是个普通账户（没有 studio.owner scope）
+    checkAuth: async () => ({ ok: true, principal: { ...OWNER_PRINCIPAL, scopes: ['studio.read'] } }),
+    loadOwner: ownerLoad,
+  });
+  const res = fakeRes();
+  await digest.handle({}, res);
+  assert.equal(res.statusCode, 403);
+  assert.deepEqual(JSON.parse(res.body), { error: 'not_owner' });
+  assert.equal(calls, 0, '非 owner 不该触发上游请求');
+});
+
+await test('handle：别的 server/studio 的 owner 身份也不行', async () => {
+  const digest = createSessionDigest({
+    fetchRows: async () => [{ sessionId: 's1', messageCount: 1 }],
+    checkAuth: async () => ({ ok: true, principal: { ...OWNER_PRINCIPAL, serverNodeId: 'node-2' } }),
+    loadOwner: ownerLoad,
+  });
+  const res = fakeRes();
+  await digest.handle({}, res);
+  assert.equal(res.statusCode, 403);
+});
+
+await test('handle：读不到本机 owner 记录是 502（没法判 ≠ 不许看）', async () => {
+  let calls = 0;
+  const digest = createSessionDigest({
+    fetchRows: async () => {
+      calls += 1;
+      return [];
+    },
+    checkAuth: okAuth,
+    loadOwner: () => ({ ok: false, reason: 'missing_server_info' }),
+  });
+  const res = fakeRes();
+  await digest.handle({}, res);
+  assert.equal(res.statusCode, 502);
+  assert.deepEqual(JSON.parse(res.body), { error: 'digest_unavailable' });
+  assert.equal(calls, 0);
+});
+
 await test('handle：上游不可用回 502 digest_unavailable', async () => {
-  const digest = createSessionDigest({ fetchRows: async () => null, checkAuth: okAuth });
+  const digest = createSessionDigest({ fetchRows: async () => null, checkAuth: okAuth, loadOwner: ownerLoad });
   const res = fakeRes();
   await digest.handle({}, res);
   assert.equal(res.statusCode, 502);
