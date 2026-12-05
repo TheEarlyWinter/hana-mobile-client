@@ -26,6 +26,7 @@ let runDir = null;
 function setup() {
   if (runDir) return runDir;
   assert.ok(PS, '本回归只在 Windows + pwsh 下跑');
+  fs.mkdirSync(ARTIFACTS, { recursive: true });
   runDir = fs.mkdtempSync(path.join(ARTIFACTS, 'tunnel-precedence-'));
 
   // 两个不同的假私钥：只用于通过 Test-Path 与 cmd 元字符检查，不会被读取。

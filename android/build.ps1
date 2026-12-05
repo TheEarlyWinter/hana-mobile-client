@@ -141,7 +141,9 @@ function Move-Replace {
     [string]$Destination
   )
   if (Test-Path -LiteralPath $Destination) {
-    [System.IO.File]::Replace($Source, $Destination, $null)
+    # PowerShell 会把 $null 强转成空字符串 "" 传给 .NET string 参数，导致 File.Replace 报
+    # "The path is empty"；必须用 [NullString]::Value 传递真正的 null 才不生成备份文件。
+    [System.IO.File]::Replace($Source, $Destination, [NullString]::Value)
   } else {
     [System.IO.File]::Move($Source, $Destination)
   }

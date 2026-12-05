@@ -54,6 +54,7 @@ let upstreamMode = 'ok';
 let upstreamHits = [];
 let upstreamCloseEvents = 0;
 
+await fsp.mkdir(ARTIFACTS_ROOT, { recursive: true });
 const runDir = await fsp.mkdtemp(path.join(ARTIFACTS_ROOT, 'desk-activity-'));
 const hanaHome = path.join(runDir, 'hana-home');
 await fsp.mkdir(hanaHome, { recursive: true });

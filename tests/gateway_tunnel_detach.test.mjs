@@ -143,6 +143,7 @@ function runDetach() {
   if (scenario) return scenario;
   assert.ok(PS, '本回归只在 Windows + pwsh 下跑');
 
+  fs.mkdirSync(ARTIFACTS, { recursive: true });
   const runDir = fs.mkdtempSync(path.join(ARTIFACTS, 'tunnel-detach-'));
   const work = path.join(runDir, 'work');
   fs.mkdirSync(work, { recursive: true });
