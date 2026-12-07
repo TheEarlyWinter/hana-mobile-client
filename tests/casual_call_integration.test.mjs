@@ -604,3 +604,52 @@ test('打开闲聊与拨号均主动拉起主 /ws，且新到达的 pending 审�
   assert.equal(h.feature.isCallActive(), true);
   assert.ok(h.ensureSocketCalls > beforeCall, '拨号成功必须确保主 /ws 在线');
 });
+
+test('端到端 task_card：renderCallCard 返回 handle，card_update 实时原地刷新 DOM 且不暴露保存键', async () => {
+  const h = makeHarness();
+  await h.startCall();
+
+  h.frame({
+    type: 'card_push',
+    card: {
+      cardId: 'task:bg-1',
+      title: '代码分析',
+      blockJson: {
+        type: 'task_card',
+        cardId: 'task:bg-1',
+        taskId: 'bg-1',
+        title: '代码分析',
+        summary: '正在扫描依赖',
+        status: 'running',
+      },
+    },
+  });
+  await flush();
+
+  const cardNode = h.h.doc.querySelector('.casual-task-card');
+  assert.ok(cardNode, '应挂载原生 task_card');
+  assert.equal(cardNode.querySelector('.casual-native-badge').textContent, '进行中');
+  assert.equal(h.h.doc.querySelector('.casual-call-card-save').hidden, true, 'task_card 必须隐藏保存到聊天按钮');
+
+  // 推送 card_update：必须命中 handle.update 原地更新同一 DOM 节点
+  h.frame({
+    type: 'card_update',
+    cardId: 'task:bg-1',
+    statePatch: {
+      status: 'completed',
+      resultText: '全部 3 处热点已整理完毕',
+      targetSessionId: 'code-sess-42',
+    },
+  });
+  await flush();
+
+  const cardNodeAfter = h.h.doc.querySelector('.casual-task-card');
+  assert.equal(cardNodeAfter, cardNode, 'card_update 必须原地刷新，不重建卡片容器');
+  assert.equal(cardNodeAfter.querySelector('.casual-native-badge').textContent, '已完成');
+  assert.match(cardNodeAfter.textContent, /全部 3 处热点已整理完毕/);
+  assert.equal(
+    h.apiCalls.filter((c) => c.path.includes('/call-cards/')).length,
+    0,
+    '不应误触发任何保存卡片请求',
+  );
+});

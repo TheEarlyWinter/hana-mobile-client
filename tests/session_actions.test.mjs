@@ -17,13 +17,18 @@
 import assert from 'node:assert/strict';
 import { sessionTitle } from '../web/session-list-view.js';
 import {
+  SESSION_COLOR_TAGS,
+  SESSION_COLOR_TAG_LABELS,
   SessionActionError,
+  colorTagOf,
   createSessionActions,
   createSessionActionsView,
   isPinned,
+  isValidColorTag,
   planArchive,
   planRename,
   planRestore,
+  planSetColorTag,
   planTogglePin,
   sameSession,
   sessionIdOf,
@@ -1069,6 +1074,529 @@ await t('back()：菜单未打开返回 false；确认态一步退层，再按�
   assert.equal(view.back(), true);
   assert.equal(view.isOpen(), false);
   assert.equal(view.back(), false);
+});
+
+/* ------------------------------------------------------------------ */
+/* 9. 会话色标：纯函数与规划器（1.6.30-beta 6 色 + 清除）                 */
+/* ------------------------------------------------------------------ */
+
+await t('SESSION_COLOR_TAGS / 标签：顺序固定 6 色，中文名对齐官方 locales/zh.json', () => {
+  assert.deepEqual([...SESSION_COLOR_TAGS], ['mist', 'sage', 'wheat', 'clay', 'rose', 'lilac']);
+  assert.equal(Object.isFrozen(SESSION_COLOR_TAGS), true, '枚举必须冻结，避免被就地改掉');
+  assert.deepEqual(
+    { ...SESSION_COLOR_TAG_LABELS },
+    { none: '无', mist: '雾蓝', sage: '灰绿', wheat: '麦黄', clay: '陶土', rose: '灰粉', lilac: '藕紫' },
+  );
+  assert.equal(Object.isFrozen(SESSION_COLOR_TAG_LABELS), true);
+});
+
+await t('isValidColorTag / colorTagOf：只认 6 色字符串，其余一律 null', () => {
+  for (const tag of SESSION_COLOR_TAGS) assert.equal(isValidColorTag(tag), true, `${tag} 应有效`);
+  for (const bad of ['', 'none', 'blue', 'MIST', null, undefined, 123, {}, []]) {
+    assert.equal(isValidColorTag(bad), false, `${JSON.stringify(bad)} 不应有效`);
+  }
+  assert.equal(colorTagOf({ colorTag: 'rose' }), 'rose');
+  assert.equal(colorTagOf({ colorTag: null }), null);
+  assert.equal(colorTagOf({ colorTag: 'blue' }), null, '未知色标按无色处理');
+  assert.equal(colorTagOf({}), null);
+  assert.equal(colorTagOf(null), null);
+});
+
+await t('planSetColorTag：6 色与 null 都能构造请求，body 带 colorTag + 身份字段', () => {
+  for (const tag of SESSION_COLOR_TAGS) {
+    const plan = planSetColorTag(rowA, tag);
+    assert.equal(plan.action, 'color-tag');
+    assert.equal(plan.request.method, 'POST');
+    assert.equal(plan.request.url, '/api/sessions/color-tag');
+    assert.deepEqual(plan.request.body, { colorTag: tag, sessionId: 'sess_a', sessionPath: PATH_A });
+    assert.equal(plan.target, rowA);
+  }
+  assert.deepEqual(planSetColorTag(rowLegacy, null).request.body, {
+    colorTag: null,
+    sessionPath: 'C:/legacy/only-path.jsonl',
+  });
+});
+
+await t('planSetColorTag：非法色标一律拒 invalid-color-tag，且带不上请求', () => {
+  for (const bad of ['', 'blue', 'none', undefined, 123, {}, true]) {
+    assert.throws(
+      () => planSetColorTag(rowA, bad),
+      (err) => {
+        assert.ok(err instanceof SessionActionError, `期望 SessionActionError，实际 ${err?.name}`);
+        assert.equal(err.code, 'invalid-color-tag');
+        return true;
+      },
+      `色标 ${JSON.stringify(bad)} 应被拒`,
+    );
+  }
+});
+
+await t('planSetColorTag：缺身份拒 missing-target', () => {
+  assert.throws(() => planSetColorTag(null, 'mist'), (err) => err.code === 'missing-target');
+  assert.throws(() => planSetColorTag({}, 'mist'), (err) => err.code === 'missing-target');
+});
+
+await t('planSetColorTag.apply：不可变改行，null 也能清除', () => {
+  const list = [{ ...rowA, colorTag: 'sage' }, rowB, rowLegacy];
+  const snapshot = list.map((s) => ({ ...s }));
+  const set = planSetColorTag(list[0], 'clay').apply(list);
+
+  assert.notEqual(set, list, '必须返回新数组');
+  assert.equal(set[0].colorTag, 'clay');
+  assert.equal(set[1], rowB, '未命中的行保持同一引用');
+  assert.deepEqual(list, snapshot, '原数组不能被改');
+
+  const cleared = planSetColorTag(set[0], null).apply(set);
+  assert.equal(cleared[0].colorTag, null);
+  assert.equal(set[0].colorTag, 'clay', '原行对象不能被改');
+});
+
+await t('planTogglePin.apply：取消置顶显式清空 pinnedAt 与 pinOrder', () => {
+  const row = { ...rowB, pinnedAt: '2026-11-01T00:00:00Z', pinOrder: 3 };
+  const next = planTogglePin(row).apply([row]);
+  assert.equal(next[0].pinned, false);
+  assert.equal(next[0].pinnedAt, null, '取消置顶必须把 pinnedAt 清成 null');
+  assert.equal(next[0].pinOrder, null, '取消置顶必须把 pinOrder 清成 null');
+  assert.equal(row.pinnedAt, '2026-11-01T00:00:00Z', '原行对象不能被改');
+  assert.equal(isPinned(next[0]), false);
+});
+
+await t('planTogglePin.apply：只带 pinnedAt 的服务端行取消置顶后彻底不算置顶', () => {
+  const serverRow = { sessionId: 'sess_srv', path: '/srv/a.jsonl', pinnedAt: '2026-11-02T00:00:00Z' };
+  assert.equal(isPinned(serverRow), true, '前置：只有 pinnedAt 也算置顶');
+  const next = planTogglePin(serverRow).apply([serverRow]);
+  assert.equal(isPinned(next[0]), false);
+  assert.equal(next[0].pinnedAt, null);
+  assert.equal(next[0].pinOrder, null);
+});
+
+await t('planTogglePin.apply：置顶时补出 pinnedAt，已有值不动', () => {
+  const fresh = planTogglePin(rowA).apply([rowA]);
+  assert.equal(fresh[0].pinned, true);
+  assert.match(String(fresh[0].pinnedAt), /^\d{4}-\d{2}-\d{2}T/, '置顶要写一个 ISO 时间');
+
+  const existing = { ...rowB, pinnedAt: '2026-11-01T00:00:00Z', pinOrder: 1 };
+  const rePinned = planTogglePin({ ...existing, pinned: false }).apply([existing]);
+  assert.equal(rePinned[0].pinnedAt, '2026-11-01T00:00:00Z');
+});
+
+/* ------------------------------------------------------------------ */
+/* 10. 单会话串行写队列 + 防回跳乐观覆写层                                */
+/* ------------------------------------------------------------------ */
+
+const tick0 = () => new Promise((resolve) => setTimeout(resolve, 0));
+
+/** 可精确控制每次请求何时回包、并注入 now 的执行器夹具。 */
+function gateHarness({ initial = makeList(), now = () => 0, settledHoldMs = 15000 } = {}) {
+  let list = initial;
+  const commits = [];
+  const errors = [];
+  const gates = [];
+  const urls = [];
+
+  const actions = createSessionActions({
+    fetchImpl: (url) => {
+      urls.push(url);
+      return new Promise((resolve, reject) => gates.push({ resolve, reject }));
+    },
+    getList: () => list,
+    commitList: (next) => {
+      commits.push(next);
+      list = next;
+    },
+    onError: (event) => errors.push(event),
+    now,
+    settledHoldMs,
+  });
+
+  return {
+    actions,
+    commits,
+    errors,
+    gates,
+    urls,
+    get list() {
+      return list;
+    },
+    setList(next) {
+      list = next;
+    },
+  };
+}
+
+await t('串行队列：同会话两次写操作严格按触发顺序先后发出', async () => {
+  const h = gateHarness();
+  const p1 = h.actions.setColorTag(rowA, 'mist');
+  const p2 = h.actions.setColorTag({ ...rowA }, 'sage');
+
+  await tick0();
+  assert.equal(h.gates.length, 1, '第二个请求必须等第一个结束后才发出');
+
+  h.gates[0].resolve({ ok: true, status: 200 });
+  await tick0();
+  assert.equal(h.gates.length, 2, '第一个结束后第二个才发出');
+
+  h.gates[1].resolve({ ok: true, status: 200 });
+  const r1 = await p1;
+  const r2 = await p2;
+
+  assert.equal(r1.ok, true);
+  assert.equal(r2.ok, true);
+  assert.deepEqual(h.urls, ['/api/sessions/color-tag', '/api/sessions/color-tag']);
+  assert.equal(h.list[0].colorTag, 'sage', '最终落在最后点的那一色');
+});
+
+await t('串行队列：不同会话的写操作并行发出，互不等待', async () => {
+  const h = gateHarness();
+  const p1 = h.actions.setColorTag(rowA, 'mist');
+  const p2 = h.actions.setColorTag(rowB, 'lilac');
+
+  await tick0();
+  assert.equal(h.gates.length, 2, '不同会话不能互相排队');
+
+  h.gates[0].resolve({ ok: true, status: 200 });
+  h.gates[1].resolve({ ok: true, status: 200 });
+  assert.equal((await p1).ok, true);
+  assert.equal((await p2).ok, true);
+  assert.equal(h.list.find((r) => r.sessionId === 'sess_a').colorTag, 'mist');
+  assert.equal(h.list.find((r) => r.sessionId === 'sess_b').colorTag, 'lilac');
+});
+
+await t('串行队列：前一个请求失败不阻断后一个', async () => {
+  const h = gateHarness();
+  const p1 = h.actions.setColorTag(rowA, 'mist');
+  const p2 = h.actions.setColorTag({ ...rowA }, 'sage');
+
+  await tick0();
+  h.gates[0].reject(new Error('第一条挂了'));
+  await tick0();
+  assert.equal(h.gates.length, 2, '失败也要放行后续请求');
+  h.gates[1].resolve({ ok: true, status: 200 });
+
+  await p1;
+  const r2 = await p2;
+  assert.equal(r2.ok, true);
+  assert.equal(h.list[0].colorTag, 'sage');
+});
+
+await t('防回跳 1：写在途时列表刷新回旧值，reconcileList 保持乐观新值', async () => {
+  const h = gateHarness();
+  const pending = h.actions.setColorTag(rowA, 'mist');
+  await tick0();
+  assert.equal(h.list[0].colorTag, 'mist', '乐观值已落地');
+
+  const loadMark = h.actions.beginListLoad();
+  const serverOld = makeList(); // 服务端还没写进去
+  const reconciled = h.actions.reconcileList(serverOld, { loadMark });
+
+  assert.notEqual(reconciled, serverOld, '必须返回新数组');
+  assert.equal(reconciled[0].colorTag, 'mist', '在途乐观色标必须覆写服务端旧值');
+  assert.equal(serverOld[0].colorTag, undefined, '不能就地改服务端数组');
+
+  h.gates[0].resolve({ ok: true, status: 200 });
+  assert.equal((await pending).ok, true);
+});
+
+await t('防回跳 2：写在途期间发起的 GET（loadMark < settledMark）晚到仍覆写', async () => {
+  const h = gateHarness();
+  const pending = h.actions.setColorTag(rowA, 'mist');
+  await tick0();
+
+  const loadMark = h.actions.beginListLoad(); // 早于写操作落地
+
+  h.gates[0].resolve({ ok: true, status: 200 });
+  const result = await pending;
+  assert.equal(result.ok, true);
+
+  const serverStale = makeList();
+  const reconciled = h.actions.reconcileList(serverStale, { loadMark });
+  assert.equal(reconciled[0].colorTag, 'mist', '早于写完成的 GET 不能把新值顶回去');
+});
+
+await t('防回跳 3：写完成后发起的新 GET（loadMark >= settledMark）自动释放覆写', async () => {
+  const h = gateHarness();
+  const pending = h.actions.setColorTag(rowA, 'mist');
+  await tick0();
+  h.gates[0].resolve({ ok: true, status: 200 });
+  await pending;
+
+  const loadMark = h.actions.beginListLoad(); // 写操作已完成之后才发起
+  const serverFresh = makeList(); // 服务端仍没带上色标（极端情况）
+  const reconciled = h.actions.reconcileList(serverFresh, { loadMark });
+  assert.equal(reconciled, serverFresh, '已落地的覆写必须释放，以服务端最新为准');
+});
+
+await t('防回跳 4：在途期间经历过 reconcile 刷新，随后写失败要回滚到 rawList', async () => {
+  const h = gateHarness();
+  const pending = h.actions.setColorTag(rowA, 'mist');
+  await tick0();
+
+  const loadMark = h.actions.beginListLoad();
+  const serverList = makeList();
+  const reconciled = h.actions.reconcileList(serverList, { loadMark });
+  h.setList(reconciled); // 宿主把 reconcile 结果写进 S.sessions 并重绘
+
+  h.gates[0].reject(new Error('色标写入失败'));
+  const result = await pending;
+
+  assert.equal(result.ok, false);
+  assert.equal(result.rolledBack, true, 'reconcile 之后失败也要回滚，不能把乐观色标永久卡住');
+  assert.equal(result.stale, false);
+  assert.equal(result.list[0].colorTag, undefined, '失败后色标必须回到服务端原状');
+  assert.equal(h.list, serverList, '回滚提交的是 rawList');
+  assert.equal(h.commits.at(-1), serverList);
+});
+
+await t('防回跳 4b：reconcile 之后失败，置顶也要回到原状', async () => {
+  const h = gateHarness();
+  const pending = h.actions.togglePin(rowA);
+  await tick0();
+  assert.equal(h.list[0].pinned, true);
+
+  const loadMark = h.actions.beginListLoad();
+  const serverList = makeList();
+  h.setList(h.actions.reconcileList(serverList, { loadMark }));
+
+  h.gates[0].reject(new Error('置顶失败'));
+  const result = await pending;
+
+  assert.equal(result.rolledBack, true);
+  assert.equal(isPinned(h.list[0]), false, '失败后不能留在置顶态');
+  assert.equal(h.list[0].pinnedAt, undefined);
+});
+
+await t('防回跳 5：同会话连点 mist → sage，前者失败不得覆盖后者', async () => {
+  const h = gateHarness();
+  const p1 = h.actions.setColorTag(rowA, 'mist');
+  const p2 = h.actions.setColorTag({ ...rowA }, 'sage');
+
+  await tick0();
+  h.gates[0].reject(new Error('第一条失败'));
+  await tick0();
+  h.gates[1].resolve({ ok: true, status: 200 });
+
+  const r1 = await p1;
+  const r2 = await p2;
+
+  assert.equal(r1.ok, false);
+  assert.equal(r1.rolledBack, false, '已被同字段新操作覆盖时不得回滚');
+  assert.equal(r1.stale, true);
+  assert.equal(r2.ok, true);
+  assert.equal(h.list[0].colorTag, 'sage', '后点的色标必须留住');
+  assert.equal(h.commits.length, 2, '只有两次乐观提交，失败那次不回滚覆盖新态');
+});
+
+await t('reset()：清空在途覆写与串行队列', async () => {
+  const h = gateHarness();
+  const pending = h.actions.setColorTag(rowA, 'mist');
+  await tick0();
+
+  h.actions.reset();
+
+  const loadMark = h.actions.beginListLoad();
+  const serverList = makeList();
+  assert.equal(h.actions.reconcileList(serverList, { loadMark }), serverList, 'reset 后不再有任何覆写');
+
+  // 队列也清空了：新写操作不必等待旧请求。
+  const p2 = h.actions.setColorTag(rowB, 'rose');
+  await tick0();
+  assert.equal(h.gates.length, 2, 'reset 后的新请求立刻发出');
+
+  h.gates[0].resolve({ ok: true, status: 200 });
+  h.gates[1].resolve({ ok: true, status: 200 });
+  await pending;
+  assert.equal((await p2).ok, true);
+});
+
+await t('settledHoldMs：已落地覆写在保留窗口内仍生效，超过后按时间兜底清理', async () => {
+  let stamp = 1000;
+  const h = gateHarness({ now: () => stamp, settledHoldMs: 50 });
+  const pending = h.actions.setColorTag(rowA, 'mist');
+  await tick0();
+  const loadMark = h.actions.beginListLoad(); // 早于写操作落地
+  h.gates[0].resolve({ ok: true, status: 200 });
+  await pending;
+
+  const serverList = makeList();
+  assert.equal(
+    h.actions.reconcileList(serverList, { loadMark })[0].colorTag,
+    'mist',
+    '保留窗口内的旧 GET 仍要覆写',
+  );
+
+  // 时间推过 settledHoldMs：即便 GET 早于写完成，也不能再一直压着服务端
+  stamp += 10_000;
+  assert.equal(
+    h.actions.reconcileList(serverList, { loadMark })[0].colorTag,
+    undefined,
+    '过期条目必须被清理，以服务端为准',
+  );
+});
+
+await t('reconcileList：不传 loadMark 时不覆写已落地条目，原样返回服务端列表', async () => {
+  const h = gateHarness();
+  const pending = h.actions.setColorTag(rowA, 'mist');
+  await tick0();
+  h.gates[0].resolve({ ok: true, status: 200 });
+  await pending;
+
+  const serverList = makeList();
+  assert.equal(h.actions.reconcileList(serverList), serverList);
+});
+
+await t('reconcileList：无 loadMark 时只叠 pending，不能把已落地 settled 条目带回', async () => {
+  const h = gateHarness();
+
+  // A 的色标已经成功落地，成为 settled 覆写。
+  const done = h.actions.setColorTag(rowA, 'mist');
+  await tick0();
+  h.gates[0].resolve({ ok: true, status: 200 });
+  await done;
+
+  // B 的色标仍在途：这次无 loadMark 的刷新只应叠 B 的 pending。
+  const pending = h.actions.setColorTag(rowB, 'lilac');
+  await tick0();
+
+  const serverList = makeList();
+  const reconciled = h.actions.reconcileList(serverList);
+  const a = reconciled.find((row) => row.sessionId === 'sess_a');
+  const b = reconciled.find((row) => row.sessionId === 'sess_b');
+
+  assert.equal(a.colorTag, undefined, '已落地 settled 条目被 active 过滤掉后不得被整份 overlays 重新叠回');
+  assert.equal(b.colorTag, 'lilac', 'pending 条目仍要生效');
+
+  h.gates[1].resolve({ ok: true, status: 200 });
+  await pending;
+});
+
+await t('setColorTag：内部错误不 reject，返回值形状与其它动作一致', async () => {
+  const h = gateHarness();
+  const bad = await h.actions.setColorTag(rowA, 'blue');
+  assert.equal(bad.ok, false);
+  assert.equal(bad.phase, 'plan');
+  assert.equal(bad.error.code, 'invalid-color-tag');
+  assert.equal(h.gates.length, 0, '非法色标不能发请求');
+});
+
+/* ------------------------------------------------------------------ */
+/* 11. 菜单色标行                                                        */
+/* ------------------------------------------------------------------ */
+
+function colorSwatches(root) {
+  return findAll(root, (n) => n.classList?.contains('sa-color-swatch'));
+}
+
+await t('菜单色标：渲染「无」+ 6 色共 7 个色点，顺序与 aria-label 对齐官方文案', () => {
+  const { mount, view } = makeView();
+  view.open(rowA);
+  const root = mount.children[0];
+
+  const rowEl = findByClass(root, 'sa-color-row');
+  assert.ok(rowEl, '动作面板里要有色标行');
+  assert.equal(rowEl.getAttribute('role'), 'radiogroup');
+  assert.equal(findByClass(root, 'sa-color-label').textContent, '颜色');
+
+  const swatches = colorSwatches(root);
+  assert.deepEqual(
+    swatches.map((b) => b.getAttribute('data-color-tag')),
+    ['none', 'mist', 'sage', 'wheat', 'clay', 'rose', 'lilac'],
+  );
+  assert.deepEqual(
+    swatches.map((b) => b.getAttribute('aria-label')),
+    ['无', '雾蓝', '灰绿', '麦黄', '陶土', '灰粉', '藕紫'],
+  );
+});
+
+await t('菜单色标：三个 .sa-action 主按钮不受影响（色点不是 .sa-action）', () => {
+  const { mount, view } = makeView();
+  view.open(rowA);
+  const root = mount.children[0];
+  assert.deepEqual(actionButtons(root).map((b) => b.textContent), ['重命名', '置顶', '归档']);
+});
+
+await t('菜单色标：高亮当前色标，无 colorTag 时高亮「无」', () => {
+  const { mount, view } = makeView({
+    list: [{ ...rowA, colorTag: 'sage' }, rowB, rowLegacy],
+  });
+  view.open(rowA);
+  const checked = colorSwatches(mount.children[0])
+    .filter((b) => b.getAttribute('aria-checked') === 'true')
+    .map((b) => b.getAttribute('data-color-tag'));
+  assert.deepEqual(checked, ['sage']);
+  const selected = colorSwatches(mount.children[0])
+    .filter((b) => b.classList.contains('is-selected'))
+    .map((b) => b.getAttribute('data-color-tag'));
+  assert.deepEqual(selected, ['sage']);
+
+  view.close();
+  view.open(rowB);
+  const noneChecked = colorSwatches(mount.children[0])
+    .filter((b) => b.getAttribute('aria-checked') === 'true')
+    .map((b) => b.getAttribute('data-color-tag'));
+  assert.deepEqual(noneChecked, ['none'], '没有色标时选中的是「无」');
+});
+
+await t('菜单色标：点新色标发出 { type:"color-tag", session, colorTag } 并关闭', () => {
+  const { mount, events, view } = makeView();
+  view.open(rowA);
+  const root = mount.children[0];
+  colorSwatches(root).find((b) => b.getAttribute('data-color-tag') === 'wheat').fire('click');
+
+  assert.equal(events.length, 1);
+  assert.equal(events[0].type, 'color-tag');
+  assert.equal(events[0].session, rowA);
+  assert.equal(events[0].colorTag, 'wheat');
+  assert.equal(view.isOpen(), false);
+});
+
+await t('菜单色标：点「无」发 colorTag: null（清除）', () => {
+  const { mount, events, view } = makeView({
+    list: [{ ...rowA, colorTag: 'clay' }, rowB, rowLegacy],
+  });
+  view.open(rowA);
+  colorSwatches(mount.children[0]).find((b) => b.getAttribute('data-color-tag') === 'none').fire('click');
+
+  assert.equal(events.length, 1);
+  assert.equal(events[0].type, 'color-tag');
+  assert.equal(events[0].colorTag, null);
+});
+
+await t('菜单色标：点当前已选色标只关闭，不发无意义的重复 POST', () => {
+  const { mount, events, view } = makeView({
+    list: [{ ...rowA, colorTag: 'rose' }, rowB, rowLegacy],
+  });
+  view.open(rowA);
+  colorSwatches(mount.children[0]).find((b) => b.getAttribute('data-color-tag') === 'rose').fire('click');
+
+  assert.equal(events.length, 0, '同一色标不重复提交');
+  assert.equal(view.isOpen(), false);
+});
+
+await t('菜单色标：setBusy(true) 同步禁用全部色点，busy 时点击不发事件', () => {
+  const { mount, events, view } = makeView();
+  view.open(rowA);
+  const root = mount.children[0];
+
+  view.setBusy(true);
+  assert.equal(colorSwatches(root).every((b) => b.disabled === true), true);
+
+  colorSwatches(root).find((b) => b.getAttribute('data-color-tag') === 'sage').fire('click');
+  assert.equal(events.length, 0, 'busy 时不能发事件');
+
+  view.setBusy(false);
+  assert.equal(colorSwatches(root).every((b) => b.disabled === false), true);
+  colorSwatches(root).find((b) => b.getAttribute('data-color-tag') === 'sage').fire('click');
+  assert.equal(events.length, 1);
+});
+
+await t('菜单色标：dispose 后色点监听一并解绑', () => {
+  const { mount, events, view } = makeView();
+  view.open(rowA);
+  const root = mount.children[0];
+  const sageBtn = colorSwatches(root).find((b) => b.getAttribute('data-color-tag') === 'sage');
+  view.dispose();
+  sageBtn.fire('click');
+  assert.equal(events.length, 0);
 });
 
 if (bad > 0) {

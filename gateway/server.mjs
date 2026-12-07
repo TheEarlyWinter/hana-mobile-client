@@ -79,6 +79,9 @@ import {
   startupError,
 } from './config.mjs';
 
+/** 会话过期扫描器的停止函数；shutdown 时先停它。 */
+let stopExpirySweeper = null;
+
 const localAuth = (() => {
   if (AUTH_MODE !== 'local') {
     configureLocalAuth(null);
@@ -103,6 +106,14 @@ const localAuth = (() => {
   },
     });
     configureLocalAuth(auth);
+    // 会话自然过期时也要主动回收：prune 只在 authenticateRequest 里跑到，用户关掉页面
+    // 之后就没有新请求；而已建立的 WebSocket 不会重新鉴权，会一直活到对端自己断开。
+    // 扫描器把「过期→撤销→回收连接」这条链补上。
+    try {
+      stopExpirySweeper = auth.startExpirySweeper?.() || null;
+    } catch {
+      // 起不了扫描器不影响鉴权本身（只是退回改动前的惰性回收）
+    }
     return auth;
   } catch (err) {
     startupError(`failed to initialize local auth: ${err?.message || err}`);
@@ -770,6 +781,9 @@ const { proxyUpgrade } = createWebsocketProxy({
   // 回合状态：帧里的「起 / 止」各记一笔，壳查 /gw/turn-state 时读它。
   // 类型语义（哪种帧算起、算止）全在 turn-state 里，代理只负责把帧边界算对。
   onSessionFrame: (frame) => { turnState.note(frame); },
+  // 会话撤销（登出 / 过期 / 密码或角色变更 / 条目淘汰）：把该会话名下已经建立的 /ws 与
+  // /ws/call 一并收掉。只靠客户端自己关不够：那要求用户还在这个页面上。
+  onSessionRevoked: localAuth ? (fn) => localAuth.onSessionRevoked(fn) : null,
 });
 
 async function handleRequest(req, res) {
@@ -1101,6 +1115,13 @@ let shuttingDown = false;
 function shutdown(signal) {
   if (shuttingDown) return;
   shuttingDown = true;
+
+  // 先停会话过期扫描：它每拍都会遍历会话表并可能触发撤销广播，关停期间没必要再跑。
+  try {
+    if (typeof stopExpirySweeper === 'function') stopExpirySweeper();
+  } catch {
+    // 停不下来也不能挡住关停
+  }
 
   // 到点强制收尾。这个计时器覆盖整个关停过程（包括日志落盘），所以正常路径里也不提前清：
   // 2.5 秒内没退出去就是有别的东西卡住了，那时候保命比保日志重要。

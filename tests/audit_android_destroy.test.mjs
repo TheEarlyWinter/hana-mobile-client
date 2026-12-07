@@ -303,6 +303,8 @@ const probe = [
   '    private void stopVoiceCallService() {}',
   '    private final ExecutorService shareWorker = Executors.newSingleThreadExecutor();',
   '    private final ExecutorService turnWatchExecutor = Executors.newSingleThreadExecutor();',
+  // 下载文件名判定的后台线程（P1-14d）：同样只需要 onDestroy 能编过。
+  '    private final ExecutorService downloadNameWorker = Executors.newSingleThreadExecutor();',
   '    private final ArrayDeque<Object> pendingShares = new ArrayDeque<>();',
   '    private int discardedShares;',
   '    private void discardShareFiles(Object share) { discardedShares++; }',
@@ -366,6 +368,7 @@ const probe = [
   '        return "busyBefore=" + busyBefore',
   '                + ";workerStopped=" + p.shareWorker.isShutdown()',
   '                + ";turnWatchStopped=" + p.turnWatchExecutor.isShutdown()',
+  '                + ";downloadNameStopped=" + p.downloadNameWorker.isShutdown()',
   '                + ";discardedShares=" + p.discardedShares',
   '                + ";queueEmpty=" + p.pendingShares.isEmpty()',
   '                + ";urlDismiss=" + url.dismissCalls',

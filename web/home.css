@@ -386,7 +386,26 @@
   color: var(--text-muted);
 }
 
+/* 会话色标（1.6.30-beta）：7px 圆点，只用主题的 --tag-*-bg，不抢标题的注意力。
+ * .home-recent-meta 是 space-between 三列（色点 / 标签 / 时间）时，
+ * 让标签吃掉中间弹性空间，色点与标签才贴在一起。 */
+.home-recent-tag {
+  flex: 0 0 auto;
+  width: 7px;
+  height: 7px;
+  border-radius: 50%;
+  background: var(--tag-mist-bg, #50738A);
+}
+
+.home-recent-tag[data-color-tag="mist"]  { background: var(--tag-mist-bg, #50738A); }
+.home-recent-tag[data-color-tag="sage"]  { background: var(--tag-sage-bg, #59775F); }
+.home-recent-tag[data-color-tag="wheat"] { background: var(--tag-wheat-bg, #82703F); }
+.home-recent-tag[data-color-tag="clay"]  { background: var(--tag-clay-bg, #93604E); }
+.home-recent-tag[data-color-tag="rose"]  { background: var(--tag-rose-bg, #8E636C); }
+.home-recent-tag[data-color-tag="lilac"] { background: var(--tag-lilac-bg, #6E6584); }
+
 .home-recent-ns {
+  margin-right: auto;
   padding: 1px var(--space-6);
   border-radius: var(--radius-xs);
   background: var(--overlay-light);

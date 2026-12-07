@@ -105,6 +105,7 @@ const chooser = extractMethod(java, 'public boolean onShowFileChooser(WebView vi
 const filePicker = extractMethod(java, 'private void launchFileChooser(WebChromeClient.FileChooserParams params, ArrayList<String> acceptedTypes)');
 const download = extractMethod(java, 'private void handleDownloadStart(String url, String userAgent, String contentDisposition, String mimeType)');
 const enqueueDownload = extractMethod(java, 'private void enqueueWorkspaceDownload(Uri target, String userAgent, String mimeType, String fileName)');
+const confirm = extractMethod(java, 'private void showDownloadConfirm(Uri target, String fileName, String userAgent, String mimeType)');
 const activityResult = extractMethod(java, 'protected void onActivityResult(int requestCode, int resultCode, Intent data)');
 const finishFileChooser = extractMethod(java, 'private void finishFileChooser(Uri[] result)');
 const filterAcceptedFiles = extractMethod(java, 'private Uri[] filterAcceptedFiles(Uri[] result, ArrayList<String> acceptedTypes)');
@@ -185,12 +186,19 @@ test('下载仅经 DownloadManager；精确校验接口并先确认，不打开�
   assert.match(java, /setDownloadListener\s*\(/);
   assert.ok(download, '找不到 handleDownloadStart');
   assert.match(download, /isWorkspaceContentUrl\s*\(\s*url\s*,\s*startUrl\s*\)/);
-  assert.match(download, /new\s+AlertDialog\.Builder/);
+  // 确认框从 handleDownloadStart 抽到了 showDownloadConfirm（P1-14d：文件名与冲突判定
+  // 挪到后台线程后，主线程只负责弹框）。断言改成「走的是同一个确认函数」。
+  assert.match(download, /showDownloadConfirm\s*\(/);
+  assert.ok(confirm, '找不到 showDownloadConfirm');
+  assert.match(confirm, /new\s+AlertDialog\.Builder/, '下载前仍要原生确认');
   assert.match(java, /DownloadManager/);
-  assert.match(download, /enqueueWorkspaceDownload/);
+  // 入队发生在用户点「确认」之后，原来就在 handleDownloadStart 里；
+  // P1-14d 把确认那一半抽成 showDownloadConfirm，断言跟着走。
+  assert.match(confirm, /enqueueWorkspaceDownload/);
   assert.match(download, /sanitizeDownloadFileName/);
   assert.match(download, /uniqueDownloadFileName/);
   assert.doesNotMatch(download, /Intent\.ACTION_VIEW|startActivity\s*\(/);
+  assert.doesNotMatch(confirm, /Intent\.ACTION_VIEW|startActivity\s*\(/);
   assert.ok(enqueueDownload, '找不到 DownloadManager 入队方法');
   assert.doesNotMatch(enqueueDownload, /Intent\.ACTION_VIEW|startActivity\s*\(/);
   assert.match(java, /getCookie\s*\(/);
@@ -795,9 +803,11 @@ test('通话服务 onDestroy 顺序：停定时器 → 放锁 → 放焦点 → 
   assert.match(voiceService, /private void restoreAudioMode\(\)[\s\S]{0,400}setMode\s*\(\s*AudioManager\.MODE_NORMAL\s*\)/);
 });
 
-test('0.9.19 manifest：版本、四项新权限与不导出的 microphone 前台服务', () => {
-  assert.match(manifestText, /android:versionCode="919"/);
-  assert.match(manifestText, /android:versionName="0\.9\.19"/);
+test('manifest：版本 ≥ 0.9.19 且与 package.json 一致、四项新权限与不导出的 microphone 前台服务', () => {
+  const pkg = JSON.parse(fs.readFileSync(fileURLToPath(new URL('../package.json', import.meta.url)), 'utf8'));
+  const codeMatch = manifestText.match(/android:versionCode="(\d+)"/);
+  assert.ok(codeMatch && Number(codeMatch[1]) >= 919, 'versionCode 必须 >= 919');
+  assert.ok(manifestText.includes(`android:versionName="${pkg.version}"`), `versionName 必须与 package.json (${pkg.version}) 一致`);
   for (const perm of ['RECORD_AUDIO', 'MODIFY_AUDIO_SETTINGS', 'FOREGROUND_SERVICE_MICROPHONE', 'WAKE_LOCK']) {
     assert.match(
       manifestText,

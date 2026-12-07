@@ -308,6 +308,7 @@ const DEFAULT_CARD_TRANSITION_FOLLOWUP_MS = 220;
  * @param {(() => HTMLElement|null)|null} [options.getContainer]
  * @param {((force?: boolean) => void)|null} [options.scrollToBottom]
  * @param {(() => void)|null} [options.onSettled]
+ * @param {(() => boolean)|null} [options.isPinned]
  * @param {() => number} [options.now]
  * @param {(fn: Function, ms: number) => any} [options.setTimer]
  * @param {(id: any) => void} [options.clearTimer]
@@ -322,6 +323,14 @@ export function createInitialBottomSettler({
   getContainer = null,
   scrollToBottom = null,
   onSettled = null,
+  /**
+   * 滚动意图的真相来源（scrollPin.isPinned），首屏补位前先问它。
+   *
+   * 为什么不能只看几何：位置判断用的是 2px 容差，而流式输出每 ~75ms 就贴一次底，
+   * 慢速上滑的位移会被基线重置抹平。手势意图（连同它的粘性）比几何可靠。
+   * 不传时退回到原来的 hasScrolledUp 判定，单独使用本模块的场合不受影响。
+   */
+  isPinned = null,
   now = () => Date.now(),
   setTimer = (fn, ms) => globalThis.setTimeout(fn, ms),
   clearTimer = (id) => globalThis.clearTimeout(id),
@@ -383,7 +392,9 @@ export function createInitialBottomSettler({
       return;
     }
     const before = metricsOf(box);
-    if (hasScrolledUp(before)) {
+    // 手势意图优先：用户已经脱钩（慢滑也算）就别再补这一帧。
+    const userLeft = typeof isPinned === 'function' ? !isPinned() : hasScrolledUp(before);
+    if (userLeft) {
       disarm();
       return;
     }

@@ -153,17 +153,30 @@ export function createShellBridgeWiring(options) {
 
     const trayName = resolveActiveTray();
     if (trayName === 'home') show('view-list');
+    // 收下几个就是几个：addFiles 会按托盘上限截断、也会因 mime / 体积 / 压缩失败
+    // 逐条丢，所以只能用它的返回值回报，不能用「下载成功几个文件」。
+    let accepted = loaded.length;
     if (loaded.length && typeof composer?.addFiles === 'function') {
-      await composer.addFiles(loaded, trayName);
+      const result = await composer.addFiles(loaded, trayName);
+      const n = Number(result?.accepted);
+      if (Number.isFinite(n) && n >= 0) accepted = n;
     }
     if (text) fillSharedDraft(text, trayName);
 
-    if (loaded.length && failed === 0) {
-      flash(title ? `已收到分享（${loaded.length} 项）：${title}` : `已加入 ${loaded.length} 个分享文件，确认后发送`, { level: 'info' });
-    } else if (loaded.length) {
-      flash(`已加入 ${loaded.length} 个分享文件，另有 ${failed} 个未能读取`, { level: 'info' });
+    if (accepted > 0 && accepted >= loaded.length && failed === 0) {
+      flash(title ? `已收到分享（${accepted} 项）：${title}` : `已加入 ${accepted} 个分享文件，确认后发送`, { level: 'info' });
+    } else if (accepted > 0) {
+      const reasons = [];
+      const short = loaded.length - accepted;
+      if (short > 0) reasons.push(`${short} 个超出上限或格式不支持`);
+      if (failed > 0) reasons.push(`${failed} 个未能读取`);
+      flash(`已加入 ${accepted} 个分享文件，${reasons.join('、')}`, { level: 'info' });
     } else if (failed > 0) {
       flash('分享的文件已过期或无法读取，请重新分享一次', { level: 'error' });
+    } else {
+      // 下载都成功但一个也没进托盘：全是超大文件、格式不支持或托盘已满。
+      // 不能报「已加入」——用户会以为发出去了。
+      flash('分享的文件都没能放进发送栏，检查大小和格式后重试', { level: 'error' });
     }
   }
 

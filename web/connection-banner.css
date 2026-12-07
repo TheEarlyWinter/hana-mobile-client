@@ -20,7 +20,8 @@
 
 .connection-banner {
   position: fixed;
-  top: 0;
+  /* 紧贴全站统一顶栏下沿（首页 / 主聊天 / 闲聊顶栏均为 --head-h + --safe-top），不再拦腰遮住标题与顶栏按钮 */
+  top: calc(var(--head-h, 52px) + var(--safe-top, 0px));
   left: 0;
   right: 0;
   z-index: 90;
@@ -29,9 +30,7 @@
   justify-content: center;
   gap: var(--space-6, 6px);
   box-sizing: border-box;
-  /* 顶部让开刘海/状态栏：细条自己吃 safe-area，不靠 body 留白（留白会改布局高度） */
-  padding: calc(var(--safe-top, 0px) + var(--space-4, 4px)) var(--space-14, 14px)
-    var(--space-6, 6px);
+  padding: var(--space-4, 4px) var(--space-14, 14px) var(--space-6, 6px);
   font-family: var(--font-ui);
   font-size: var(--fs-caption, 0.78rem);
   line-height: 1.3;

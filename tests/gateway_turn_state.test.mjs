@@ -221,9 +221,9 @@ function makeState({ ttlMs } = {}) {
 
 await t('未知会话回 {busy:false}（壳靠「先看见过在跑」挡住这一拍的误报）', () => {
   const { state } = makeState();
-  assert.deepEqual(state.read('sess_unknown'), { busy: false });
-  assert.deepEqual(state.read(''), { busy: false });
-  assert.deepEqual(state.read(null), { busy: false });
+  assert.deepEqual(state.read('sess_unknown'), { busy: false, explicit: false });
+  assert.deepEqual(state.read(''), { busy: false, explicit: false });
+  assert.deepEqual(state.read(null), { busy: false, explicit: false });
 });
 
 await t('在跑 → 不跑了：status 的两个方向都能读到', () => {
@@ -316,13 +316,84 @@ await t('没见过「在跑」时分段结束不制造记录', () => {
   assert.equal(state.size(), 0);
 });
 
+await t('分段后的静默里还有帧：静默窗口从最后一帧重新算', () => {
+  // 工具调用跑三分钟的典型形状：stream_turn_end 之后一段很长的静默，
+  // 期间只有 text_delta / block_update 这类帧（认不出阶段，但会话确实还活着）。
+  // 只按 segmentEndedAt 算窗口的话，第 60 秒就会报「不忙」，壳提前发完成通知。
+  const { state, advance } = makeState();
+  state.note({ type: 'status', sessionId: 'sess_live', streaming: true });
+  state.note({ type: 'stream_turn_end', sessionId: 'sess_live' });
+
+  advance(TURN_SEGMENT_SETTLE_MS - 1000);
+  state.note({ type: 'text_delta', sessionId: 'sess_live' }); // 认不出阶段，但它在
+  advance(2000);
+
+  assert.equal(
+    state.read('sess_live').busy,
+    true,
+    '刚过去的那条帧说明会话还在动，不能此到这个节点就报空闲',
+  );
+
+  advance(TURN_SEGMENT_SETTLE_MS);
+  assert.equal(state.read('sess_live').busy, false, '真的一直静默才该靠兜底收尾');
+});
+
+await t('整轮终态帧一到就立刻报空闲，不等静默窗口', () => {
+  const { state, advance } = makeState();
+  state.note({ type: 'status', sessionId: 'sess_end', streaming: true });
+  state.note({ type: 'stream_turn_end', sessionId: 'sess_end' });
+  advance(100);
+  state.note({ type: 'turn_end', sessionId: 'sess_end' });
+  assert.equal(state.read('sess_end').busy, false, '明确的整轮终态不需要再利用静默兜底');
+});
+
+await t('只有分段结束、后面再无任何帧：报推断空闲，不是明确终态', () => {
+  // 这是 P1-08B 的核心对照：静默兜底得出的 false 与「收到整轮终态」得出的 false
+  // 必须在同一个字段上区分开。壳只拿 explicit 那一利弹完成通知。
+  const { state, advance } = makeState();
+  state.note({ type: 'status', sessionId: 'sess_quiet', streaming: true });
+  state.note({ type: 'stream_turn_end', sessionId: 'sess_quiet' });
+
+  advance(TURN_SEGMENT_SETTLE_MS - 1);
+  assert.equal(state.read('sess_quiet').busy, true, '窗口内还应在跑');
+  assert.equal(state.read('sess_quiet').explicit, false);
+
+  advance(1);
+  const idle = state.read('sess_quiet');
+  assert.equal(idle.busy, false, '静默到点就报不忙（壳靠这个停止轮询）');
+  assert.equal(
+    idle.explicit,
+    false,
+    '但这不是整轮完成：长工具调用期间就是这个形状，不能据此弹完成通知',
+  );
+});
+
+await t('明确终态之后：busy:false 且 explicit:true', () => {
+  const { state } = makeState();
+  state.note({ type: 'status', sessionId: 'sess_done', streaming: true });
+  state.note({ type: 'turn_end', sessionId: 'sess_done' });
+  const idle = state.read('sess_done');
+  assert.equal(idle.busy, false);
+  assert.equal(idle.explicit, true, '这一轮真的结束了，壳可以弹通知');
+});
+
+await t('明确终态之后又见在跑：不再是明确空闲', () => {
+  const { state } = makeState();
+  state.note({ type: 'status', sessionId: 'sess_next', streaming: true });
+  state.note({ type: 'turn_end', sessionId: 'sess_next' });
+  assert.equal(state.read('sess_next').explicit, true);
+  state.note({ type: 'turn_start', sessionId: 'sess_next' });
+  assert.equal(state.read('sess_next').busy, true);
+  assert.equal(state.read('sess_next').explicit, false, '新的一轮开始了，上一轮的明确终态不能留着');
+});
+
 await t('过期就忘：10 分钟没更新视为空闲并释放记录', () => {
   const { state, advance } = makeState();
   state.note({ type: 'status', sessionId: 'sess_1', streaming: true });
   advance(TURN_STATE_TTL_MS - 1);
   assert.equal(state.read('sess_1').busy, true);
   advance(2);
-  assert.deepEqual(state.read('sess_1'), { busy: false });
+  assert.deepEqual(state.read('sess_1'), { busy: false, explicit: false });
   assert.equal(state.size(), 0, '过期记录要被删掉，不然内存只会一直涨');
 });
 
@@ -397,7 +468,7 @@ await t('缺 session 参数 → 400；给了就回 busy 与不可缓存头', asy
   const unknown = fakeRes();
   await state.handle({ url: '/gw/turn-state?session=sess_none', headers: {} }, unknown);
   assert.equal(unknown.status, 200);
-  assert.deepEqual(unknown.json(), { busy: false }, '未知会话就是空闲，不多吐字段');
+  assert.deepEqual(unknown.json(), { busy: false, explicit: false }, '未知会话就是空闲且不是明确终态，不多吐字段');
 });
 
 /* ------------------------------------------------------------------ */

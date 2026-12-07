@@ -34,6 +34,17 @@ const UNSUPPORTED_EXTS = new Set(['xls', 'ppt', 'doc']);
  * 超限一律给「下载后打开」，不做半份预览。 */
 export const MAX_TEXT_BYTES = 2 * 1024 * 1024;
 export const MAX_OOXML_BYTES = 32 * 1024 * 1024;
+/**
+ * 预览内嵌图片的体积上限。图片走 <img src>，浏览器原生解码，字节进不去我们的
+ * 任何一道 assertWithinLimit；超大图在手机上直接是内存尖峰。
+ */
+export const MAX_IMAGE_BYTES = 20 * 1024 * 1024;
+/**
+ * PDF 预览的预检上限，与 pdf-preview.js 的 MAX_PDF_BYTES 一致。
+ * 那里是拿到响应之后按 content-length / 字节数判的；这边是看 file.size 的预检，
+ * 连请求都不发就能挡住的场合不必先去下 50MB。两处数字必须相同（有测试锁）。
+ */
+export const MAX_PDF_PREVIEW_BYTES = 50 * 1024 * 1024;
 
 /** 响应头里的 content-length（拿不到就算 0）。 */
 function contentLengthOf(res) {
@@ -85,6 +96,10 @@ function decodeXml(s) {
 /**
  * docx → 段落数组 [{ text, heading }]。
  * 只读正文：w:p 分段，w:t 取字，w:tab 补制表，w:br 换行；表格按行拍平成文本。
+ *
+ * 必须先丢掉域代码再剥标签：Word 把 { PAGE } 这类域存成 <w:instrText>PAGE</w:instrText>，
+ * 它的字面内容不是正文。以前「剥掉所有标签」把这几个字留下来，页脚就显示成
+ * 「第 PAGE 2 页」。fldSimple 的指令在属性里（w:instr="..."），剥标签时自然没了，不受影响。
  */
 export function docxToParagraphs(xml) {
   const out = [];
@@ -94,6 +109,8 @@ export function docxToParagraphs(xml) {
     const body = chunk.split(/<w:p[ /]/)[0];
     const text = decodeXml(
       body
+        .replace(/<w:instrText[^>]*>[\s\S]*?<\/w:instrText>/g, '')
+        .replace(/<w:instrText[^>]*\/>/g, '')
         .replace(/<w:tab\s*\/>/g, '\t')
         .replace(/<w:br\s*\/>/g, '\n')
         .replace(/<[^>]+>/g, ''),
@@ -284,10 +301,14 @@ export async function openFilePreview({
   }
 
   try {
-    // 声明体积先挡一道：连请求都不发，别让手机先白下一遍
+    // 声明体积先挡一道：连请求都不发，别让手机先白下一遍。
+    // 图片和 PDF 也在这道闸里：图片是 <img src> 直接交给浏览器解码，PDF 则要等
+    // 响应回来才能按 content-length 拦（pdf-preview 那边有，但已经白发了请求）。
     const declaredLimit = kind === 'text' || kind === 'markdown'
       ? MAX_TEXT_BYTES
-      : (kind === 'docx' || kind === 'xlsx' || kind === 'pptx' ? MAX_OOXML_BYTES : 0);
+      : (kind === 'docx' || kind === 'xlsx' || kind === 'pptx'
+        ? MAX_OOXML_BYTES
+        : (kind === 'pdf' ? MAX_PDF_PREVIEW_BYTES : (kind === 'image' ? MAX_IMAGE_BYTES : 0)));
     if (declaredLimit) assertWithinLimit(Number(file?.size) || 0, declaredLimit, '文件');
 
     if (kind === 'image') {
@@ -369,7 +390,13 @@ export async function openFilePreview({
         if (!isCurrent()) return;
         // 句柄先落到局部变量：直接写 mounted 会在「旧预览晚到」时盖掉新预览的句柄，
         // 新句柄从此没人销毁（见下面的代次校验）。
-        const handle = await mountPdf({ url: readTarget, container: box });
+        // fallbackUrl 与 fetchReadResponse 同一套：workspace content 按目录名匹配失配
+        // 会回 404，而 PDF 以前是唯一没有这层回退的类型（docx/xlsx/pptx/图片都有）。
+        const handle = await mountPdf({
+          url: readTarget,
+          fallbackUrl: fileUrlFor(file?.filePath),
+          container: box,
+        });
         if (!isCurrent()) {
           if (handle && typeof handle.destroy === 'function') handle.destroy();
           return;

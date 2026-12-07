@@ -372,7 +372,15 @@ function writeDownloadFixture(proj, { code, name, bytes, signerSha256 }) {
     ) + '\n',
     'utf8',
   );
-  fs.writeFileSync(path.join(dir, 'index.html'), '<!doctype html><title>旧下载页</title>\n', 'utf8');
+  fs.writeFileSync(
+    path.join(dir, 'index.html'),
+    // 与已发布事实一致的页面：幂等重发那一组用例要的是「零改动」，所以夹具不能
+    // 拿一个空壳页面充数（那样它会因为「页面内容是旧的」而被重建，反而测不到幂等）。
+    `<!doctype html><title>下载页</title>\n`
+      + `<tr><td>${file}</td><td>${name}</td>`
+      + `<td class="mono">${sha256(bytes).slice(0, 16)}…</td></tr>\n`,
+    'utf8',
+  );
 }
 
 /**
@@ -645,6 +653,79 @@ t('release：重复发同一版本且 APK 字节一致，幂等通过且不动�
     '幂等重发不该重写下载页',
   );
   assert.match(res.output, /幂等|已发布/);
+});
+
+t('release：页面还在但内容是旧的，要按已发布事实重建（P1-13）', () => {
+  const p = makeProject('page-stale', {
+    manifest: { code: 4, name: '0.4' },
+    published: PUBLISHED,
+    distApk: { name: '0.9.10', bytes: PUBLISHED.bytes },
+    keystore: true,
+  });
+  p.setBadging({ versionCode: 13, versionName: '0.9.10' });
+  // 模拟「上次重建断在写文件中途 / 有人改过列表」：文件好好地在，但里面没有这一版。
+  // 只测 Test-Path 的旧逻辑会在这里直接 return，线上就一直挂着旧列表。
+  fs.writeFileSync(
+    path.join(p.proj, 'web', 'download', 'index.html'),
+    '<!doctype html><title>旧下载页</title>\n',
+    'utf8',
+  );
+  const res = p.runRelease(['-VersionName', '0.9.10', '-VersionCode', '13', '-SkipBuild']);
+  expectSuccess(res);
+  const index = fs.readFileSync(path.join(p.proj, 'web', 'download', 'index.html'), 'utf8');
+  assert.match(index, /hana-mobile-0\.9\.10\.apk/, '页面要重建，列表里得出现这一版');
+  assert.match(res.output, /重建/, '要说清楚它重建了，而不是报无改动');
+});
+
+t('release：幂等重发时 latest.json 被删，按已发布事实重建（APK 不动）', () => {
+  // 旧逻辑在这里无条件 return：APK 在、下载页/元数据没了，重发是唯一能补回来的机会，
+  // 却被「幂等无改动」挡住了。
+  const p = makeProject('idempotent-metadata-missing', {
+    manifest: { code: 4, name: '0.4' },
+    published: PUBLISHED,
+    distApk: { name: '0.9.10', bytes: PUBLISHED.bytes },
+    keystore: true,
+  });
+  p.setBadging({ versionCode: 13, versionName: '0.9.10' });
+  const dir = path.join(p.proj, 'web', 'download');
+  const apkPath = path.join(dir, 'hana-mobile-0.9.10.apk');
+  const apkBefore = sha256(fs.readFileSync(apkPath));
+  const latestBefore = p.readLatest();
+
+  fs.rmSync(path.join(dir, 'latest.json'));
+
+  const res = p.runRelease(['-VersionName', '0.9.10', '-VersionCode', '13', '-SkipBuild']);
+  expectSuccess(res);
+  assert.ok(fs.existsSync(path.join(dir, 'latest.json')), 'latest.json 应被重建');
+  const rebuilt = p.readLatest();
+  assert.equal(rebuilt.file, latestBefore.file);
+  assert.equal(rebuilt.versionCode, 13);
+  assert.equal(rebuilt.sha256, latestBefore.sha256);
+  assert.equal(sha256(fs.readFileSync(apkPath)), apkBefore, 'APK 字节不该被动');
+  // 元数据被删之后 $republish 已经为假，走的是正常发版路径（也是重建），
+  // 不要求专门的「重建」文案，只要结果对。
+});
+
+t('release：幂等重发时下载页被删，也要重建', () => {
+  const p = makeProject('idempotent-page-missing', {
+    manifest: { code: 4, name: '0.4' },
+    published: PUBLISHED,
+    distApk: { name: '0.9.10', bytes: PUBLISHED.bytes },
+    keystore: true,
+  });
+  p.setBadging({ versionCode: 13, versionName: '0.9.10' });
+  const dir = path.join(p.proj, 'web', 'download');
+  const indexPath = path.join(dir, 'index.html');
+  const latestBefore = p.readLatestRaw();
+
+  fs.rmSync(indexPath);
+
+  const res = p.runRelease(['-VersionName', '0.9.10', '-VersionCode', '13', '-SkipBuild']);
+  expectSuccess(res);
+  assert.ok(fs.existsSync(indexPath), '下载页应被重建');
+  assert.match(fs.readFileSync(indexPath, 'utf8'), /hana-mobile-0\.9\.10\.apk/);
+  assert.equal(p.readLatestRaw(), latestBefore, '元数据本来就对，不该被重写');
+  assert.match(res.output, /重建/);
 });
 
 t('release：同版本码但 APK 不是同一份（同码异包）必须拒绝', () => {

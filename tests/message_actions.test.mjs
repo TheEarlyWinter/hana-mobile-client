@@ -145,6 +145,16 @@ class MockElement {
     return this.querySelectorAll(selector)[0] || null;
   }
 
+  /** 标准 Node.contains：含自身与全部后代。生产代码用原生 contains 判断“在卡片内”。 */
+  contains(node) {
+    let current = node || null;
+    while (current) {
+      if (current === this) return true;
+      current = current.parentNode || null;
+    }
+    return false;
+  }
+
   focus() {
     if (this.ownerDocument) this.ownerDocument.activeElement = this;
   }
@@ -1041,6 +1051,90 @@ await t('分支轻浮卡：只展示子对话与分支两项，含未落盘禁�
   assert.equal(runs[0].action.id, 'create-sub-conversation');
 
   menu.destroy();
+});
+
+/* 分支浮卡外点：外壳命中透传后，卡外轻点必须在 body 捕获阶段被吃掉再关闭。 */
+
+function clickEvent(target) {
+  return {
+    type: 'click',
+    target,
+    prevented: 0,
+    stopped: 0,
+    immediate: 0,
+    preventDefault() { this.prevented += 1; },
+    stopPropagation() { this.stopped += 1; },
+    stopImmediatePropagation() { this.stopped += 1; this.immediate += 1; },
+  };
+}
+
+function makeAnchor(doc) {
+  const anchor = doc.createElement('button');
+  anchor.classList = {
+    _set: new Set(),
+    add(c) { this._set.add(c); },
+    remove(c) { this._set.delete(c); },
+    contains(c) { return this._set.has(c); },
+  };
+  return anchor;
+}
+
+await t('分支浮卡：body 捕获 click 只注册一次，卡外轻点消费后关闭，destroy 后不再吞点击', () => {
+  const doc = createMockDocument();
+  const runs = [];
+  const menu = openMenu(doc, runs);
+  const anchor = makeAnchor(doc);
+  const branchContext = { session: { ...SESSION, namespace: 'home' }, streaming: false, enableSessionBranches: true };
+  const assistantTarget = { role: 'assistant_turn', turnInputEntryId: 'raw-u-21' };
+  const message = { ...LAST_ASSISTANT, forkTarget: assistantTarget };
+  const bodyClicks = () => doc.body._listeners.get('click') || [];
+
+  // 没打开过分支浮卡时，body 上不该有捕获监听
+  assert.equal(bodyClicks().length, 0, '未创建分支浮卡前不注册 body 监听');
+
+  assert.equal(menu.openBranchMenu({ message, context: branchContext, anchor }), true);
+  assert.equal(bodyClicks().length, 1, 'body 捕获 click 只建一次');
+
+  // 反复开合不重复注册
+  menu.close();
+  assert.equal(menu.openBranchMenu({ message, context: branchContext, anchor }), true);
+  assert.equal(bodyClicks().length, 1, '重复开合不叠加监听');
+
+  // 卡外轻点：消费该次点击并关闭
+  const outside = doc.createElement('div');
+  const outsideEvent = clickEvent(outside);
+  doc.body.dispatchEvent(outsideEvent);
+  assert.equal(outsideEvent.prevented, 1, '卡外轻点要阻止默认行为，别让底层按钮接手');
+  assert.ok(outsideEvent.stopped >= 1, '卡外轻点要停止传播');
+  assert.equal(menu.isOpen(), false, '卡外轻点后浮卡关闭');
+  assert.equal(runs.length, 0, '卡外轻点不触发任何动作');
+
+  // 浮卡已关闭时，普通点击不能被吞
+  const freeEvent = clickEvent(outside);
+  doc.body.dispatchEvent(freeEvent);
+  assert.equal(freeEvent.prevented, 0, '未打开时不能吞点击');
+  assert.equal(freeEvent.stopped, 0, '未打开时不能停止传播');
+
+  // 卡内点击：不消费，且按钮自己的动作照常执行一次
+  assert.equal(menu.openBranchMenu({ message, context: branchContext, anchor }), true);
+  const subBtn = doc.body.querySelector('.msg-branch-pop').querySelector('[data-action="create-sub-conversation"]');
+  const insideEvent = clickEvent(subBtn);
+  doc.body.dispatchEvent(insideEvent);
+  assert.equal(insideEvent.prevented, 0, '卡内点击不能被外层吞掉');
+  assert.equal(insideEvent.stopped, 0, '卡内点击不能被停止传播');
+  assert.equal(menu.isOpen(), true, '卡内点击不关闭浮卡');
+  subBtn.dispatchEvent({ type: 'click' });
+  assert.equal(runs.length, 1, '卡内项各执行一次');
+  assert.equal(runs[0].action.id, 'create-sub-conversation');
+  assert.equal(menu.isOpen(), false);
+
+  // destroy：移除 body 监听，且之后不再吞点击
+  menu.destroy();
+  assert.equal(bodyClicks().length, 0, 'destroy 必须移除 body 捕获监听');
+  const afterDestroyEvent = clickEvent(outside);
+  doc.body.dispatchEvent(afterDestroyEvent);
+  assert.equal(afterDestroyEvent.prevented, 0, 'destroy 后不能再吞点击');
+  assert.equal(afterDestroyEvent.stopped, 0);
 });
 
 if (bad > 0) {

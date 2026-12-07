@@ -17,6 +17,42 @@
 const DEFAULT_HEAD_TIMEOUT_MS = 10_000;
 const PKG_ROUTE = '/gw/card-pkg/';
 
+/** task_card 的状态文案：未知值一律按 running 兜底，不把服务端的新枚举直接甩给用户。 */
+const TASK_STATUS_LABEL = Object.freeze({
+  running: '进行中',
+  completed: '已完成',
+  failed: '失败',
+  aborted: '已中止',
+});
+
+function taskStatusLabel(status) {
+  return TASK_STATUS_LABEL[String(status || '')] || TASK_STATUS_LABEL.running;
+}
+
+/**
+ * 判定一张通话卡属于哪种：原生任务卡 / 原生便签 / 其余（HTML 与卡片包都算 interactive）。
+ * `taskId` 与 `text` 是这两类卡的识别凭据，缺了就当普通卡，避免把半成品当原生卡渲染。
+ */
+export function casualCardKindOf(card) {
+  const block = card && card.block;
+  if (block && typeof block === 'object') {
+    if (block.type === 'task_card' && typeof block.taskId === 'string') return 'task_card';
+    if (block.type === 'chat_note' && typeof block.text === 'string') return 'chat_note';
+  }
+  return 'interactive';
+}
+
+/**
+ * 能不能「保存到聊天」。
+ *
+ * 服务端 saveCallCardToCasual 会把任意 blockJson 强行改写成 interactive_card + code:''，
+ * 所以 task_card / chat_note 一旦被保存，用户得到的就是一张空白卡。
+ * 这两类卡片的保存入口必须在通话层与历史抽屉两侧都收掉。
+ */
+export function isSaveableCallCard(card) {
+  return casualCardKindOf(card) === 'interactive';
+}
+
 /**
  * @param {object} deps
  * @param {Document} deps.document
@@ -26,6 +62,9 @@ const PKG_ROUTE = '/gw/card-pkg/';
  * @param {(dirPath: string | null, options?: object) => { node: HTMLElement, iframe: HTMLIFrameElement, dispose: () => void }} deps.renderCardByPath
  * @param {string | null} [deps.locationHref] 当前页面地址；不传就读全局 location
  * @param {number} [deps.headTimeoutMs]
+ * @param {(sessionId: string) => void} [deps.onOpenSession] task_card 的「查看会话」
+ * @param {(text: string) => void} [deps.copyText] 复制结果 / 便签正文
+ * @param {(text: string) => void} [deps.onNotice] 环境不支持时的轻提示
  */
 export function createCasualCardRenderer({
   document: doc,
@@ -35,6 +74,9 @@ export function createCasualCardRenderer({
   renderCardByPath,
   locationHref = null,
   headTimeoutMs = DEFAULT_HEAD_TIMEOUT_MS,
+  onOpenSession = null,
+  copyText = null,
+  onNotice = null,
 }) {
   if (!doc) throw new TypeError('createCasualCardRenderer 需要 document');
   if (typeof renderCard !== 'function') throw new TypeError('createCasualCardRenderer 需要 renderCard');
@@ -104,6 +146,205 @@ export function createCasualCardRenderer({
   }
 
   /**
+   * 原生任务卡：后台活的进度与结果。
+   * 返回的 update() 只改文本与属性，不重建外层——card_update 会反复来，重建会把用户的展开态抹掉。
+   */
+  function mountTaskCard(card, mount) {
+    const RESULT_CLAMP = 180;
+    const root = el('div', 'casual-native-card casual-task-card');
+    const head = el('div', 'casual-native-head');
+    const titleEl = el('div', 'casual-native-title');
+    const badge = el('span', 'casual-native-badge');
+    head.appendChild(titleEl);
+    head.appendChild(badge);
+    const metaEl = el('div', 'casual-native-meta');
+    const summaryEl = el('div', 'casual-native-summary');
+    const resultWrap = el('div', 'casual-native-result');
+    const resultTextEl = el('div', 'casual-native-result-text');
+    const toggleBtn = el('button', 'casual-native-toggle', '展开全文');
+    toggleBtn.type = 'button';
+    resultWrap.appendChild(resultTextEl);
+    resultWrap.appendChild(toggleBtn);
+    const actions = el('div', 'casual-native-actions');
+    const copyBtn = el('button', 'casual-native-action', '复制结果');
+    copyBtn.type = 'button';
+    actions.appendChild(copyBtn);
+    const openBtn = el('button', 'casual-native-action', '查看会话');
+    openBtn.type = 'button';
+
+    root.appendChild(head);
+    root.appendChild(metaEl);
+    root.appendChild(summaryEl);
+    root.appendChild(resultWrap);
+    root.appendChild(actions);
+
+    /** @type {{ title?: string, status?: string, targetDeviceName?: string, targetAgentName?: string,
+     *   summary?: string, resultText?: string, targetSessionId?: string }} */
+    let block = {};
+    let currentCard = card;
+    let expanded = false;
+    let copyTimer = null;
+    let disposed = false;
+
+    const paint = () => {
+      const b = block && typeof block === 'object' ? block : {};
+      titleEl.textContent = String(b.title || (currentCard && currentCard.title) || '后台任务');
+      const status = String(b.status || 'running');
+      badge.textContent = taskStatusLabel(status);
+      badge.dataset.status = status;
+      const meta = [b.targetDeviceName, b.targetAgentName]
+        .filter((v) => typeof v === 'string' && v.trim())
+        .join(' · ');
+      metaEl.textContent = meta;
+      metaEl.hidden = !meta;
+      const summary = typeof b.summary === 'string' ? b.summary : '';
+      summaryEl.textContent = summary;
+      summaryEl.hidden = !summary;
+      const result = typeof b.resultText === 'string' ? b.resultText : '';
+      const long = result.length > RESULT_CLAMP;
+      resultTextEl.textContent = long && !expanded ? `${result.slice(0, RESULT_CLAMP)}…` : result;
+      resultWrap.hidden = !result;
+      toggleBtn.hidden = !long;
+      toggleBtn.textContent = expanded ? '收起' : '展开全文';
+      const canOpen = Boolean(b.targetSessionId) && typeof onOpenSession === 'function';
+      if (canOpen && !openBtn.parentNode) actions.appendChild(openBtn);
+      if (!canOpen && openBtn.parentNode) actions.removeChild(openBtn);
+      openBtn.hidden = !canOpen;
+    };
+
+    toggleBtn.addEventListener('click', () => {
+      expanded = !expanded;
+      paint();
+    });
+    copyBtn.addEventListener('click', () => {
+      const b = block && typeof block === 'object' ? block : {};
+      const text = String(b.resultText || b.summary || '');
+      if (typeof copyText === 'function') {
+        try {
+          copyText(text);
+        } catch {
+          // 复制失败不影响卡片本身
+        }
+      } else if (typeof onNotice === 'function') {
+        onNotice('当前环境不支持复制');
+      }
+      copyBtn.textContent = '已复制';
+      if (copyTimer) clearTimeout(copyTimer);
+      copyTimer = setTimeout(() => {
+        copyTimer = null;
+        if (!disposed) copyBtn.textContent = '复制结果';
+      }, 1500);
+      if (copyTimer && typeof copyTimer.unref === 'function') copyTimer.unref();
+    });
+    openBtn.addEventListener('click', () => {
+      const b = block && typeof block === 'object' ? block : {};
+      if (!b.targetSessionId || typeof onOpenSession !== 'function') return;
+      onOpenSession(String(b.targetSessionId));
+    });
+
+    block = card && card.block && typeof card.block === 'object' ? card.block : {};
+    paint();
+    mount.appendChild(root);
+
+    return {
+      dispose() {
+        if (disposed) return;
+        disposed = true;
+        if (copyTimer) clearTimeout(copyTimer);
+        copyTimer = null;
+        mount.textContent = '';
+      },
+      update(nextCard) {
+        if (disposed) return;
+        currentCard = nextCard;
+        block = nextCard && nextCard.block && typeof nextCard.block === 'object' ? nextCard.block : {};
+        paint();
+      },
+    };
+  }
+
+  /** 原生便签卡：助手把内容发到闲聊后的只读回执。 */
+  function mountChatNote(card, mount) {
+    const root = el('div', 'casual-native-card casual-note-card');
+    const head = el('div', 'casual-native-head');
+    const titleEl = el('div', 'casual-native-title');
+    const badge = el('span', 'casual-native-badge', '已发到聊天');
+    head.appendChild(titleEl);
+    head.appendChild(badge);
+    const bodyEl = el('div', 'casual-native-text');
+    const attachWrap = el('div', 'casual-native-attachments');
+    const actions = el('div', 'casual-native-actions');
+    const copyBtn = el('button', 'casual-native-action', '复制内容');
+    copyBtn.type = 'button';
+    actions.appendChild(copyBtn);
+
+    root.appendChild(head);
+    root.appendChild(bodyEl);
+    root.appendChild(attachWrap);
+    root.appendChild(actions);
+
+    /** @type {{ title?: string, text?: string, attachments?: Array<{ name?: string, isDirectory?: boolean, mime?: string, kind?: string }> }} */
+    let block = {};
+    let currentCard = card;
+    let disposed = false;
+
+    const paintAttachments = () => {
+      attachWrap.textContent = '';
+      const list = Array.isArray(block.attachments) ? block.attachments : [];
+      attachWrap.hidden = list.length === 0;
+      for (const item of list) {
+        const isDir = Boolean(item && (item.isDirectory === true || item.kind === 'directory'));
+        const chip = el('div', isDir ? 'casual-native-attachment is-directory' : 'casual-native-attachment');
+        chip.appendChild(el('span', 'casual-native-attachment-name', String((item && item.name) || '附件')));
+        if (isDir) chip.appendChild(el('span', 'casual-native-attachment-tag', '文件夹'));
+        attachWrap.appendChild(chip);
+      }
+    };
+
+    const paint = () => {
+      const b = block && typeof block === 'object' ? block : {};
+      titleEl.textContent = String(b.title || (currentCard && currentCard.title) || '便签');
+      const text = typeof b.text === 'string' ? b.text : '';
+      bodyEl.textContent = text;
+      bodyEl.hidden = !text;
+      copyBtn.hidden = !text;
+      paintAttachments();
+    };
+
+    copyBtn.addEventListener('click', () => {
+      const b = block && typeof block === 'object' ? block : {};
+      const text = typeof b.text === 'string' ? b.text : '';
+      if (typeof copyText === 'function') {
+        try {
+          copyText(text);
+        } catch {
+          // 复制失败不影响卡片本身
+        }
+      } else if (typeof onNotice === 'function') {
+        onNotice('当前环境不支持复制');
+      }
+    });
+
+    block = card && card.block && typeof card.block === 'object' ? card.block : {};
+    paint();
+    mount.appendChild(root);
+
+    return {
+      dispose() {
+        if (disposed) return;
+        disposed = true;
+        mount.textContent = '';
+      },
+      update(nextCard) {
+        if (disposed) return;
+        currentCard = nextCard;
+        block = nextCard && nextCard.block && typeof nextCard.block === 'object' ? nextCard.block : {};
+        paint();
+      },
+    };
+  }
+
+  /**
    * 把一张卡片挂进 mount。
    * @param {{ cardId?: string, title?: string, block?: unknown }} card
    * @param {HTMLElement} mount
@@ -116,6 +357,12 @@ export function createCasualCardRenderer({
 
     const title = (card && card.title) || '卡片';
     const cardId = (card && card.cardId) || '';
+
+    // 协议层原生卡优先：它们不是 HTML，也不该进 iframe。
+    const kind = casualCardKindOf(card);
+    if (kind === 'task_card') return mountTaskCard(card, mount);
+    if (kind === 'chat_note') return mountChatNote(card, mount);
+
     let disposed = false;
     /** @type {{ node: HTMLElement, dispose?: () => void } | null} */
     let rendered = null;

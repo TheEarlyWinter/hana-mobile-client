@@ -22,6 +22,7 @@ import net from 'node:net';
 import { LOG_WS_BODY, UPSTREAM, WS_UPSTREAM_TIMEOUT_MS } from './config.mjs';
 import { WS_FRAME_BODY_MAX } from './logger.mjs';
 import { isCallWsPath, isWsPath, stripHopByHopHeaders } from './security-policy.mjs';
+import { createSessionConnectionRegistry } from './session-connections.mjs';
 import {
   checkReadAuth,
   isLocalAuthEnabled,
@@ -188,8 +189,23 @@ export function describeSessionFrameHead(head) {
 export function describeSessionChange(payload) {
   if (!payload || payload.length === 0) return null;
   const head = payload.subarray(0, FRAME_HEAD_SCAN).toString('utf8');
-  const frame = describeSessionFrameHead(head);
-  if (frame?.type === 'stream_resume' && hasActiveStreamResume(head)) {
+  return sessionChangeFromFrame(describeSessionFrameHead(head), head);
+}
+
+/**
+ * 从已解析的帧头判断「这个会话变了」。
+ *
+ * 抽出来的原因：扫描器手里已经有 frame 与 head，它以前自己内联了一遍
+ * sessionCoordinates(..., { onlyWhenChanged: true })，于是 stream_resume 的豁免分支
+ * 只存在于这个导出函数里，实际运行时从来走不到——续流里带回来的未落盘事件不会
+ * 让旧快照失效，手机继续拿缓存里的旧历史。两处判定必须共用同一份。
+ *
+ * @param {{ type: string, sessionId?: string, path?: string }|null} frame
+ * @param {string} head
+ */
+function sessionChangeFromFrame(frame, head) {
+  if (!frame) return null;
+  if (frame.type === 'stream_resume' && hasActiveStreamResume(head)) {
     return sessionCoordinates(frame, { onlyWhenChanged: false });
   }
   return sessionCoordinates(frame, { onlyWhenChanged: true });
@@ -436,10 +452,13 @@ function makeWsFrameScanner(
       }
       if (sniffThis) {
         // 帧头只解一次码，两个嗅探共用（帧里有几十 MB base64 时这一句就是白花的时间）。
-        const frame = describeSessionFrameHead(payload.subarray(0, FRAME_HEAD_SCAN).toString('utf8'));
+        const head = payload.subarray(0, FRAME_HEAD_SCAN).toString('utf8');
+        const frame = describeSessionFrameHead(head);
         if (frame) {
           if (wantsActivity) {
-            const activity = sessionCoordinates(frame, { onlyWhenChanged: true });
+            // 与 describeSessionChange 共用同一条判定：两处各写一遍的后果是
+            // stream_resume 的豁免只在测试里成立，续流带回的未落盘事件不让缓存失效。
+            const activity = sessionChangeFromFrame(frame, head);
             if (activity) onSessionActivity(activity);
           }
           if (wantsTurnFrame) onSessionFrame(frame);
@@ -494,6 +513,7 @@ export function createWebsocketProxy({
   frameLog = null,
   onSessionActivity = null,
   onSessionFrame = null,
+  onSessionRevoked = null,
 }) {
   /** 两个 sink 都不能把异常扫回中继里。 */
   const safeWrite = (sink, entry) => {
@@ -513,6 +533,32 @@ export function createWebsocketProxy({
   /** 回合状态同理：状态记错最多漏一条通知，绝不能把 WS 中继搞断。 */
   const notifySessionFrame = (frame) => safeWrite(onSessionFrame, frame);
 
+  /**
+   * 已建立（含升级在途）的隧道按会话标识登记。
+   *
+   * 主键是 tokenHash（sha256 摘要，不可逆），索引本身不存令牌原文。
+   * 为什么需要这一层见 session-connections.mjs 的模块注释。
+   */
+  const sessionConnections = createSessionConnectionRegistry();
+
+  function revokeSessionConnections(sessionKey) {
+    const count = sessionConnections.revoke(sessionKey);
+    if (count > 0) {
+      // 只记条数，不记会话标识与凭据。
+      writeLog({ level: 'info', kind: 'ws', event: 'session_revoked', connections: count });
+    }
+    return count;
+  }
+
+  if (typeof onSessionRevoked === 'function') {
+    // 订阅失败只是少了主动回收，不影响任何一条正常连接的科学性
+    try {
+      onSessionRevoked(revokeSessionConnections);
+    } catch {
+      // 同上
+    }
+  }
+
   async function handleUpgrade(req, socket, head) {
     let clientGone = false;
     let upstreamSocket = null;
@@ -524,6 +570,10 @@ export function createWebsocketProxy({
     let openedAt = 0;
     let closeLogged = false;
     let errorLogged = false;
+    /** 这条隧道归属的会话（tokenHash）；非本地认证模式或鉴权前为 null。 */
+    let sessionKey = null;
+    /** 提前声明：shutdown 可能在登记之前就被触发（客户端在鉴权途中断开）。 */
+    let unregisterSession = () => {};
 
     const logWsError = (errorCode, error) => {
       if (errorLogged) return;
@@ -541,6 +591,7 @@ export function createWebsocketProxy({
     const shutdown = ({ graceful = false } = {}) => {
       if (finished) return;
       finished = true;
+      unregisterSession();
       if (handshakeTimer) clearTimeout(handshakeTimer);
       handshakeTimer = null;
       handshakeBuffer = Buffer.alloc(0);
@@ -565,6 +616,25 @@ export function createWebsocketProxy({
     socket.on('close', onClientGone);
     socket.on('error', onClientGone);
 
+    /**
+     * 会话归属登记：鉴权成功就挂到按会话索引的回收表上。
+     *
+     * 升级在途也算在内：会话在握手还没完成时被撤销，这里能把半开的这一条一起收掉；
+     * 收尾统一走 shutdown，所以「自然断开 / 服务器停服 / 升级取消 / 登出」只有一条路径。
+     */
+    let releaseSession = () => {};
+    const registerSession = (key) => {
+      if (!key) return;
+      sessionKey = key;
+      releaseSession = sessionConnections.add(key, shutdown);
+    };
+    unregisterSession = () => {
+      if (!sessionKey) return;
+      releaseSession();
+      releaseSession = () => {};
+      sessionKey = null;
+    };
+
     // 只允许 /ws 与 /ws/call（query 可以）；其它 upgrade 路径在碰上游之前就拒绝。
     if (!isWsPath(req.url || '')) {
       rejectUpgrade(socket, 404, 'not found');
@@ -587,6 +657,9 @@ export function createWebsocketProxy({
       rejectUpgrade(socket, auth.status, auth.status === 401 ? 'unauthorized' : 'auth service unavailable');
       return;
     }
+    // 会话归属从这一刻开始：后面每一次 await 醒来都会重新看到 finished，
+    // 所以会话在握手途中被撤销时，这里不会“收完了还继续连上游”。
+    registerSession(auth.sessionKey);
 
     const localAuthMode = isLocalAuthEnabled();
     let bearerToken = null;

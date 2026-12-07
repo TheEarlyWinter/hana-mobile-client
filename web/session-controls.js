@@ -68,6 +68,59 @@ export function isCompactSlashCommand(text) {
   return typeof text === 'string' && text.trim() === '/compact';
 }
 
+/** 去掉小数尾部的 0 与孤立的小数点：`18.20` → `18.2`、`1.00` → `1`。 */
+function trimFixed(value, digits) {
+  const fixed = value.toFixed(digits);
+  return fixed.includes('.') ? fixed.replace(/\.?0+$/, '') : fixed;
+}
+
+/**
+ * 把 token 数格式化成手机上读得下的短写法。
+ *
+ * 契约（1.6.30-beta 的 context_usage 实数展示）：
+ *   - 非有限数 / 负数 → ''（未知就是未知，绝不显示 0）
+ *   - < 1000 → 整数原样（0 / 850）
+ *   - < 1000000 → `k`：≥ 100_000 取整（200k），其余 1 位小数去尾零（18.2k / 1k）
+ *   - ≥ 1000000 → `M`：最多 2 位小数去尾零（1M / 1.25M）
+ *
+ * @param {unknown} value
+ * @returns {string}
+ */
+export function formatTokenCount(value) {
+  if (typeof value !== 'number' || !Number.isFinite(value) || value < 0) return '';
+  if (value < 1000) return String(Math.round(value));
+  if (value < 1_000_000) {
+    const k = value / 1000;
+    return k >= 100 ? `${Math.round(k)}k` : `${trimFixed(k, 1)}k`;
+  }
+  return `${trimFixed(value / 1_000_000, 2)}M`;
+}
+
+/**
+ * 上下文用量的一行摘要：`18.2k / ~200k · 9%`。
+ *
+ * 窗口未知（null / 0）时不拼 `/ 0`，退回只报百分比或只报 tokens；
+ * 全都未知就返回空串，调用方据此不渲染用量块（绝不用假 0 / 0 占位）。
+ *
+ * @param {{ tokens?: unknown, contextWindow?: unknown, percent?: unknown, contextWindowEstimated?: unknown }} [usage]
+ * @returns {string}
+ */
+export function formatContextUsageSummary(usage = {}) {
+  const { tokens, contextWindow, percent, contextWindowEstimated } = usage || {};
+  const hasTokens = typeof tokens === 'number' && Number.isFinite(tokens) && tokens >= 0;
+  const hasWindow = typeof contextWindow === 'number' && Number.isFinite(contextWindow) && contextWindow > 0;
+  const hasPercent = typeof percent === 'number' && Number.isFinite(percent);
+
+  if (hasTokens && hasWindow) {
+    const est = contextWindowEstimated === true ? '~' : '';
+    const ratio = `${formatTokenCount(tokens)} / ${est}${formatTokenCount(contextWindow)}`;
+    return hasPercent ? `${ratio} · ${Math.round(percent)}%` : ratio;
+  }
+  if (hasPercent) return `${Math.round(percent)}%`;
+  if (hasTokens) return `${formatTokenCount(tokens)} tokens`;
+  return '';
+}
+
 /**
  * 格式化会话记忆状态短标签（用于副标题与只读提示）。
  *
@@ -275,6 +328,10 @@ export function createSessionControls(options) {
     tokensAfter: /** @type {number | null} */ (null),
     contextWindow: /** @type {number | null} */ (null),
     contextPercent: /** @type {number | null} */ (null),
+    // 1.6.30-beta：context_usage 会带 tokens 与「窗口是估算值」的标记。
+    // 服务端只下发 tokens 总数，没有文本/图片拆分字段，所以这里也只有总数。
+    contextTokens: /** @type {number | null} */ (null),
+    contextWindowEstimated: false,
 
     planEnabled: false,
     permissionMode: /** @type {string} */ ('auto'),
@@ -878,11 +935,33 @@ export function createSessionControls(options) {
       state.lastCompactionReason = ev.reason ?? state.lastCompactionReason;
       state.lastCompactionMode = ev.mode || state.lastCompactionMode;
       if (Number.isFinite(ev.tokens)) state.tokensAfter = ev.tokens;
+      // 压缩收尾也带一份实时用量：浮层的实数与百分比跟着一起更新。
+      if (Number.isFinite(ev.tokens) && ev.tokens >= 0) state.contextTokens = ev.tokens;
       if (Number.isFinite(ev.contextWindow)) state.contextWindow = ev.contextWindow;
-      if (Number.isFinite(ev.percent)) state.contextPercent = ev.percent;
+      if (Number.isFinite(ev.percent)) state.contextPercent = Math.round(ev.percent);
       if (ev.aborted) {
         notify('上下文压缩已中断', 'info');
       }
+      emitChange();
+      return true;
+    }
+
+    if (type === 'context_usage') {
+      if (!matchesActiveSession(ev)) return true;
+      // 服务端的三种取值：数字 = 有值；null = 明确未知（要清空）；缺字段 = 保留旧值。
+      if (Number.isFinite(ev.tokens) && ev.tokens >= 0) state.contextTokens = ev.tokens;
+      else if (ev.tokens === null) state.contextTokens = null;
+
+      if (Number.isFinite(ev.contextWindow) && ev.contextWindow > 0) state.contextWindow = ev.contextWindow;
+      else if (ev.contextWindow === null) state.contextWindow = null;
+
+      if (Number.isFinite(ev.percent)) state.contextPercent = Math.round(ev.percent);
+      else if (ev.percent === null) state.contextPercent = null;
+
+      // 只有「窗口有值时」才谈得上估算标记；窗口被清空，标记也必须回到 false。
+      if (ev.contextWindow != null) state.contextWindowEstimated = ev.contextWindowEstimated === true;
+      else if (ev.contextWindow === null) state.contextWindowEstimated = false;
+
       emitChange();
       return true;
     }
@@ -1024,8 +1103,53 @@ export function createSessionControls(options) {
       surface.appendChild(tierSection);
     }
 
-    // 4. 上下文压缩 (/compact)
+    // 4. 上下文用量 + 压缩 (/compact)
     const compactSection = el('div', 'sc-section sc-compact-section');
+
+    /*
+     * 实时用量：只有真的拿到数字才画这一块。
+     * 全空时（老会话可能永远拿不到用量）宁可什么都不显示，也不写「0 / 0 · 0%」。
+     */
+    const usageText = formatContextUsageSummary({
+      tokens: state.contextTokens,
+      contextWindow: state.contextWindow,
+      percent: state.contextPercent,
+      contextWindowEstimated: state.contextWindowEstimated,
+    });
+    if (usageText) {
+      const estimated = state.contextWindowEstimated === true;
+      const box = el('div', `sc-context-box${estimated ? ' is-estimated' : ''}`);
+      box.setAttribute('data-estimated', estimated ? 'true' : 'false');
+
+      const boxHead = el('div', 'sc-context-head');
+      boxHead.appendChild(el('span', 'sc-section-label', '上下文用量'));
+      const valueEl = el('span', 'sc-context-value', usageText);
+      if (estimated) valueEl.setAttribute('title', '模型上下文窗口为估算值');
+      boxHead.appendChild(valueEl);
+      box.appendChild(boxHead);
+
+      // 百分比优先用服务端报的，没有就用 tokens / contextWindow 兜底，钳在 [0, 100]。
+      const hasPercent = Number.isFinite(state.contextPercent);
+      const derived = Number.isFinite(state.contextTokens)
+        && Number.isFinite(state.contextWindow)
+        && state.contextWindow > 0
+        ? (state.contextTokens / state.contextWindow) * 100
+        : null;
+      const ratio = hasPercent ? state.contextPercent : derived;
+      if (Number.isFinite(ratio)) {
+        const width = Math.min(100, Math.max(0, Math.round(ratio)));
+        const tone = width >= 92 ? ' is-high' : width >= 80 ? ' is-warn' : '';
+        const bar = el('div', 'sc-context-bar');
+        bar.setAttribute('aria-hidden', 'true');
+        const fill = el('div', `sc-context-fill${tone}`);
+        fill.style.width = `${width}%`;
+        bar.appendChild(fill);
+        box.appendChild(bar);
+      }
+
+      compactSection.appendChild(box);
+    }
+
     const hasSession = Boolean(activeSession && (activeSession.sessionId || activeSession.path || activeSession.sessionPath));
     const compactBtn = /** @type {HTMLButtonElement} */ (el(
       'button',
@@ -1142,6 +1266,8 @@ export function createSessionControls(options) {
     state.tokensAfter = null;
     state.contextWindow = null;
     state.contextPercent = null;
+    state.contextTokens = null;
+    state.contextWindowEstimated = false;
 
     state.planEnabled = false;
     state.permissionMode = 'auto';

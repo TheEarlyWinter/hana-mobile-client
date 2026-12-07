@@ -429,6 +429,8 @@ public class MainActivity extends Activity {
 
     /** 排队和投递只在主线程；provider 查询和文件复制在串行工作线程。 */
     private final ExecutorService shareWorker = Executors.newSingleThreadExecutor();
+    /** 下载文件名冲突判定的后台线程：查 DownloadManager 全表 + 逐个 File.exists 都是同步 IO。 */
+    private final ExecutorService downloadNameWorker = Executors.newSingleThreadExecutor();
     private final ArrayDeque<PendingShare> pendingShares = new ArrayDeque<>();
     private int outstandingShares;
     private final ConcurrentHashMap<String, StagedShareBlob> shareBlobs = new ConcurrentHashMap<>();
@@ -463,6 +465,17 @@ public class MainActivity extends Activity {
     private String voiceCallAgentName = "";
     private String voiceCallRoute = VoiceCallService.ROUTE_SPEAKER;
     /** 这一通是不是替页面把屏幕常亮打开了（挂断时只关自己打开的那一次）。 */
+    /** 页面自己要的常亮（生成中）。与通话的常亮分开记：两边各自撤，互不覆盖。 */
+    private boolean screenKeptOnByPage;
+
+    /**
+     * 音频焦点回调。VoiceCallService 只持 WeakReference，强引用必须由这里拿住：
+     * 以前是注册时现场 new 一个 lambda，注册完就没人引用它了，一次 GC 之后
+     * 「焦点丢了」再也报不到页面——用户看到的是「来电了但通话还在出声」。
+     */
+    private final VoiceCallService.AudioFocusListener voiceCallFocusListener =
+            permanent -> runOnUiThread(() -> postVoiceCallAudioFocusLost(permanent));
+
     private boolean voiceCallKeptScreenOn;
     /** 重投端口用的定时器；Activity 销毁时清掉。 */
     private Handler bridgeHandler;
@@ -481,8 +494,25 @@ public class MainActivity extends Activity {
      * 拿它当完成会立刻误报一条。
      */
     private boolean turnWatchSawBusy;
+    /**
+     * 这一轮里是否已经记过一次「推断空闲」。
+     * 推断空闲不再收掉盯梢，所以每 5 秒一拍会重复进入那个分支；日志只该记第一次，
+     * 否则 10 分钟下来能刷一百多条一样的行。
+     */
+    private boolean turnWatchNotedInferred;
     /** 盯梢代次：arm / disarm 都 +1，迟到的网络回执据此作废。 */
     private int turnWatchRound;
+    /**
+     * 每一拍请求的单调序号（发请求时分配）与已处理到的水位。
+     *
+     * 为什么要这道门：每拍是先排下一拍、再发请求，而连接和读取各有 4s 超时
+     * （最坏 8s > 5s 间隔），TURN_WATCH_MAX_INFLIGHT 又允许 2 个并发。慢的那拍
+     * 带着「早先那一刻」的快照晚到，而 turnWatchSawBusy 已经被快的那拍置位
+     * ——一个 8 秒前的 idle 就会被当成「刚跑完」，弹出一条假完成通知。
+     * 序号比到达顺序可靠：只认比已处理样本更新的一拍，晚到的旧快照直接丢。
+     */
+    private int turnWatchSampleSeq;
+    private int turnWatchAppliedSeq;
     /** 下一拍的盛行；disarm 时从 Handler 上摘掉。 */
     private Runnable turnWatchTick;
     /**
@@ -511,6 +541,15 @@ public class MainActivity extends Activity {
      * cookie 即使中途换了，401 也会让这一轮 disarm、下一轮重读。
      */
     private String turnWatchCookie = "";
+
+    /**
+     * 这一轮盯梢绑定的站点（scheme://host:port），和 cookie 一起在 arm 时快照。
+     *
+     * 为什么不能每次轮询现算 originOf(startUrl)：切站只改 startUrl，而 cookie 是 arm 时
+     * 抓的字符串。两者若来自不同站点，这一拍就是把旧站的登录令牌送到新站主机的请求头里。
+     * 请求地址与凭据必须由同一个不可变任务派生，所以 origin 跟着 cookie 一起锁进这一轮。
+     */
+    private String turnWatchOrigin = "";
 
     /**
      * 心跳线程看到的「主线程最后一次进展」时刻（elapsedRealtime）。
@@ -629,8 +668,25 @@ public class MainActivity extends Activity {
                 pageMarkSeq += 1;
                 pageIsHana = null;
                 resetBackExitConfirm();
+                // 主文档要换了：页面里的通话对象随旧文档一起没了。
+                // 不收服务就是「麦克风被一个已经不存在的通话占着」，通知栏那条也点不出东西；
+                // 不清常亮则新页面会在一个没人说话的情况下把屏幕钉亮。
+                if (voiceCallActive || voiceCallKeptScreenOn) {
+                    Log.i(TAG, "page reloaded during voice call: stopping call service");
+                    handleVoiceCallStop();
+                }
                 // 文档要换了，原生这一端的端口跟着作废，旧的重投也别再跑。
                 resetNativeBridge();
+                // 主文档被导航到别的站点（用户点外链、错误页、壳外跳转）：这一轮盯的对象已经不在
+                // 这个站上，收掉它，别让它在旧站上一直问到 10 分钟上限。
+                // 切站走的 startWithUrl 已经先 disarm 过，这里补的是不经过那条路的主帧导航。
+                String watchedOrigin = turnWatchOrigin;
+                if (!watchedOrigin.isEmpty()) {
+                    String pageOrigin = originOf(url);
+                    if (pageOrigin != null && !watchedOrigin.equals(pageOrigin)) {
+                        disarmTurnWatch("page origin changed");
+                    }
+                }
             }
 
             @Override
@@ -1652,6 +1708,9 @@ public class MainActivity extends Activity {
 
     /** 加载刚确认的地址。 */
     private void startWithUrl(String normalized) {
+        // 换地址就是换站点：上一站的回合轮询必须先停。否则它的下一拍会带着旧站 arm 时
+        // 抓下的登录 cookie，去问刚刚填进来的新站（地址取实时 startUrl，凭据却是快照）。
+        disarmTurnWatch("start url changed");
         startUrl = normalized;
         errorPageShown = false;
         Log.i(TAG, "start url -> " + redactUrlForLog(normalized));
@@ -2332,15 +2391,33 @@ public class MainActivity extends Activity {
                 ? fromQuery
                 : android.webkit.URLUtil.guessFileName(url, contentDisposition, mimeType);
         String safeName = sanitizeDownloadFileName(suggested);
-        // safeName 已经洗过，uniqueDownloadFileName 内部还会再洗一次（幂等，防直调漏洗）；
-        // 所以这里不存在重叠拼接，也不会有未清洗的字符串流到 setDestinationInExternalPublicDir。
-        String fileName = uniqueDownloadFileName(safeName,
-                Environment.getExternalStoragePublicDirectory(Environment.DIRECTORY_DOWNLOADS), knownDownloadNames());
+        if (safeName == null) {
+            Toast.makeText(this, "下载文件名无效", Toast.LENGTH_LONG).show();
+            return;
+        }
+        final Uri target = Uri.parse(url);
+        final String ua = userAgent;
+        final String mime = mimeType;
+        // 冲突判定要查 DownloadManager 全表（无 LIMIT，几十上百条记录）再逐个 File.exists，
+        // 全是同步 IO；它刚好发生在用户点「下载」的那一刻，放 UI 线程会在下载记录多时卡一下。
+        // 挪到后台算文件名，算完再回主线程弹确认框。
+        downloadNameWorker.execute(() -> {
+            String resolved = uniqueDownloadFileName(safeName,
+                    Environment.getExternalStoragePublicDirectory(Environment.DIRECTORY_DOWNLOADS),
+                    knownDownloadNames());
+            runOnUiThread(() -> {
+                if (isFinishing() || isDestroyed()) return;
+                showDownloadConfirm(target, resolved, ua, mime);
+            });
+        });
+    }
+
+    /** 文件名算好之后的确认框与入队。只在主线程调。 */
+    private void showDownloadConfirm(Uri target, String fileName, String userAgent, String mimeType) {
         if (fileName == null) {
             Toast.makeText(this, "下载文件名无效", Toast.LENGTH_LONG).show();
             return;
         }
-        Uri target = Uri.parse(url);
         String scheme = target.getScheme() == null ? "" : target.getScheme();
         String message = "来源主机：" + target.getHost() + "\n拟保存为：" + fileName
                 + "\n若与其他应用保存的文件重名，请以系统下载结果为准。";
@@ -2714,13 +2791,23 @@ public class MainActivity extends Activity {
             Log.w(TAG, "arm dropped: bad session");
             return;
         }
+        String origin = originOf(startUrl);
+        if (origin == null) {
+            // 地址本身不合法：盯不了，也不能拿一个猜出来的 origin 去发请求。
+            Log.w(TAG, "arm dropped: bad start url");
+            return;
+        }
         turnWatchRound += 1;
         turnWatchSession = session == null ? "" : session;
         turnWatchPath = path == null ? "" : path;
         turnWatchTitle = clampNotificationText(msg.optString("title", ""), NOTIFICATION_TITLE_MAX);
         turnWatchStartedAt = SystemClock.elapsedRealtime();
         turnWatchSawBusy = false;
+        turnWatchNotedInferred = false;
+        turnWatchSampleSeq = 0;
+        turnWatchAppliedSeq = 0;
         turnWatchPollTicks = 0;
+        turnWatchOrigin = origin;
         // cookie 在这里（主线程、前台）读一次，轮询线程直接用，不从 worker 里碰 CookieManager。
         try {
             turnWatchCookie = CookieManager.getInstance().getCookie(startUrl);
@@ -2759,7 +2846,10 @@ public class MainActivity extends Activity {
         turnWatchPath = "";
         turnWatchTitle = "";
         turnWatchSawBusy = false;
+        turnWatchSampleSeq = 0;
+        turnWatchAppliedSeq = 0;
         turnWatchPollTicks = 0;
+        turnWatchOrigin = "";
         // 诊断线程先停：不跟着这一轮一起结束的话，它会一直按 10 秒打下去。
         stopDiagHeartbeat();
         // 不再盯了就别占着前台：系统给的「不会被冻」的待遇要跟着需要一起结束。
@@ -2969,16 +3059,26 @@ public class MainActivity extends Activity {
         long elapsed = Math.max(0L, SystemClock.elapsedRealtime() - turnWatchStartedAt);
         if (!shouldPollOnTick(tick, elapsed)) return;
 
+        // 第二道：切站之后 startUrl 已经换了，这一轮的 origin 还是旧的。宁可少一次通知，
+        // 也不能拿旧站的 cookie 去问新站。正常路径上 startWithUrl 已经 disarm，走到这里是兜底。
+        String liveOrigin = originOf(startUrl);
+        if (turnWatchOrigin.isEmpty() || liveOrigin == null || !turnWatchOrigin.equals(liveOrigin)) {
+            disarmTurnWatch("origin changed");
+            return;
+        }
+
         final String url = turnStateUrl(session, path);
         if (url == null) {
             disarmTurnWatch("bad start url");
             return;
         }
         turnWatchInFlight.incrementAndGet();
+        // 序号在主线程分配（本方法只从 tick 里调），先于请求发出，所以「序号大」就等于「快照新」。
+        final int seq = ++turnWatchSampleSeq;
         final String cookie = turnWatchCookie;
         try {
             turnWatchExecutor.execute(() -> {
-                Boolean busy = null;
+                TurnSample busy = null;
                 boolean unauthorized = false;
                 boolean transportError = false;
                 HttpURLConnection connection = null;
@@ -2998,7 +3098,7 @@ public class MainActivity extends Activity {
                         unauthorized = true;
                         drainResponseStream(connection.getErrorStream());
                     } else if (code == 200) {
-                        busy = readBusyFlag(connection);
+                        busy = readTurnSample(connection);
                     } else {
                         drainResponseStream(code >= 400 ? connection.getErrorStream() : connection.getInputStream());
                     }
@@ -3010,7 +3110,7 @@ public class MainActivity extends Activity {
                     if (connection != null && transportError) connection.disconnect();
                     turnWatchInFlight.decrementAndGet();
                 }
-                final Boolean sample = busy;
+                final TurnSample sample = busy;
                 final boolean unauthenticated = unauthorized;
                 runOnUiThread(() -> {
                     if (isFinishing() || isDestroyed() || round != turnWatchRound || turnWatchSession == null) return;
@@ -3020,7 +3120,7 @@ public class MainActivity extends Activity {
                         disarmTurnWatch("unauthenticated");
                         return;
                     }
-                    onTurnStateSample(round, sample, title);
+                    onTurnStateSample(round, seq, sample, title);
                 });
             });
         } catch (RejectedExecutionException rejected) {
@@ -3028,8 +3128,8 @@ public class MainActivity extends Activity {
         }
     }
 
-    /** 从 200 响应里取 `busy`。读不出就返回 null（当作不知道），绝不猜成 false。 */
-    private Boolean readBusyFlag(HttpURLConnection connection) {
+    /** 从 200 响应里取 `busy` 与 `explicit`。读不出 busy 就返回 null（当作不知道），绝不猜成 false。 */
+    private TurnSample readTurnSample(HttpURLConnection connection) {
         InputStream stream = null;
         try {
             StringBuilder text = new StringBuilder(64);
@@ -3044,7 +3144,8 @@ public class MainActivity extends Activity {
             JSONObject body = new JSONObject(text.toString());
             Object raw = body.opt("busy");
             if (!(raw instanceof Boolean)) return null;
-            return (Boolean) raw;
+            // explicit 缺字段一律当作「推断空闲」：拿不准的时候不说话，只停盯梢。
+            return new TurnSample((Boolean) raw, body.optBoolean("explicit", false));
         } catch (Throwable t) {
             return null;
         } finally {
@@ -3062,14 +3163,80 @@ public class MainActivity extends Activity {
      * 一拍结果的落点。只有「看见过在跑，现在不跑了」才算一轮完成：
      * 刚 arm 时网关可能还没记到这一轮（busy:false），不能拿它当完成。
      */
-    private void onTurnStateSample(int round, Boolean busy, String title) {
-        if (round != turnWatchRound || turnWatchSession == null) return;   // 迟到的回执
-        if (busy == null) return;                                        // 这一拍没问出来
-        if (busy) {
+    /**
+     * 这一拍样本值不值得处理。
+     *
+     * 两道闸：
+     *   1. 代次（round）不对：arm / disarm 之后的迟到回执，整轮作废；
+     *   2. 序号不比已处理的新：快照来自更早的时刻，晚到只因为连接或读取慢。
+     *
+     * 抽成静态纯函数是为了能在 JVM 里直接摆决策表，不用把整个 Activity 拉起来。
+     */
+    static boolean shouldApplyTurnSample(int round, int currentRound, int seq, int appliedSeq, boolean hasSession) {
+        if (!hasSession) return false;
+        if (round != currentRound) return false;
+        return seq > appliedSeq;
+    }
+
+    /**
+     * 一拍回合状态样本。
+     *
+     * `explicit` 是关键：网关回的 busy:false 有两种来源——真的收到了整轮终态帧，
+     * 或者「分段结束后一直没有新帧」的推断空闲。只有前者能当完成通知的依据：
+     * 一次跑三分钟的工具调用期间就是长时间没有任何帧，把推断空闲当完成就是假通知。
+     */
+    private static final class TurnSample {
+        final Boolean busy;
+        final boolean explicit;
+
+        TurnSample(Boolean busy, boolean explicit) {
+            this.busy = busy;
+            this.explicit = explicit;
+        }
+    }
+
+    /**
+     * 一拍「不忙」的样本该怎么处理。
+     *
+     * 0 = 什么都不做（还没见过这一轮在跑，不能拿它当完成）
+     * 1 = 见过在跑，但这是推断空闲：继续盯，不通知
+     * 2 = 明确整轮终态：通知一次并收掉盯梢
+     *
+     * 抽成静态纯函数是为了能在 JVM 里摆完整三步（busy → 推断空闲 → 明确终态），
+     * 不用把 Activity 拉起来。改这里的返回值就是在改壳的对外承诺。
+     */
+    static int turnIdleAction(boolean sawBusy, boolean explicit) {
+        if (!sawBusy) return 0;
+        return explicit ? 2 : 1;
+    }
+
+    private void onTurnStateSample(int round, int seq, TurnSample sample, String title) {
+        // 迟到的回执、以及比已处理样本更旧的一拍都丢在此处。旧快照不拦会被 sawBusy 闩锁
+        // 当成「刚跑完」——8 秒前的 idle 弹出一条假完成通知。
+        // 空样本（没问出来）也要推进水位：它同样证明「这个时刻之前的状态已经知道了」。
+        if (!shouldApplyTurnSample(round, turnWatchRound, seq, turnWatchAppliedSeq, turnWatchSession != null)) return;
+        turnWatchAppliedSeq = seq;
+        if (sample == null || sample.busy == null) return;                // 这一拍没问出来
+        if (sample.busy) {
             turnWatchSawBusy = true;
             return;
         }
-        if (!turnWatchSawBusy) return;
+
+        final int action = turnIdleAction(turnWatchSawBusy, sample.explicit);
+        if (action == 0) return;
+        if (action == 1) {
+            // 推断空闲：这次不通知，但**不收掉盯梢**。
+            //
+            // 分段跳过静默只是「暂时没动静」，真终态可能还没到。在这里 disarm 的话，
+            // 手机在后台时原生已经停了，之后真终态到达也没人看——「宿主从未发终态」
+            // 与「我们自己提前不看了」是两件事，不能混。继续查，上限由 TURN_WATCH_MAX_MS 管。
+            // turnWatchSawBusy 保持为 true，所以后面真终态到了仍能通知且只通知一次。
+            if (!turnWatchNotedInferred) {
+                turnWatchNotedInferred = true;
+                Log.i(TAG, "turn watch: inferred idle, keep watching (no explicit end frame yet)");
+            }
+            return;
+        }
 
         String session = turnWatchSession.isEmpty() ? turnWatchPath : turnWatchSession;
         // 坐标要先抓出来：disarm 会把 turnWatch 字段清掉，而通知还要靠它们带会话。
@@ -3077,7 +3244,7 @@ public class MainActivity extends Activity {
         String watchPath = turnWatchPath;
         // 先停再发：一条 arm 最多弹一条；页面刚好也醒了的话，两边撞在同一通知 ID 上会收成一条。
         disarmTurnWatch("turn finished");
-        Log.i(TAG, "turn watch: busy -> idle, notifying");
+        Log.i(TAG, "turn watch: busy -> idle (explicit), notifying");
         // 正文只可能说「完成了」：网关只知道忙不忙，不知道被没被截断。
         showTurnNotification(title, "", watchSession, watchPath);
         announceTurnDone(session);
@@ -3107,7 +3274,10 @@ public class MainActivity extends Activity {
      * 只带一个就会有一边永远对不上（那次就收不到通知）。
      */
     private String turnStateUrl(String session, String path) {
-        String origin = originOf(startUrl);
+        // 用这一轮 arm 时锁下的 origin，不读可变的 startUrl：切站之后两者会分家，
+        // 拿新 origin 配旧 cookie 就是把旧站令牌送给新主机。
+        String origin = turnWatchOrigin;
+        if (origin == null || origin.isEmpty()) origin = originOf(startUrl);
         if (origin == null) return null;
         try {
             StringBuilder url = new StringBuilder(origin).append(TURN_STATE_PATH).append("?session=");
@@ -3983,11 +4153,19 @@ public class MainActivity extends Activity {
 
         ContentValues done = new ContentValues();
         done.put(MediaStore.Images.Media.IS_PENDING, 0);
+        int published;
         try {
-            getContentResolver().update(target, done, null, null);
+            published = getContentResolver().update(target, done, null, null);
         } catch (Throwable t) {
-            // 改不回来也不该把刚存好的图删了：用户能在「最近」里找到它，只是可能晚一点出现
-            Log.w(TAG, "saveImage: clear IS_PENDING failed");
+            Log.w(TAG, "saveImage: clear IS_PENDING failed", t);
+            published = 0;
+        }
+        if (published <= 0) {
+            // IS_PENDING 没清掉 = 这张图对用户不可见（相册会把它当成写了一半的条目，
+            // 不是「晚一点出现」）。既然没真的发布，就不能回成功：删掉半成品再报失败，
+            // 否则页面会告诉用户「已保存」，而相册里根本找不到。
+            deleteQuietly(target);
+            throw new SaveImageException("publish");
         }
         return target.toString();
     }
@@ -4211,10 +4389,17 @@ public class MainActivity extends Activity {
 
         ContentValues done = new ContentValues();
         done.put(MediaStore.Downloads.IS_PENDING, 0);
+        int published;
         try {
-            getContentResolver().update(target, done, null, null);
+            published = getContentResolver().update(target, done, null, null);
         } catch (Throwable t) {
-            Log.w(TAG, "saveTextFile: clear IS_PENDING failed");
+            Log.w(TAG, "saveTextFile: clear IS_PENDING failed", t);
+            published = 0;
+        }
+        if (published <= 0) {
+            // 同上：pending 里的文件在下载目录里是不可见的，回成功等于骗用户。
+            deleteQuietly(target);
+            throw new SaveImageException("publish");
         }
         return name;
     }
@@ -4292,7 +4477,10 @@ public class MainActivity extends Activity {
         }
         final boolean on = (Boolean) raw;
         // 回调可能在非 UI 线程上：窗口标志只许在主线程改
-        runOnUiThread(() -> applyKeepScreenOn(on));
+        runOnUiThread(() -> {
+            screenKeptOnByPage = on;
+            syncKeepScreenOn();
+        });
     }
 
     /**
@@ -4300,6 +4488,9 @@ public class MainActivity extends Activity {
      *
      * 用窗口标志而不是 WakeLock：它随窗口生命周期走（页面看不见时系统自己就不再生效），
      * 而且不需要 WAKE_LOCK 权限。onPause 里还会再无条件清一次。
+     *
+     * 只给 syncKeepScreenOn() 调：谁要常亮是两件事（页面生成中 / 通话中），
+     * 两处各自 addFlags/clearFlags 的话，一边结束就会把另一边的也清掉。
      */
     private void applyKeepScreenOn(boolean on) {
         try {
@@ -4312,6 +4503,17 @@ public class MainActivity extends Activity {
             // 窗口已经没了（正在销毁）：没什么可做的，也不能因此崩掉壳
             Log.w(TAG, "keep screen on unavailable");
         }
+    }
+
+    /**
+     * 按「现在还有谁要常亮」重算窗口标志。
+     *
+     * 以前两处各自 addFlags / clearFlags：生成结束时页面发一条 false 就把通话中的常亮
+     * 一起清了（反过来通话结束会把生成中的清掉），用户看到的是「明明还在跑却熄屏」。
+     * 这里只算一个和：有一边还要就亮着，两边都撤才灭。
+     */
+    private void syncKeepScreenOn() {
+        applyKeepScreenOn(screenKeptOnByPage || voiceCallKeptScreenOn);
     }
 
     /**
@@ -4563,8 +4765,8 @@ public class MainActivity extends Activity {
         voiceCallActive = true;
         // 只在前台给常亮：后台留着它等于替用户把屏幕钉亮（onPause 也会清一次）。
         if (activityResumed) {
-            applyKeepScreenOn(true);
             voiceCallKeptScreenOn = true;
+            syncKeepScreenOn();
             startVoiceCallService();
         } else {
             // 麦克风前台服务要求 App 正在前台才能起（Android 14+ 直接 SecurityException）。
@@ -4576,8 +4778,8 @@ public class MainActivity extends Activity {
     private void handleVoiceCallStop() {
         stopVoiceCallService();
         if (voiceCallKeptScreenOn) {
-            applyKeepScreenOn(false);
             voiceCallKeptScreenOn = false;
+            syncKeepScreenOn();
         }
     }
 
@@ -4611,8 +4813,9 @@ public class MainActivity extends Activity {
             intent.putExtra(VoiceCallService.EXTRA_ROUTE, voiceCallRoute);
             // 焦点丢失要由页面决定「挂断还是静音」：登记一个弱引用监听（见 VoiceCallService）。
             // 服务回调可能在音频线程上，必须回到 UI 线程再动服务与窗口。
-            VoiceCallService.setAudioFocusListener(
-                    permanent -> runOnUiThread(() -> postVoiceCallAudioFocusLost(permanent)));
+            // 传的必须是字段而不是新 lambda：VoiceCallService 只拿 WeakReference，
+            // 现场新建的 lambda 注册完就没有强引用了，一次 GC 之后焦点回调就静默消失。
+            VoiceCallService.setAudioFocusListener(voiceCallFocusListener);
             startForegroundService(intent);
         } catch (Throwable t) {
             // 后台启动限制 / 服务被禁用 / 通知被整体关掉都会在这里抛。
@@ -4772,8 +4975,8 @@ public class MainActivity extends Activity {
         disarmTurnWatch("resumed");
         // 通话还在：把 onPause 里无条件交还的常亮拿回来（熄屏保活靠系统的 PARTIAL_WAKE_LOCK）。
         if (voiceCallActive) {
-            applyKeepScreenOn(true);
             voiceCallKeptScreenOn = true;
+            syncKeepScreenOn();
             // 补一次保活：通话是在后台被要求开始的（见 handleVoiceCallStart），
             // 那时不能起麦克风前台服务。重复 start 是幂等的（服务会把兜底计时往后推）。
             startVoiceCallService();
@@ -4794,6 +4997,8 @@ public class MainActivity extends Activity {
         // 页面看不见了就不该占着屏幕常亮：无条件清掉（不看页面发过什么）。
         // 回到前台由页面重新发一条——生成中会重发，它自己知道还在生成。
         applyKeepScreenOn(false);
+        // 已经灭了：标记跟着清，否则 onResume 前的 sync 会以为自己还亮着。
+        voiceCallKeptScreenOn = false;
         // 通话中也不得调 web.onPause() / web.pauseTimers()：麦克风采集、TTS 播放、WS 心跳
         // 全靠这条 WebView 继续跑；熄屏后的 CPU 与音频语境由 VoiceCallService 兜住。
         if (web != null) {
@@ -4806,6 +5011,7 @@ public class MainActivity extends Activity {
     protected void onDestroy() {
         shareWorker.shutdownNow();
         turnWatchExecutor.shutdownNow();
+        downloadNameWorker.shutdownNow();
         while (!pendingShares.isEmpty()) discardShareFiles(pendingShares.removeFirst());
         // 本 Activity 拥有的两处原生对话框：dismiss 后立即断开字段引用
         if (urlDialog != null && urlDialog.isShowing()) urlDialog.dismiss();

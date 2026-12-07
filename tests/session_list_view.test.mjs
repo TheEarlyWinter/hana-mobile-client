@@ -605,7 +605,11 @@ await t('render: 乐观更新置顶（仅带 pinned: true 无 pinnedAt）必须�
   const updatedList = plan.apply(list);
 
   assert.equal(updatedList[0].pinned, true);
-  assert.equal(updatedList[0].pinnedAt, undefined, '乐观更新未产生 pinnedAt');
+  assert.match(
+    String(updatedList[0].pinnedAt),
+    /^\d{4}-\d{2}-\d{2}T/,
+    '乐观更新要补出 pinnedAt（官方 /api/sessions/pin 成功会回一个 pinnedAt）',
+  );
 
   view.render(updatedList);
   const labels = container.children
@@ -639,13 +643,96 @@ await t('render: 乐观更新取消置顶（带旧 pinnedAt 但 pinned: false）
   const updatedList = plan.apply(list);
 
   assert.equal(updatedList[0].pinned, false);
-  assert.ok(updatedList[0].pinnedAt, '保留了原 session 上的 pinnedAt');
+  assert.equal(updatedList[0].pinnedAt, null, '取消置顶必须显式清空 pinnedAt');
 
   view.render(updatedList);
   const labels = container.children
     .filter((c) => c.className === 'group-label')
     .map((c) => c.textContent);
   assert.ok(!labels.includes('置顶'), '取消置顶后绝不能存在置顶分组标签');
+});
+
+await t('render: 有效 colorTag 写出 data-color-tag，非法/缺失不写属性', () => {
+  const doc = createMockDocument();
+  const container = doc.createElement('div');
+  const nowMs = Date.parse('2026-11-03T11:00:00Z');
+  const view = createSessionListView({
+    document: doc,
+    container,
+    getContext: () => ({}),
+    onOpenSession: () => {},
+    now: () => nowMs,
+  });
+
+  view.render([
+    { path: 'm', title: '雾蓝', colorTag: 'mist', modified: nowMs },
+    { path: 'l', title: '藕紫', colorTag: 'lilac', modified: nowMs - 1 },
+    { path: 'n', title: '无色', colorTag: null, modified: nowMs - 2 },
+    { path: 'x', title: '未知色', colorTag: 'blue', modified: nowMs - 3 },
+    { path: 'u', title: '缺字段', modified: nowMs - 4 },
+  ]);
+
+  const rows = container.querySelectorAll('.session-item');
+  assert.equal(rows.length, 5);
+  assert.equal(rows[0].getAttribute('data-color-tag'), 'mist');
+  assert.equal(rows[1].getAttribute('data-color-tag'), 'lilac');
+  assert.equal(rows[2].getAttribute('data-color-tag'), null, 'null 不写属性');
+  assert.equal(rows[3].getAttribute('data-color-tag'), null, '未知色标不写属性');
+  assert.equal(rows[4].getAttribute('data-color-tag'), null);
+});
+
+await t('render: 置顶组内 pinOrder 有限时按升序，其余维持时间降序', () => {
+  const doc = createMockDocument();
+  const container = doc.createElement('div');
+  const nowMs = Date.parse('2026-11-03T11:00:00Z');
+  const view = createSessionListView({
+    document: doc,
+    container,
+    getContext: () => ({}),
+    onOpenSession: () => {},
+    now: () => nowMs,
+  });
+
+  const mk = (path, title, offsetMs, extra = {}) => ({
+    path,
+    title,
+    modified: new Date(nowMs - offsetMs).toISOString(),
+    pinned: true,
+    ...extra,
+  });
+
+  view.render([
+    mk('c', 'pinOrder 2', 0, { pinOrder: 2 }),
+    mk('a', 'pinOrder 0', 3000, { pinOrder: 0 }),
+    mk('b', 'pinOrder 1', 6000, { pinOrder: 1 }),
+  ]);
+
+  const titles = container
+    .querySelectorAll('.session-item')
+    .map((r) => r.querySelector('.session-title').textContent);
+  assert.deepEqual(titles, ['pinOrder 0', 'pinOrder 1', 'pinOrder 2'], 'pinOrder 升序');
+
+  // 完全没有 pinOrder：退回时间降序（与既有行为一致）
+  container.innerHTML = '';
+  view.render([
+    mk('x', '较新', 0),
+    mk('y', '较旧', 3600e3),
+  ]);
+  assert.deepEqual(
+    container.querySelectorAll('.session-item').map((r) => r.querySelector('.session-title').textContent),
+    ['较新', '较旧'],
+  );
+
+  // 只有一方有 pinOrder：有者在前
+  container.innerHTML = '';
+  view.render([
+    mk('z', '无 pinOrder 但更新', 0),
+    mk('w', '有 pinOrder 7', 6000, { pinOrder: 7 }),
+  ]);
+  assert.deepEqual(
+    container.querySelectorAll('.session-item').map((r) => r.querySelector('.session-title').textContent),
+    ['有 pinOrder 7', '无 pinOrder 但更新'],
+  );
 });
 
 await t('list_badges_use_supplied_metadata_only', () => {

@@ -900,6 +900,10 @@ export function createEventRouter({
         // 数字存在副标题的家里（conversation-controller）：这里只转达，不自己留一份。
         if (typeof setContextPercent === 'function') setContextPercent(ev.percent);
         getElement('chatSub').textContent = chatSubtitle(state.session?.folder);
+        // 1.6.30-beta 起服务端还会带 tokens / contextWindow / contextWindowEstimated，
+        // 会话控制浮层要用它展示实数。转达放在副标题更新之后：这里不是提前 return 的分支，
+        // 副标题的「上下文 XX%」零回归。
+        if (typeof onSessionControlEvent === 'function') onSessionControlEvent(ev);
         return;
       }
       case 'notification':

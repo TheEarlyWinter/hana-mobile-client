@@ -798,6 +798,7 @@ export function createMessageActionsMenu({
   let itemButtons = [];
   let openState = null;
   let savedFocus = null;
+  let outsideClickHost = null;
   let disposed = false;
 
   const DEFAULT_SELECT_HINT = '长按拖动选择需要的句子、色号或命令';
@@ -1026,6 +1027,24 @@ export function createMessageActionsMenu({
     branchAnchor = null;
   }
 
+  /**
+   * 分支浮卡可见时的卡外 click：先吃掉这次点击，再关闭浮卡。
+   *
+   * 为什么要挂在 body 捕获阶段：外壳已经 pointer-events:none，卡外轻点的真实目标是正文
+   * 里被挡住的控件；不消费的话，「关闭浮卡」会顺手触发底下的动作。卡片内部的点击不拦，
+   * 两项分支按钮照旧各走一次。
+   *
+   * 卡外首点（含输入框）只关闭、不把焦点交给底层控件：旧全屏遮罩本来就不让首点命中
+   * 下层控件，这里保持同一语义；要输入就再点一次。
+   */
+  function handleBranchOutsideClick(event) {
+    if (!branchRoot || branchRoot.hidden !== false) return;
+    if (branchPanel && typeof branchPanel.contains === 'function' && branchPanel.contains(event?.target)) return;
+    if (event && typeof event.preventDefault === 'function') event.preventDefault();
+    if (event && typeof event.stopImmediatePropagation === 'function') event.stopImmediatePropagation();
+    close();
+  }
+
   function ensureBranchDom() {
     if (disposed) return false;
     if (branchRoot) return true;
@@ -1058,6 +1077,13 @@ export function createMessageActionsMenu({
     branchPanel.appendChild(branchList);
     branchRoot.appendChild(branchPanel);
     mount.appendChild(branchRoot);
+
+    // 监听只建一次（ensureBranchDom 成功后不会再进），destroy 时移除。
+    // 只处理 click，不碰 touchmove/scroll 热路径；滚动仍由 message-menu-wiring 的 scroll 关卡收起浮卡。
+    outsideClickHost = doc.body || null;
+    if (outsideClickHost && typeof outsideClickHost.addEventListener === 'function') {
+      outsideClickHost.addEventListener('click', handleBranchOutsideClick, true);
+    }
     return true;
   }
 
@@ -1342,6 +1368,12 @@ export function createMessageActionsMenu({
 
   function destroy() {
     disposed = true;
+    if (outsideClickHost) {
+      if (typeof outsideClickHost.removeEventListener === 'function') {
+        outsideClickHost.removeEventListener('click', handleBranchOutsideClick, true);
+      }
+      outsideClickHost = null;
+    }
     clearBranchAnchor();
     clearActiveSelection();
     if (root && root.parentNode) root.parentNode.removeChild(root);

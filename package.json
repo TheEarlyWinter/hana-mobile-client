@@ -1,6 +1,6 @@
 {
   "name": "hana-mobile",
-  "version": "0.9.19",
+  "version": "0.9.20",
   "private": true,
   "type": "module",
   "description": "Hana 移动端前端 + 本机同源网关 + Android 壳",

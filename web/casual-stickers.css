@@ -1,6 +1,7 @@
 /* Hana 宿主闲聊表情消息与选择抽屉 */
 
-.casual-sticker {
+/* 仅作用于 casual-stickers.js 直接产出的 <img>，避免覆盖 casual-view.js 外层 <div class="casual-sticker"> 容器 */
+img.casual-sticker {
   display: block;
   width: min(42vw, 160px);
   aspect-ratio: 1;

@@ -488,22 +488,29 @@ export function createFileUpload({
     }
 
     const authAbort = new AbortController();
-    let clientClosedBeforeAuth = false;
-    const onPreAuthClose = () => {
+    let clientClosed = false;
+    const onClientClose = () => {
       if (res.writableFinished) return;
-      clientClosedBeforeAuth = true;
+      clientClosed = true;
       authAbort.abort();
     };
-    res.on('close', onPreAuthClose);
+    // 从鉴权前一直挂到请求结束（不在 auth 之后摘）。中间那段要建暂存目录、查根目录、
+    // 料 413 的超大请求，都是磁盘 await；真正处理断开的流式监听要到 streamRequestToFile
+    // 里才挂上。只要中间断开没人看，就只能等到 idle 超时（默认 60s）才甘心。
+    res.on('close', onClientClose);
+    /** 客户端已经走了：后续每一步磁盘操作之前先问一句，别为不存在的人干活。 */
+    const clientGone = () => clientClosed || res.destroyed || res.writableEnded;
 
     let auth;
     try {
       auth = await checkAuth(req, { signal: authAbort.signal });
-    } finally {
-      res.off('close', onPreAuthClose);
+    } catch (err) {
+      // 鉴权自己抛错：后面不会再碰 res，把监听摘掉再让错误往外走。
+      res.off('close', onClientClose);
+      throw err;
     }
 
-    if (clientClosedBeforeAuth || res.destroyed || res.writableEnded) {
+    if (clientGone()) {
       req.resume();
       return;
     }
@@ -558,6 +565,7 @@ export function createFileUpload({
       const contentLength = Number(rawLen);
       if (Number.isFinite(contentLength) && contentLength > maxBytes) {
         await drainBriefly(req, 150);
+        if (clientGone()) return;
         sendJson(res, 413, { error: `blob too large (max ${maxBytes} bytes)`, maxBytes }, { connection: 'close' });
         return;
       }
@@ -572,6 +580,7 @@ export function createFileUpload({
       sendJson(res, 500, { error: 'invalid_staging_dir' });
       return;
     }
+    if (clientGone()) return;
 
     let reqDir;
     try {
@@ -580,6 +589,11 @@ export function createFileUpload({
       req.resume();
       res.gatewayError = err;
       sendJson(res, 500, { error: 'staging_unavailable' });
+      return;
+    }
+    if (clientGone()) {
+      // 目录已经建出来了，人却走了：自己收掉，别留给定期清理。
+      await fsp.rm(reqDir, { recursive: true, force: true }).catch(() => {});
       return;
     }
 

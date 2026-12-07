@@ -298,6 +298,134 @@ Write-Host "==> SHA256 $hash" -ForegroundColor DarkGray
 
 # ---------- 6. 落盘：同版本同包幂等，其余情况才改下载目录 ----------
 
+# 原子落盘：先写 .partial 并验字节，再一次性换名（同卷是一次目录项替换）。
+# 直接 Copy-Item -Force 覆盖的风险不是「拷错」而是「拷一半」：中途失败会留下半个 APK，
+# 而下载页已经指向它。换名之后才对外可见，失败时旧包一个字节不动。
+function Copy-FileAtomic {
+  param(
+    [Parameter(Mandatory = $true)][string]$Source,
+    [Parameter(Mandatory = $true)][string]$Destination,
+    [string]$ExpectSha256 = ''
+  )
+  $partial = "$Destination.partial"
+  try {
+    Copy-Item -LiteralPath $Source -Destination $partial -Force
+    if ($ExpectSha256) {
+      $got = (Get-FileHash -LiteralPath $partial -Algorithm SHA256).Hash.ToLowerInvariant()
+      if ($got -ne $ExpectSha256.ToLowerInvariant()) {
+        throw "写盘后的字节与已验证的 APK 不一致（$got ≠ $ExpectSha256），下载目录未改动。"
+      }
+    }
+    if (Test-Path -LiteralPath $Destination) {
+      # PS 会把 $null 强成空串传给 .NET string 参数，必须用 [NullString]::Value 不生成备份文件。
+      # 目标刚被写过时杀软/索引可能短暂持句柄，退几次再放弃（同 build.ps1 的 Move-Replace）。
+      $lastErr = $null
+      for ($attempt = 0; $attempt -lt 5; $attempt++) {
+        try {
+          [System.IO.File]::Replace($partial, $Destination, [NullString]::Value)
+          $lastErr = $null
+          break
+        } catch {
+          $lastErr = $_
+          if ($attempt -lt 4) { Start-Sleep -Milliseconds (60 * ($attempt + 1)) }
+        }
+      }
+      if ($lastErr) { throw $lastErr }
+    } else {
+      [System.IO.File]::Move($partial, $Destination)
+    }
+  } finally {
+    if (Test-Path -LiteralPath $partial) {
+      Remove-Item -LiteralPath $partial -Force -ErrorAction SilentlyContinue
+    }
+  }
+}
+
+# 文本产物同构：先写 .partial 再换名。latest.json 读到半个 JSON 会让下次发版直接卡死。
+function Write-TextAtomic {
+  param(
+    [Parameter(Mandatory = $true)][string]$Path,
+    [Parameter(Mandatory = $true)][AllowEmptyString()][string]$Value
+  )
+  $partial = "$Path.partial"
+  try {
+    Set-Content -LiteralPath $partial -Value $Value -Encoding UTF8
+    if (Test-Path -LiteralPath $Path) {
+      $lastErr = $null
+      for ($attempt = 0; $attempt -lt 5; $attempt++) {
+        try {
+          [System.IO.File]::Replace($partial, $Path, [NullString]::Value)
+          $lastErr = $null
+          break
+        } catch {
+          $lastErr = $_
+          if ($attempt -lt 4) { Start-Sleep -Milliseconds (60 * ($attempt + 1)) }
+        }
+      }
+      if ($lastErr) { throw $lastErr }
+    } else {
+      [System.IO.File]::Move($partial, $Path)
+    }
+  } finally {
+    if (Test-Path -LiteralPath $partial) {
+      Remove-Item -LiteralPath $partial -Force -ErrorAction SilentlyContinue
+    }
+  }
+}
+
+# latest.json 是否已经描述了这次发布的事实。缺字段、旧版本、坏 JSON 一律算不一致。
+function Test-DownloadMetadataOk {
+  param(
+    [Parameter(Mandatory = $true)][string]$Path,
+    [string]$VersionName = '',
+    [int]$VersionCode = -1,
+    [string]$File = '',
+    [string]$Sha256 = ''
+  )
+  if (-not (Test-Path -LiteralPath $Path)) { return $false }
+  try {
+    $data = Get-Content -LiteralPath $Path -Raw -Encoding UTF8 | ConvertFrom-Json
+    return ($data.versionName -eq $VersionName) -and
+      ([int]$data.versionCode -eq $VersionCode) -and
+      ($data.file -eq $File) -and
+      ($data.sha256 -eq $Sha256)
+  } catch {
+    return $false
+  }
+}
+
+#
+# 下载页是否已经刷到这一版。
+#
+# 只测文件存在不够：真正难修的是「页面在、但内容是旧的」——上次重建断在写文件中途、
+# 或者有人改过列表，文件好好地在那儿，重跑却直接 return，于是线上一直挂着旧列表。
+# 要求页面同时提到本次的包名与校验值：两者都在，才说明这一版的条目已经在里面。
+#
+function Test-DownloadPageOk {
+  param(
+    [Parameter(Mandatory = $true)][string]$Path,
+    [Parameter(Mandatory = $true)][string]$File,
+    [Parameter(Mandatory = $true)][string]$Sha256
+  )
+  if (-not $File -or -not $Sha256) { return $false }
+  if (-not (Test-Path -LiteralPath $Path)) { return $false }
+  try {
+    $html = Get-Content -LiteralPath $Path -Raw -Encoding UTF8
+    if (-not $html) { return $false }
+    # 页面上 SHA256 列是截断显示的（前 16 位 + …），所以比对前 16 位；
+    # 用整串匹配会永远 false，于是每次都重建——那和下条案一样治不好本问题。
+    $short = if ($Sha256.Length -ge 16) { $Sha256.Substring(0, 16) } else { $Sha256 }
+    return $html.Contains($File) -and $html.Contains($short)
+  } catch {
+    return $false
+  }
+}
+
+$targetApk = Join-Path $downloadDir $apkName
+$pagePath = Join-Path $downloadDir 'index.html'
+$targetOk = (Test-Path -LiteralPath $targetApk) -and
+  ((Get-FileHash -LiteralPath $targetApk -Algorithm SHA256).Hash.ToLowerInvariant() -eq $hash)
+
 if ($republish) {
   if (-not $published.Sha256) {
     throw "版本码 $code（$VersionName）已经发布过，但线上元数据里没有可用的 sha256，无法证明是同一份包。先人工核对 web\download 再发。"
@@ -305,26 +433,39 @@ if ($republish) {
   if ($hash -ne $published.Sha256) {
     throw "版本码 $code（$VersionName）已经发布过，但这次的 APK 不是同一份（$hash ≠ $($published.Sha256)）。同码异包不能覆盖；要发新包请递增版本码。"
   }
-  $targetApk = Join-Path $downloadDir $apkName
-  $targetOk = (Test-Path -LiteralPath $targetApk) -and
-    ((Get-FileHash -LiteralPath $targetApk -Algorithm SHA256).Hash.ToLowerInvariant() -eq $hash)
   if (-not $targetOk) {
     New-Item -ItemType Directory -Force -Path $downloadDir | Out-Null
-    Copy-Item -LiteralPath $apkPath -Destination $targetApk -Force
+    Copy-FileAtomic -Source $apkPath -Destination $targetApk -ExpectSha256 $hash
     Write-Host "==> 幂等重发：已发布的 $apkName 缺失或不一致，按已验证的字节补回" -ForegroundColor DarkGray
   } else {
-    Write-Host "==> 幂等重发：$apkName 与已发布的完全一致，下载页与 latest.json 不动" -ForegroundColor DarkGray
+    Write-Host "==> 幂等重发：$apkName 与已发布的完全一致" -ForegroundColor DarkGray
   }
-  Write-Host ""
-  Write-Host "发版完成（幂等，无改动）：$apkName" -ForegroundColor Green
-  Write-Host "  版本    $VersionName ($code)"
-  Write-Host "  SHA256  $hash"
-  return
+
+  # 不再无条件 return。下载页与 latest.json 是「线上事实」的另一半：它们被手滑删了、
+  # 上次落盘中途断了、或者被人改旧了，重发正是唯一能补回来的机会。
+  # 旧逻辑在这一步直接返回，于是「APK 在、下载页没了」这个状态永远修不好。
+  $metaOk = Test-DownloadMetadataOk -Path $latestPath -VersionName $VersionName -VersionCode $code -File $apkName -Sha256 $hash
+  # 只测「页面文件在不在」修不了「页面还在但内容是旧的」——那正是重跑发版最常见的
+  # 坏状态（上次重建到一半断了、或者有人手改了列表）。页面要同时提到这次的包名与
+  # 校验值，才算真的刷新到这一版。
+  $pageOk = Test-DownloadPageOk -Path $pagePath -File $apkName -Sha256 $hash
+  if ($targetOk -and $metaOk -and $pageOk) {
+    Write-Host "==> 幂等重发：latest.json 与下载页同样一致，无改动" -ForegroundColor DarkGray
+    Write-Host ""
+    Write-Host "发版完成（幂等，无改动）：$apkName" -ForegroundColor Green
+    Write-Host "  版本    $VersionName ($code)"
+    Write-Host "  SHA256  $hash"
+    return
+  }
+  Write-Host "==> 幂等重发：APK 一致，但 latest.json 或下载页缺失/过期，按已发布事实重建" -ForegroundColor Yellow
 }
 
 New-Item -ItemType Directory -Force -Path $downloadDir | Out-Null
-$targetApk = Join-Path $downloadDir $apkName
-Copy-Item -LiteralPath $apkPath -Destination $targetApk -Force
+if (-not $targetOk) {
+  Copy-FileAtomic -Source $apkPath -Destination $targetApk -ExpectSha256 $hash
+} else {
+  Write-Host "==> $apkName 已在位且字节一致，不重复写" -ForegroundColor DarkGray
+}
 
 # 仓库里的 manifest 故意不动：发版不该把工作区弄脏。
 # 但它落后于线上时，不带参数直接打包会被 build.ps1 挡住，这里提前说一声。
@@ -358,7 +499,12 @@ $latestJson = [ordered]@{
   sizeBytes = $apk.Length
   builtAt = (Get-Date).ToString('o')
 } | ConvertTo-Json
-Set-Content -LiteralPath (Join-Path $downloadDir 'latest.json') -Value $latestJson -Encoding UTF8
+# 幂等重建时，已经与本次发布一致的元数据不重写（builtAt 会变，那算噪声）。
+if (-not $republish -or -not $metaOk) {
+  Write-TextAtomic -Path $latestPath -Value $latestJson
+} else {
+  Write-Host "==> latest.json 已与本次发布一致，不重写" -ForegroundColor DarkGray
+}
 
 $rows = foreach ($item in $apks) {
   # 「最新」按这次发布的文件名标记，不按 mtime：-SkipBuild 重发旧产物时 mtime 可能更早。
@@ -409,7 +555,11 @@ $($rows -join "`n")
 </body>
 </html>
 "@
-Set-Content -LiteralPath (Join-Path $downloadDir 'index.html') -Value $html -Encoding UTF8
+if (-not $republish -or -not $pageOk) {
+  Write-TextAtomic -Path $pagePath -Value $html
+} else {
+  Write-Host "==> 下载页已存在，不重写" -ForegroundColor DarkGray
+}
 
 # ---------- 8. 汇报 ----------
 

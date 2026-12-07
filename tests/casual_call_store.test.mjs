@@ -891,3 +891,125 @@ test('真断线：非本端关闭仍要报“通话连接已断开”并收尾',
   assert.equal(harness.ended.length, 1);
   assert.equal(harness.ended[0].reason, 'disconnected');
 });
+
+test('card_push 记得住 savedToChat：chat_note 自动视为已发到聊天', async () => {
+  const harness = makeHarness();
+  await harness.connect();
+
+  harness.frame({
+    type: 'card_push',
+    card: {
+      cardId: 'note:n1',
+      title: '便签',
+      blockJson: { type: 'chat_note', cardId: 'note:n1', title: '便签', text: '你好' },
+      savedToChat: true,
+    },
+  });
+  const cards = harness.last().cards;
+  assert.equal(cards.length, 1);
+  assert.equal(cards[0].savedToChat, true);
+
+  // 服务端没带 savedToChat，但类型是 chat_note：同样该记成已发
+  const h2 = makeHarness();
+  await h2.connect();
+  h2.frame({
+    type: 'card_push',
+    card: { cardId: 'note:n2', title: '便签', blockJson: { type: 'chat_note', text: '哦' } },
+  });
+  assert.equal(h2.last().cards[0].savedToChat, true);
+});
+
+test('card_push 同 cardId 重推：只合并内容，不抢用户当前看的那一页', async () => {
+  const harness = makeHarness();
+  await harness.connect();
+
+  harness.frame({ type: 'card_push', card: { cardId: 'c1', title: '第一张', blockJson: { code: '<b>1</b>' } } });
+  harness.frame({ type: 'card_push', card: { cardId: 'c2', title: '第二张', blockJson: { code: '<b>2</b>' } } });
+  assert.equal(harness.last().activeCardIndex, 1, '追加新卡会切过去');
+
+  // 用户手动翻回第一张
+  harness.store.setCardNavigation({ activeIndex: 0 });
+  assert.equal(harness.last().activeCardIndex, 0);
+
+  // 宿主重推第一张（内容变了）
+  harness.frame({ type: 'card_push', card: { cardId: 'c1', title: '第一张改', blockJson: { code: '<b>1b</b>' } } });
+
+  assert.equal(harness.last().cards.length, 2, '不该多出一张');
+  assert.equal(harness.last().cards[0].title, '第一张改', '内容要更新');
+  assert.equal(harness.last().activeCardIndex, 0, '不该把用户拽到别的卡');
+});
+
+test('card_update 不可变合并 block 与 title，状态变化补发带 summary 的 view_state', async () => {
+  const harness = makeHarness();
+  await harness.connect();
+
+  harness.frame({
+    type: 'card_push',
+    card: {
+      cardId: 'task:t1',
+      title: '后台任务',
+      blockJson: { type: 'task_card', taskId: 't1', title: '后台任务', status: 'running', summary: '跑着' },
+    },
+  });
+  const firstView = harness.socket.sent.filter((s) => s[0] === 'view').pop();
+  assert.equal(firstView[1].cards[0].summary, 'task:running', '首次推送就要带 summary');
+
+  harness.socket.sent.length = 0;
+  harness.frame({
+    type: 'card_update',
+    cardId: 'task:t1',
+    statePatch: { status: 'completed', resultText: '做完了', title: '后台任务（已完成）' },
+  });
+
+  const card = harness.last().cards[0];
+  assert.equal(card.block.status, 'completed');
+  assert.equal(card.block.resultText, '做完了');
+  assert.equal(card.block.summary, '跑着', '没在 patch 里的字段不能被抹掉');
+  assert.equal(card.title, '后台任务（已完成）');
+
+  const view = harness.socket.sent.filter((s) => s[0] === 'view').pop();
+  assert.ok(view, '状态变了要补发 view_state');
+  assert.equal(view[1].cards[0].summary, 'task:completed');
+});
+
+test('card_update 状态没变就不重复广播 view_state', async () => {
+  const harness = makeHarness();
+  await harness.connect();
+  harness.frame({
+    type: 'card_push',
+    card: { cardId: 'task:t1', title: 'T', blockJson: { type: 'task_card', taskId: 't1', status: 'running' } },
+  });
+  harness.socket.sent.length = 0;
+
+  harness.frame({ type: 'card_update', cardId: 'task:t1', statePatch: { resultText: '中间态' } });
+
+  assert.equal(harness.socket.sent.filter((s) => s[0] === 'view').length, 0, 'status 没变不广播');
+  assert.equal(harness.last().cards[0].block.resultText, '中间态');
+});
+
+test('setApprovalSummaries 只进 view_state，不污染 cards', async () => {
+  const harness = makeHarness();
+  await harness.connect();
+
+  const changed = harness.store.setApprovalSummaries([
+    { cardId: 'approval:abc', title: '要写文件', summary: 'approval:pending' },
+  ]);
+  assert.equal(changed, true);
+
+  const view = harness.socket.sent.filter((s) => s[0] === 'view').pop();
+  assert.ok(view[1].cards.some((c) => c.cardId === 'approval:abc' && c.summary === 'approval:pending'));
+  assert.equal(harness.last().cards.length, 0, '审批不写进卡片叠');
+
+  // 同样的内容不重复广播
+  harness.socket.sent.length = 0;
+  assert.equal(
+    harness.store.setApprovalSummaries([{ cardId: 'approval:abc', title: '要写文件', summary: 'approval:pending' }]),
+    false,
+  );
+  assert.equal(harness.socket.sent.filter((s) => s[0] === 'view').length, 0);
+
+  // 清空后 view_state 里也不再有它
+  harness.store.setApprovalSummaries([]);
+  const cleared = harness.socket.sent.filter((s) => s[0] === 'view').pop();
+  assert.ok(!cleared[1].cards.some((c) => c.cardId === 'approval:abc'));
+});

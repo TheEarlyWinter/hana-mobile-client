@@ -292,8 +292,20 @@ export async function fetchFullSession(options) {
     pages.push(parsed);
 
     const earliest = earliestIndexOf(parsed.messages);
-    if (parsed.hasMore !== true || earliest == null || earliest <= 0) break;
-    if (prevCursor != null && earliest >= prevCursor) break;
+    if (parsed.hasMore !== true) break;
+    // 上游还有更早的内容，但这一页没给出能继续往前的游标：
+    // 再拉也拿不到更早的，导出到此为止。这是「少给了」，必须标出来。
+    if (earliest == null || earliest <= 0) {
+      truncated = true;
+      truncatedReason = 'missing-cursor';
+      break;
+    }
+    // 游标没往前走（重复页）：再拉还是同一页，同样属于少给。
+    if (prevCursor != null && earliest >= prevCursor) {
+      truncated = true;
+      truncatedReason = 'stalled-cursor';
+      break;
+    }
     if (pageIndex + 1 >= maxPages) {
       truncated = true;
       truncatedReason = 'max-pages';
@@ -664,6 +676,7 @@ function fenceForCode(code, lang = '') {
  * @param {any[]} [options.rawMessages]
  * @param {boolean} [options.includeThinking=false]
  * @param {boolean} [options.truncated=false]
+ * @param {string|null} [options.truncatedReason=null] 为什么没导完（max-pages / missing-cursor / stalled-cursor）
  * @param {number} [options.pageCount=0]
  * @returns {string}
  */
@@ -675,6 +688,7 @@ export function formatSessionMarkdown({
   rawMessages = null,
   includeThinking = false,
   truncated = false,
+  truncatedReason = null,
   pageCount = 0,
 } = {}) {
   const safeTitle = String(title || '').trim() || '会话记录';
@@ -690,7 +704,14 @@ export function formatSessionMarkdown({
   }
   lines.push(`> ${metaParts.join(' · ')}`);
   if (truncated) {
-    lines.push('> 注意：对话已达到单次导出页数上限，更早历史未包含在本导出中。');
+    // 原因要分开写：以前一律说「页数上限」，而缺游标 / 游标卡住时更早的历史
+    // 根本没被拉过，跟「页数用完」是两件事，排障时很容易被带偏。
+    const notes = {
+      'max-pages': '对话已达到单次导出页数上限，更早历史未包含在本导出中。',
+      'missing-cursor': '上游说还有更早的内容，但没给出可继续的游标，更早历史未包含在本导出中。',
+      'stalled-cursor': '翻页游标没有继续向前（拉到了重复页），更早历史未包含在本导出中。',
+    };
+    lines.push(`> 注意：${notes[truncatedReason] || '更早历史未包含在本导出中。'}`);
   }
 
   if (!turns.length) {

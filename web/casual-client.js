@@ -354,11 +354,18 @@ function normalizePage(raw) {
 
 function normalizeSendResult(raw) {
   const result = asObject(raw, '闲聊发送回执');
+  // 1.6.25-beta 的 /reset 只回 { reset: true }，重置分隔条由 WS casual_entry 推送，
+  // 不带 entryId / entries；不能按普通发消息强校验而把 /reset 误标为发送失败。
+  if (result.reset === true) {
+    const entries = Array.isArray(result.entries) ? result.entries.map(normalizeEntry) : [];
+    const entryId = asOptionalString(result.entryId, '闲聊发送回执的 entryId') || '';
+    return { entryId, entries, reset: true };
+  }
   if (!Array.isArray(result.entries)) throw badShape('闲聊发送回执的 entries 不是数组');
   return {
     entryId: asString(result.entryId, '闲聊发送回执的 entryId'),
     entries: result.entries.map(normalizeEntry),
-    reset: result.reset === true,
+    reset: false,
   };
 }
 
@@ -505,6 +512,7 @@ function normalizeAttachments(raw) {
  *   loadSummary: () => Promise<{preview: object|null, unread: number}>,
  *   loadPage: (options?: {before?: string}) => Promise<{entries: object[], hasMore: boolean, typing: boolean}>,
  *   send: (message?: object) => Promise<{entryId: string, entries: object[], reset: boolean}>,
+ *   ensureAttachmentSession: () => Promise<{sessionId: string, sessionPath: string}>,
  *   markRead: (entryId: string) => Promise<{ok: boolean, reset: boolean}>,
  *   loadStyle: () => Promise<{stylePackId: string, appearance: object|null, showCallButton?: false}>,
  *   loadCallCapability: (overrideAgentId?: string) => Promise<{canStreamRecord: boolean, canSpeak: boolean, missing: string[]}>,
@@ -640,6 +648,28 @@ export function createCasualClient({ request, agentId, newId = defaultNewId } = 
   }
 
   /**
+   * 开一个附件上传会话。
+   *
+   * /api/session-files/upload 要求带 sessionId，而闲聊没有主会话路径，
+   * 所以由宿主按当前助手现开一个，同一次闲聊里可以反复用同一个。
+   *
+   * @returns {Promise<{sessionId: string, sessionPath: string}>}
+   */
+  async function ensureAttachmentSession() {
+    const raw = await request(`${agentBase()}/attachment-session`, { method: 'POST' });
+    const payload = asObject(raw, '附件会话');
+    const sessionId = payload.sessionId;
+    const sessionPath = payload.sessionPath;
+    if (typeof sessionId !== 'string' || sessionId.trim() === '') {
+      throw badShape('附件会话缺少 sessionId');
+    }
+    if (typeof sessionPath !== 'string' || sessionPath.trim() === '') {
+      throw badShape('附件会话缺少 sessionPath');
+    }
+    return { sessionId, sessionPath };
+  }
+
+  /**
    * 通话能力探测（chat.read）。
    *
    * 路由不带 agentId 段，id 走 query；不传 override 就用当前 agent。
@@ -711,6 +741,7 @@ export function createCasualClient({ request, agentId, newId = defaultNewId } = 
     loadSummary,
     loadPage,
     send,
+    ensureAttachmentSession,
     markRead,
     loadStyle,
     loadCallCapability,

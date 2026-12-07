@@ -912,6 +912,9 @@ export function createChatRenderer({
   const bottomSettler = createInitialBottomSettler({
     getContainer: container,
     scrollToBottom: (force) => scrollToBottom(force),
+    // 首屏补位也要认用户意图：只看几何会把「上滑 10px、位置还在阈值内」的用户
+    // 当成贴着底，卡片一撑高就又把他拽下去。
+    isPinned: () => scrollPin.isPinned(),
     onSettled: () => {
       jumpToBottom?.sync?.();
     },
@@ -1561,13 +1564,17 @@ export function createChatRenderer({
       clearEmptyHint({ preserveEmptyExpected: true });
     }
     scrollPin.attach();
-    // 插之前量几何：插完 scrollHeight 就变了，再问永远是「不在底部」。
-    // 这里要的是「此刻看不看得见底」，不是「用户想不想跟」——后者才用 isPinned()。
-    const follow = scrollPin.nearBottom();
+    // 用意图而不是几何：思考占位是「被动到达」的内容，用户已经上滑看历史时
+    // 不该被拽回来。位置还在 160px 阈值内不代表他想跟（见 P1-05 的手势脱钩）。
+    //
+    // 但只看 isPinned() 又太松：它描述的是「用户最后一次动作是什么意思」，
+    // 而这次 session 里可能根本没收过 scroll 事件（初值 true）——用户早就把
+    // 历史翻到几屏以外，这里却当成还在看底部。两个条件都要。
+    const follow = scrollPin.isPinned() && scrollPin.nearBottom();
     const existing = livePending();
     if (existing) {
       armPendingTimer(existing);
-      if (follow) scrollToBottom(true);
+      if (follow) scrollToBottom();
       return existing;
     }
 
@@ -1593,7 +1600,7 @@ export function createChatRenderer({
     mountTurn(node);
     pendingNode = node;
     armPendingTimer(node);
-    if (follow) scrollToBottom(true);
+    if (follow) scrollToBottom();
     return node;
   }
 
@@ -1647,6 +1654,8 @@ export function createChatRenderer({
     }
     if (turn === state.turn && state.textEl && state.streamingRaw) {
       liveTurnPrevSegments.push(state.streamingRaw);
+      // 旧段落被显式换掉：光标标记也必须跟着走，同一时刻最多只有一个活跃段。
+      setClass(state.textEl, 'is-streaming-seg', false);
     }
     freezeThinkLabel();
     const { mood, body: bodyText } = splitMoodBlock(text);
@@ -1658,6 +1667,8 @@ export function createChatRenderer({
     if (append && turn === state.turn) {
       cancelScheduledStreamRender();
       resetStreamDomState();
+      // 只有当前正在吐字的实时段落挂光标；封口时（sealLiveTextSegment / finishTurn）摘掉。
+      node.classList.add('is-streaming-seg');
       state.textEl = node;
       state.streamingRaw = text;
     }
@@ -2269,6 +2280,42 @@ export function createChatRenderer({
   }
 
   /**
+   * 收口当前流式正文段：把增量壳就地解包成扁平标准 DOM，并清空实时正文指针。
+   *
+   * 只有「非正文隔断」才调用它：工具 / 思考 / 卡片 / 文件 / 分身插进这一轮之后，
+   * 后续 text_delta 必须另起一个 .turn-assistant-text，不能继续拼进旧段落变成文字墙。
+   * 纯连续 text_delta 不经过这里，仍走 state.streamingRaw += text 的增量复用。
+   *
+   * 收口时把这一段的原始 Markdown 推进 liveTurnPrevSegments：finishTurn 的
+   * 收尾快照按「已封口各段 + 当前段」拼接，与 conversation-controller 里
+   * extractTailTurnSummary 的 splitMoodBlock(...).body join('') 完全等价，
+   * 静默同步因此仍能命中 canSkipSilentSyncReplace，不整页重绘。
+   *
+   * @param {any} [turn]
+   * @returns {boolean} 是否真的封口了一段
+   */
+  function sealLiveTextSegment(turn = state.turn) {
+    if (!turn || turn !== state.turn || !state.textEl) return false;
+    cancelScheduledStreamRender();
+    const raw = state.streamingRaw;
+    const textEl = state.textEl;
+    if (raw) {
+      const { mood, body } = splitMoodBlock(raw);
+      if (mood !== null) setMood(mood, turn);
+      paintStreamingBody(textEl, body, { finalize: true });
+      liveTurnPrevSegments.push(raw);
+      // 整段只有 <mood> / 空白：把空正文节点摘掉，别在气泡里留一截空高。
+      const hasBody = typeof textEl.textContent === 'string' && textEl.textContent.trim() !== '';
+      if (!hasBody && textEl.parentNode && typeof textEl.remove === 'function') textEl.remove();
+    }
+    setClass(textEl, 'is-streaming-seg', false);
+    resetStreamDomState();
+    state.textEl = null;
+    state.streamingRaw = '';
+    return true;
+  }
+
+  /**
    * 插话：用户中途插进来的那句（可带图片/文件），当场画在正文里。
    *
    * 不能直接用 appendUser：它开头就 resetTurnState，会把正在跑的这一轮拆成两段。
@@ -2322,6 +2369,8 @@ export function createChatRenderer({
     if (!d) return;
     // 纯空白思考片段在未进入思考段时不计数、不建空块，避免虚报「n 次思考」
     if (!d._thinkOpen && !rawText.trim()) return;
+    // 思考也是非正文隔断：先把还在吐字的正文段落封口，后续 text_delta 另起一段。
+    if (turn === state.turn && !state.replaying && !historyPageActive) sealLiveTextSegment(turn);
     // 只有实时轮的思考才开花；首段 delta 没有 thinking_start 时也在这里兜底。
     // 回放（页内或 stream_resume）只保留文本与计数，不启动视觉播放。
     if (animate && turn === state.turn && !state.replaying && !historyPageActive && !thinkingLive) {
@@ -2394,7 +2443,11 @@ export function createChatRenderer({
   function addTool(name, turn = state.turn, toolState = '运行中', toolCallId = null, args = null) {
     if (!turn) return null;
     // 工具开始同样收口思考花；只影响装饰，_thinkOpen / 计数 / 工具行语义不变。
-    if (turn === state.turn && !state.replaying && !historyPageActive) endThinking();
+    // 工具块也是非正文隔断：先把当前正文段封口，工具之后的文字才会另起一段。
+    if (turn === state.turn && !state.replaying && !historyPageActive) {
+      sealLiveTextSegment(turn);
+      endThinking();
+    }
     const d = ensureMeta(turn);
     if (!d) return null;
     if (!d._tools) d._tools = new Map();
@@ -2497,6 +2550,8 @@ export function createChatRenderer({
         const { mood, body } = splitMoodBlock(state.streamingRaw);
         if (mood !== null) setMood(mood, finishedTurn);
         paintStreamingBody(state.textEl, body, { finalize: true });
+        // 整轮收尾：活跃段的光标必须摘掉，不能留在已完成的段落上。
+        setClass(state.textEl, 'is-streaming-seg', false);
         finalBody = body;
       }
       const foot = state.turnFootEl;
@@ -2727,11 +2782,16 @@ export function createChatRenderer({
    * @param {Element|null} host  指定落点；不传就按实时上下文取
    */
   function appendFileCards(files, host = null) {
+    // 文件卡是非正文隔断：实时轮默认落到当前正文末尾时，先把正文段封口，
+    // 避免后续 text_delta 继续写回卡片上方的旧节点。
+    if (!host && !historyPageActive && state.turn && state.textEl) sealLiveTextSegment(state.turn);
     const drew = drawFileCards(files, host || state.turnBody || lastAssistantBody());
     if (drew) {
       if (!historyPageActive) liveMutationSeq += 1;
       clearEmptyHint();
-      if (!isPrepending()) scrollToBottom(true);
+      // 不强制贴底：文件卡是「被动到达」的内容，用户正在看历史时不该被拽回底部。
+      // pinned 为真（首屏确实贴着底 / 用户自己没离开）时 follow 照样会跟。
+      if (!isPrepending()) scrollToBottom();
     }
     return drew;
   }
@@ -2748,7 +2808,7 @@ export function createChatRenderer({
       const drew = drawFileCards(files, pageBody);
       if (drew) {
         clearEmptyHint();
-        if (!isPrepending()) scrollToBottom(true);
+        if (!isPrepending()) scrollToBottom();
       }
       return drew;
     }
@@ -2756,11 +2816,14 @@ export function createChatRenderer({
     if (!drawFileCards(files, box)) return false;
     // 走 historyView.append：prepend 时插在锚点前，位置就是本页该在的位置。
     appendNode(box);
-    if (!isPrepending()) scrollToBottom(true);
+    if (!isPrepending()) scrollToBottom();
     return true;
   }
 
   function appendCard(ev, { sessionFiles = [] } = {}) {
+    // 交互卡是实时轮里的非正文隔断：先把正在吐字的正文封口，
+    // 工具/卡片之后的文字必须另起一段，不能倒灌回卡片上方。
+    if (!historyPageActive && state.turn && state.textEl) sealLiveTextSegment(state.turn);
     const sessionSnapshot = {
       sessionId: app.session?.sessionId || null,
       sessionPath: app.session?.path || null,
@@ -2770,7 +2833,9 @@ export function createChatRenderer({
     appendNode(cardNode);
     if (!historyPageActive) liveMutationSeq += 1;
     bottomSettler.observe(cardNode);
-    if (!isPrepending()) scrollToBottom(true);
+    // 同文件卡：交互卡（show_card / plugin_card / interactive_artifact）也是被动到达，
+    // 不强制贴底。工具审批浮层不在 transcript 里，不受这里影响。
+    if (!isPrepending()) scrollToBottom();
   }
 
 

@@ -523,6 +523,89 @@ await t('reset：旧请求失败也不报错，不影响之后的新请求', asy
   assert.deepEqual(await next, [homeRow]);
 });
 
+/* ------------------------------------------------------------------ */
+/* 11. 乐观覆写钩子：beginLoad / reconcileList                          */
+/* ------------------------------------------------------------------ */
+
+await t('beginLoad / reconcileList：不传时行为零变化', async () => {
+  const h = harness();
+  const p = h.controller.load();
+  h.pending[0].resolve([legacyRow]);
+  assert.deepEqual(await p, [legacyRow]);
+  assert.equal(h.loaded[0].list[0], legacyRow, '没有钩子时原样落地');
+});
+
+await t('beginLoad / reconcileList：采集 loadMark 并透传 namespace，落地的是覆写后的列表', async () => {
+  const beginLoadCalls = [];
+  const reconcileCalls = [];
+  let mark = 0;
+
+  const h = harness({
+    beginLoad: () => {
+      beginLoadCalls.push(h.calls.length);
+      mark += 1;
+      return mark;
+    },
+    reconcileList: (list, meta) => {
+      reconcileCalls.push({ list, meta });
+      return [...list, { path: 'patched', namespace: meta.namespace }];
+    },
+  });
+
+  const p = h.controller.load('code');
+  assert.deepEqual(beginLoadCalls, [0], 'loadMark 必须在发请求前采集');
+  assert.deepEqual(reconcileCalls, [], 'onLoading 阶段还不能覆写');
+
+  h.pending[0].resolve([codeRow]);
+  const result = await p;
+
+  assert.equal(reconcileCalls.length, 1);
+  assert.equal(reconcileCalls[0].meta.loadMark, 1, 'loadMark 原样透传');
+  assert.equal(reconcileCalls[0].meta.namespace, 'code', 'namespace 是本次 load 的筛选');
+  assert.deepEqual(reconcileCalls[0].list, [codeRow], '传进去的是 toSessionList 之后的规范化列表');
+
+  assert.deepEqual(result.map((r) => r.path), [codeRow.path, 'patched'], '返回值是覆写后的列表');
+  assert.equal(h.loaded[0].list, result, 'onLoaded 拿到的也是覆写后的同一份');
+});
+
+await t('beginLoad / reconcileList：旧响应的 reconcile 不执行（竞态仍归控制器）', async () => {
+  let reconcileCount = 0;
+  const h = harness({
+    beginLoad: () => 1,
+    reconcileList: (list) => {
+      reconcileCount += 1;
+      return list;
+    },
+  });
+
+  h.controller.load('home');
+  h.controller.load('code');
+  h.pending[0].resolve([homeRow]);
+  await tick();
+  assert.equal(reconcileCount, 0, '过期响应不能触发覆写');
+
+  h.pending[1].resolve([codeRow]);
+  await tick();
+  assert.equal(reconcileCount, 1);
+});
+
+await t('beginLoad / reconcileList：响应格式非法时不调用 reconcileList', async () => {
+  let reconcileCount = 0;
+  const h = harness({
+    beginLoad: () => 1,
+    reconcileList: (list) => {
+      reconcileCount += 1;
+      return list;
+    },
+  });
+
+  h.controller.load();
+  h.pending[0].resolve({ nope: true });
+  await tick();
+  assert.equal(h.errors.length, 1, '格式错误照旧报错');
+  assert.equal(reconcileCount, 0, '非法响应不能进覆写层');
+});
+
 if (bad > 0) {
   console.error(`\nFAILED (${bad} tests failed)`);
   process.exit(1);

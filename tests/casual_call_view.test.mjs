@@ -8,9 +8,14 @@
 
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
+import fs from 'node:fs';
+import path from 'node:path';
+import { fileURLToPath } from 'node:url';
 
 import { createHarness } from './support/app_harness.mjs';
 import { createCasualCallView, formatCallDuration } from '../web/casual-call-view.js';
+
+const WEB_ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..', 'web');
 
 /**
  * @param {object} [overrides]
@@ -618,4 +623,317 @@ test('通话回 idle 时悬浮条立即隐藏（挂断后不留在闲聊页上�
   view.setState(snap({ phase: 'idle' }));
   view.setApprovals({ items: [{ id: 'd1', title: 't', options: [] }], count: 1 });
   assert.equal(h.doc.body.querySelector('.casual-call-approval-host').hidden, true);
+});
+
+/* ---- 1.6.25 原生卡片：保存按钮与原地更新 ---- */
+
+test('激活卡是 task_card / chat_note 时不显示「保存到聊天」', () => {
+  const { view, snap } = makeHarness();
+  view.setState(snap({
+    cards: [{ cardId: 'task:t1', title: '后台任务', block: { type: 'task_card', taskId: 't1' } }],
+    activeCardIndex: 0,
+  }));
+  const saveBtn = q(view, '.casual-call-card-save');
+  assert.equal(saveBtn.hidden, true);
+
+  // 切回普通可存卡 → 按钮回来
+  view.setState(snap({
+    cards: [{ cardId: 'c1', title: 'HTML', block: { code: '<b>hi</b>' } }],
+    activeCardIndex: 0,
+  }));
+  assert.equal(q(view, '.casual-call-card-save').hidden, false);
+
+  // chat_note 同样不给
+  view.setState(snap({
+    cards: [{ cardId: 'note:n1', title: '便签', block: { type: 'chat_note', text: 'x' } }],
+    activeCardIndex: 0,
+  }));
+  assert.equal(q(view, '.casual-call-card-save').hidden, true);
+});
+
+test('card_update 到达时原地 update，不重建卡片', () => {
+  const updates = [];
+  const rendered = [];
+  const h2 = makeHarness({
+    renderCard: (card, mount) => {
+      rendered.push({ cardId: card.cardId, mount });
+      const node = h2.h.doc.createElement('div');
+      node.className = 'fake-card';
+      mount.appendChild(node);
+      return {
+        dispose() {},
+        update(next) {
+          updates.push({ cardId: next.cardId, block: next.block });
+        },
+      };
+    },
+  });
+  const block1 = { type: 'task_card', taskId: 't1', status: 'running' };
+  // 与真实快照一致：同一张没变过的卡，每次 snapshot 给出的是同一个冻结对象
+  const cardA = Object.freeze({ cardId: 'task:t1', title: 'T', block: block1 });
+  h2.view.setState(h2.snap({
+    cards: [cardA],
+    activeCardIndex: 0,
+  }));
+  assert.equal(rendered.length, 1, '首次挂载渲染一次');
+
+  // 同一引用（每秒计时器 tick）：不该再渲染，也不该 update
+  h2.view.setState(h2.snap({
+    cards: [cardA],
+    activeCardIndex: 0,
+    durationMs: 1000,
+  }));
+  assert.equal(rendered.length, 1, '引用没变不重建');
+  assert.equal(updates.length, 0, '引用没变不调用 update');
+
+  // 新引用（card_update 到了）：只 update，不重建
+  const block2 = { type: 'task_card', taskId: 't1', status: 'completed' };
+  const cardB = Object.freeze({ cardId: 'task:t1', title: 'T', block: block2 });
+  h2.view.setState(h2.snap({
+    cards: [cardB],
+    activeCardIndex: 0,
+  }));
+  assert.equal(rendered.length, 1, '不重建');
+  assert.equal(updates.length, 1, '调用一次 update');
+  assert.equal(updates[0].block.status, 'completed');
+});
+
+test('destroy() 会释放所有已缓存卡片的 dispose 句柄', () => {
+  const disposed = [];
+  const h2 = makeHarness({
+    renderCard: (card) => ({
+      dispose() { disposed.push(card.cardId); },
+      update() {},
+    }),
+  });
+  h2.view.setState(h2.snap({
+    cards: [
+      Object.freeze({ cardId: 'task:d1', title: 'T1', block: { type: 'task_card', taskId: 'd1' } }),
+      Object.freeze({ cardId: 'note:d2', title: 'N2', block: { type: 'chat_note', text: 'x' } }),
+    ],
+    activeCardIndex: 0,
+  }));
+  h2.view.setState(h2.snap({
+    cards: [
+      Object.freeze({ cardId: 'task:d1', title: 'T1', block: { type: 'task_card', taskId: 'd1' } }),
+      Object.freeze({ cardId: 'note:d2', title: 'N2', block: { type: 'chat_note', text: 'x' } }),
+    ],
+    activeCardIndex: 1,
+  }));
+  assert.deepEqual(disposed, []);
+  h2.view.destroy();
+  assert.deepEqual(disposed.sort(), ['note:d2', 'task:d1']);
+});
+
+/* ------------------------------------------------------------------ */
+/* 胶囊正下方的单行实时转写条（1.6.30-beta）                             */
+/* ------------------------------------------------------------------ */
+
+const wait = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
+
+test('胶囊转写条 CSS：必须显式 pointer-events: none，绝不挡下方页面的滑动与点击', () => {
+  const css = fs.readFileSync(path.join(WEB_ROOT, 'casual-call.css'), 'utf8');
+
+  // 陷阱源头：.casual-call-root > * 把所有直接子节点设成 auto。
+  assert.match(
+    css,
+    /\.casual-call-root\s*>\s*\*\s*\{[^}]*pointer-events:\s*auto/,
+    '前置：.casual-call-root > * 仍然是 pointer-events: auto（否则这条守卫就没有意义了）',
+  );
+
+  // 转写条必须有一条明确针对它的、优先级更高（或更靠后）的穿透声明。
+  const pierce = css.match(/\.casual-call-root\s*>\s*\.casual-call-pill-caption\s*\{([^}]*)\}/);
+  assert.ok(pierce, '缺少 .casual-call-root > .casual-call-pill-caption 的穿透规则');
+  assert.match(pierce[1], /pointer-events:\s*none\s*;/, '转写条必须 pointer-events: none');
+
+  // 穿透规则要排在 .casual-call-root > * 之后（同特异性时靠顺序取胜）。
+  const baseIndex = css.indexOf('.casual-call-root > *');
+  const pierceIndex = css.search(/\.casual-call-root\s*>\s*\.casual-call-pill-caption/);
+  assert.ok(baseIndex >= 0 && pierceIndex > baseIndex, '穿透规则必须写在 .casual-call-root > * 之后');
+
+  // 定位只用 --safe-top 变量，不直接读 env()（华为/鸿蒙 WebView 上 env() 恒为 0）
+  const block = css.match(/(?:^|\n)\.casual-call-pill-caption\s*\{([^}]*)\}/m);
+  assert.ok(block, '缺少 .casual-call-pill-caption 主样式块');
+  assert.match(block[1], /top:\s*calc\(var\(--safe-top,\s*0px\)/, '顶部位置必须走 var(--safe-top)');
+  assert.doesNotMatch(css.slice(0, css.indexOf('.casual-call-dialog')), /env\(safe-area-inset/);
+
+  // 单行截断：文本节点不许换行，超出用省略号
+  const textBlock = css.match(/(?:^|\n)\.casual-call-pill-caption-text\s*\{([^}]*)\}/m);
+  assert.ok(textBlock, '缺少 .casual-call-pill-caption-text 样式块');
+  assert.match(textBlock[1], /white-space:\s*nowrap/, '单行转写条不能换行');
+  assert.match(textBlock[1], /text-overflow:\s*ellipsis/);
+});
+
+test('胶囊转写条：全屏通话态不显示', () => {
+  const { view, snap } = makeHarness({ captionFadeMs: 30 });
+  view.setState(snap({
+    collapsed: false,
+    captions: [{ id: 'asr:1', role: 'user', text: '喂喂', live: false }],
+  }));
+
+  const caption = q(view, '.casual-call-pill-caption');
+  assert.ok(caption, '节点必须存在（靠 hidden 控制显隐，不能凭空出现）');
+  assert.equal(caption.hidden, true, '全屏通话里不要再叠一条转写条');
+  assert.equal(view.isPillCaptionVisible(), false);
+});
+
+test('胶囊转写条：收起后展示最新一条非空字幕与角色名', () => {
+  const { view, snap } = makeHarness({ captionFadeMs: 0 });
+  view.setState(snap({
+    collapsed: true,
+    captions: [
+      { id: 'asr:1', role: 'user', text: '我明天有空', live: false },
+      { id: 'asr:2', role: 'user', text: '   ', live: false },
+      { id: 'tts:u1', role: 'assistant', text: '好的，我记一下', live: true },
+    ],
+  }));
+
+  const caption = q(view, '.casual-call-pill-caption');
+  assert.equal(caption.hidden, false);
+  assert.equal(view.isPillCaptionVisible(), true);
+  assert.equal(q(view, '.casual-call-pill-caption-text').textContent, '好的，我记一下');
+  assert.equal(q(view, '.casual-call-pill-caption-role').textContent, '小鲸鱼', '助手用 agentName');
+  assert.equal(caption.dataset.role, 'assistant');
+  assert.equal(caption.classList.contains('is-live'), true);
+  assert.equal(caption.getAttribute('aria-live'), 'polite', '转写条要能被读屏播报');
+
+  // 用户说话时角色名是「你」，文本去首尾空白
+  view.setState(snap({
+    collapsed: true,
+    captions: [{ id: 'asr:2', role: 'user', text: '  我明天有空  ', live: false }],
+  }));
+  assert.equal(q(view, '.casual-call-pill-caption-text').textContent, '我明天有空');
+  assert.equal(q(view, '.casual-call-pill-caption-role').textContent, '你');
+  assert.equal(q(view, '.casual-call-pill-caption').dataset.role, 'user');
+});
+
+test('胶囊转写条：live 字幕不提前消失，转成非 live 后经过 captionFadeMs 自动淡隐', async () => {
+  const { view, snap } = makeHarness({ captionFadeMs: 30 });
+  const live = [{ id: 'tts:u1', role: 'assistant', text: '正在说', live: true }];
+
+  view.setState(snap({ collapsed: true, captions: live }));
+  assert.equal(view.isPillCaptionVisible(), true);
+
+  await wait(90);
+  assert.equal(view.isPillCaptionVisible(), true, 'live 字幕不能因为计时到期就消失');
+
+  view.setState(snap({
+    collapsed: true,
+    durationMs: 2000,
+    captions: [{ ...live[0], live: false }],
+  }));
+  assert.equal(view.isPillCaptionVisible(), true, '刚说完还要停一下让用户读完');
+  await wait(90);
+  assert.equal(view.isPillCaptionVisible(), false, '非 live 字幕到期后自动淡隐');
+});
+
+test('胶囊转写条：淡隐之后每秒 durationMs tick 不会把旧字幕重新唤醒', async () => {
+  const { view, snap } = makeHarness({ captionFadeMs: 30 });
+  const captions = [{ id: 'tts:u1', role: 'assistant', text: '说完了', live: false }];
+
+  view.setState(snap({ collapsed: true, captions }));
+  await wait(90);
+  assert.equal(view.isPillCaptionVisible(), false);
+
+  // 计时器每秒推一次 setState：durationMs 递增，captions 引用/内容不变
+  for (let second = 1; second <= 3; second += 1) {
+    view.setState(snap({ collapsed: true, durationMs: second * 1000, captions }));
+  }
+  assert.equal(view.isPillCaptionVisible(), false, '每秒 tick 不得复显已淡隐的旧字幕');
+  assert.equal(q(view, '.casual-call-pill-caption-text').textContent, '说完了', '文案仍是那一条，只是不可见');
+});
+
+test('胶囊转写条：新字幕到来立刻重新显示并刷新文案', async () => {
+  const { view, snap } = makeHarness({ captionFadeMs: 30 });
+  view.setState(snap({
+    collapsed: true,
+    captions: [{ id: 'asr:1', role: 'user', text: '第一句', live: false }],
+  }));
+  await wait(90);
+  assert.equal(view.isPillCaptionVisible(), false);
+
+  view.setState(snap({
+    collapsed: true,
+    durationMs: 3000,
+    captions: [
+      { id: 'asr:1', role: 'user', text: '第一句', live: false },
+      { id: 'tts:u2', role: 'assistant', text: '第二句', live: true },
+    ],
+  }));
+  assert.equal(view.isPillCaptionVisible(), true, '新字幕必须立刻回来');
+  assert.equal(q(view, '.casual-call-pill-caption-text').textContent, '第二句');
+});
+
+test('胶囊转写条：captionsOpen=false 时不显示', () => {
+  const { view, snap } = makeHarness({ captionFadeMs: 0 });
+  view.setState(snap({
+    collapsed: true,
+    captionsOpen: false,
+    captions: [{ id: 'asr:1', role: 'user', text: '喂喂', live: true }],
+  }));
+  assert.equal(view.isPillCaptionVisible(), false, '关掉字幕就不该有转写条');
+});
+
+test('胶囊转写条：顶部审批悬浮条弹出时退让，审批消失后恢复', () => {
+  const { view, snap } = makeHarness({ captionFadeMs: 0 });
+  view.setState(snap({
+    collapsed: true,
+    captions: [{ id: 'tts:u1', role: 'assistant', text: '在说话', live: true }],
+  }));
+  assert.equal(view.isPillCaptionVisible(), true);
+
+  view.setApprovals({
+    items: [{ id: 'd1', title: '请求授权', options: [{ id: 'allow', label: '允许', primary: true }] }],
+    count: 1,
+  });
+  assert.equal(view.isPillCaptionVisible(), false, '审批条出现时转写条要让位，不重叠');
+
+  view.setApprovals({ items: [], count: 0 });
+  assert.equal(view.isPillCaptionVisible(), true, '审批条消失且仍在说话时要恢复');
+});
+
+test('胶囊转写条：审批条打断淡隐后恢复，仍会按 captionFadeMs 正常淡隐', async () => {
+  const { view, snap } = makeHarness({ captionFadeMs: 30 });
+  view.setState(snap({
+    collapsed: true,
+    captions: [{ id: 'tts:u1', role: 'assistant', text: '说完这句', live: false }],
+  }));
+  assert.equal(view.isPillCaptionVisible(), true);
+
+  // 还没过期时审批条弹出：清掉淡隐计时，转写条让位。
+  view.setApprovals({
+    items: [{ id: 'd1', title: '请求授权', options: [{ id: 'allow', label: '允许', primary: true }] }],
+    count: 1,
+  });
+  assert.equal(view.isPillCaptionVisible(), false);
+
+  // 审批消失后恢复显示，签名没变，但必须补启新的淡隐计时。
+  view.setApprovals({ items: [], count: 0 });
+  assert.equal(view.isPillCaptionVisible(), true, '审批结束后应恢复显示');
+  await wait(90);
+  assert.equal(view.isPillCaptionVisible(), false, '恢复后的字幕仍要正常淡隐，不能变僵尸字幕');
+});
+
+test('胶囊转写条：通话结束与 destroy 都不留悬空定时器', async () => {
+  const { view, snap } = makeHarness({ captionFadeMs: 30 });
+  view.setState(snap({
+    collapsed: true,
+    captions: [{ id: 'tts:u1', role: 'assistant', text: '说完这句', live: false }],
+  }));
+  assert.equal(view.isPillCaptionVisible(), true);
+
+  view.setState(snap({ phase: 'idle', collapsed: true, captions: [] }));
+  assert.equal(view.isPillCaptionVisible(), false, '通话结束立刻收起转写条');
+  await wait(90);
+  assert.equal(view.isPillCaptionVisible(), false);
+
+  // destroy 时还有在途淡隐定时器：不能抛错，也不能留下可见节点
+  const second = makeHarness({ captionFadeMs: 30 });
+  second.view.setState(second.snap({
+    collapsed: true,
+    captions: [{ id: 'tts:u2', role: 'assistant', text: '收尾', live: false }],
+  }));
+  second.view.destroy();
+  await wait(90);
+  assert.equal(second.view.isPillCaptionVisible(), false, 'destroy 之后不得再动已摘掉的节点');
 });

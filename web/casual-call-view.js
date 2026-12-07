@@ -12,6 +12,10 @@
  * 否则计时器每秒一次 setState 就会让卡片 iframe 每秒重载一遍。
  */
 
+// 纯判定函数：不碰 DOM、不持状态。只为了让「哪些卡能存」与卡片层共用同一套口径，
+// 避免在这里再写一份 block.type 判断然后两边慢慢跑偏。
+import { isSaveableCallCard } from './casual-card-renderer.js';
+
 /** 状态文案与胶囊配色都从 agentState 派生，别在多处各写一份。 */
 const AGENT_STATE_TEXT = Object.freeze({
   idle: '已接通',
@@ -105,6 +109,7 @@ function iconInto(doc, name, icons, size = 20) {
  * @param {(text: string) => void} [options.onNotice]
  * @param {(decisionId: string, optionId: string) => void} [options.onAnswerApproval] 悬浮审批条上的选择
  * @param {{ createSvgIcon?: Function }} [options.icons]
+ * @param {number} [options.captionFadeMs=3500] 胶囊转写条在说完之后的停留时长（0 = 不自动淡隐）
  */
 export function createCasualCallView({
   document: doc,
@@ -123,6 +128,7 @@ export function createCasualCallView({
   onNotice,
   onAnswerApproval,
   icons = {},
+  captionFadeMs = 3500,
 }) {
   if (!doc || typeof doc.createElement !== 'function') {
     throw new Error('createCasualCallView: document is required');
@@ -377,6 +383,20 @@ export function createCasualCallView({
   pill.appendChild(pillMain);
   pill.appendChild(pillHangup);
 
+  /*
+   * 胶囊正下方的单行实时转写条（1.6.30-beta）。
+   * 只读不点：CSS 里对 `.casual-call-root > .casual-call-pill-caption` 显式 pointer-events: none，
+   * 否则 .casual-call-root > * 的 auto 会让这条横在顶栏下方的浮条吃掉页面的滑动与点击。
+   */
+  const pillCaption = el(doc, 'div', 'casual-call-pill-caption');
+  pillCaption.hidden = true;
+  pillCaption.setAttribute('aria-live', 'polite');
+  pillCaption.setAttribute('aria-atomic', 'true');
+  const pillCaptionRole = el(doc, 'span', 'casual-call-pill-caption-role');
+  const pillCaptionText = el(doc, 'span', 'casual-call-pill-caption-text');
+  pillCaption.appendChild(pillCaptionRole);
+  pillCaption.appendChild(pillCaptionText);
+
   /* ---- 能力缺口弹窗 ---- */
 
   const dialog = el(doc, 'div', 'casual-call-dialog');
@@ -401,6 +421,7 @@ export function createCasualCallView({
 
   root.appendChild(overlay);
   root.appendChild(pill);
+  root.appendChild(pillCaption);
   root.appendChild(dialog);
 
   /* ------------------------------------------------------------------ */
@@ -427,7 +448,17 @@ export function createCasualCallView({
     }
   }
 
+  /**
+   * 审批条的对外入口：画完审批条后同步一次胶囊转写条。
+   * 两条都挂在顶栏下方，审批条出现时转写条必须先让位（它 pointer-events: none，
+   * 让位是为了别在视觉上叠成一坨），审批条收起且仍在说话时再恢复。
+   */
   function renderApproval() {
+    paintApproval();
+    renderPillCaption(isPillVisible());
+  }
+
+  function paintApproval() {
     clearApprovalFeedbackTimer();
     approvalCard.replaceChildren();
 
@@ -653,6 +684,14 @@ export function createCasualCallView({
 
   function renderSaveBtn() {
     const card = state.cards[state.activeCardIndex];
+    // task_card / chat_note 不能存：服务端 saveCallCardToCasual 会把任意 blockJson
+    // 改写成 interactive_card + code:''，存下去就是一张空卡。直接不显示按钮。
+    if (!isSaveableCallCard(card)) {
+      saveBtn.hidden = true;
+      saveBtn.disabled = true;
+      return;
+    }
+    saveBtn.hidden = false;
     const saving = Boolean(card && savingCards.has(card.cardId));
     const saved = Boolean(card && card.savedToChat === true);
     saveBtn.disabled = saving || saved;
@@ -660,11 +699,29 @@ export function createCasualCallView({
     saveBtn.classList.toggle('is-saved', saved);
   }
 
+  /**
+   * 标签栏只在「卡片集合或激活项」真的变了时才重建。
+   *
+   * 它是每秒一次的计时器刷新链上的一个环节：全量重建会让标签失去焦点、
+   * 按钮的按压/高亮动画从头来过，而绝大多数秒里其实什么都没变。
+   */
+  let cardTabsSignature = '';
+
   function renderCardTabs() {
     const needsTabs = state.cards.length > 1;
     cardTabs.hidden = !needsTabs;
+    if (!needsTabs) {
+      if (cardTabsSignature !== '') {
+        cardTabs.textContent = '';
+        cardTabsSignature = '';
+      }
+      return;
+    }
+
+    const signature = `${state.activeCardIndex}\u0000${state.cards.map((card) => card.title || '').join('\u0001')}`;
+    if (signature === cardTabsSignature) return;
+    cardTabsSignature = signature;
     cardTabs.textContent = '';
-    if (!needsTabs) return;
 
     state.cards.forEach((card, index) => {
       const tab = el(doc, 'button', 'casual-call-card-tab');
@@ -696,20 +753,40 @@ export function createCasualCallView({
 
     renderCardTabs();
 
-    let wrapper = cardWrappers.get(card.cardId);
-    if (!wrapper) {
-      wrapper = el(doc, 'div', 'casual-call-card');
+    let entry = cardWrappers.get(card.cardId);
+    if (!entry) {
+      const wrapper = el(doc, 'div', 'casual-call-card');
       wrapper.dataset.cardId = card.cardId;
-      cardWrappers.set(card.cardId, wrapper);
+      let handle = null;
       cardEmpty.hidden = true;
       try {
-        if (typeof renderCard === 'function') renderCard(card, wrapper);
+        if (typeof renderCard === 'function') handle = renderCard(card, wrapper);
       } catch (cause) {
         const failed = el(doc, 'div', 'casual-call-card-failed');
         failed.textContent = `卡片加载失败：${cause && cause.message ? cause.message : '未知错误'}`;
         wrapper.appendChild(failed);
       }
+      entry = {
+        wrapper,
+        cardRef: card,
+        update: handle && typeof handle.update === 'function' ? handle.update : null,
+        dispose: handle && typeof handle.dispose === 'function' ? handle.dispose : null,
+      };
+      cardWrappers.set(card.cardId, entry);
+    } else if (entry.cardRef !== card) {
+      // card_update / 重推到了：引用变了才原地刷新。
+      // 每秒计时器 tick 不会产生新引用，所以这条分支不会被反复触发。
+      if (typeof entry.update === 'function') {
+        try {
+          entry.update(card);
+        } catch {
+          // 原地更新失败不能影响通话本体
+        }
+      }
+      entry.cardRef = card;
     }
+
+    const wrapper = entry.wrapper;
 
     // 只换可见的那一个，其它缓存节点先摘下来（不销毁，切回来不用重建）
     if (wrapper.parentNode !== cardHolder) {
@@ -726,6 +803,7 @@ export function createCasualCallView({
     const active = state.phase === 'connecting' || state.phase === 'active' || state.phase === 'ending';
     const show = active && state.collapsed === true;
     pill.hidden = !show;
+    renderPillCaption(show);
     if (!show) return;
     pillName.textContent = state.agentName || '通话中';
     pillTimer.textContent = PHASE_TEXT[state.phase] || formatCallDuration(state.durationMs);
@@ -738,6 +816,107 @@ export function createCasualCallView({
           : state.agentState === 'thinking'
             ? 'thinking'
             : 'active';
+  }
+
+  /* ---- 胶囊下方单行转写条 ------------------------------------------- */
+
+  /** 转写条当前内容的签名：只有它变了才允许刷新文案并重置淡隐计时。 */
+  let pillCaptionSignature = '';
+  /** 这条字幕是否已经过期（淡隐过）。过期后只能用「新字幕」唤醒。 */
+  let pillCaptionExpired = false;
+  /** @type {any} 浏览器里是 number，Node 单测里是带 unref 的 Timeout 对象 */
+  let pillCaptionTimer = null;
+
+  function clearPillCaptionTimer() {
+    if (pillCaptionTimer !== null) {
+      if (typeof clearTimeout === 'function') clearTimeout(pillCaptionTimer);
+      pillCaptionTimer = null;
+    }
+  }
+
+  /**
+   * 启动淡隐计时。只在「还没过期、还不是 live、当前没有计时器」时补一次，
+   * 这样审批条 / captionsOpen 把计时器清掉后，恢复显示时还能重新计时，
+   * 不会留下一条永远不淡隐的僵尸字幕。
+   */
+  function schedulePillCaptionFade() {
+    if (pillCaptionTimer !== null || pillCaptionExpired) return;
+    if (captionFadeMs <= 0 || typeof setTimeout !== 'function') return;
+    pillCaptionTimer = setTimeout(() => {
+      pillCaptionTimer = null;
+      pillCaptionExpired = true;
+      pillCaption.hidden = true;
+      pillCaption.classList.remove('is-visible');
+    }, captionFadeMs);
+    // 定时器不能把页面/进程吊住（Node 单测与后台预热环境都要能自然退出）
+    pillCaptionTimer?.unref?.();
+  }
+
+  /** 从字幕末尾向前找第一条有文字的；找不到返回 null。 */
+  function latestCaption() {
+    const captions = Array.isArray(state.captions) ? state.captions : [];
+    for (let i = captions.length - 1; i >= 0; i -= 1) {
+      const caption = captions[i];
+      if (!caption || typeof caption.text !== 'string') continue;
+      if (!caption.text.trim()) continue;
+      return caption;
+    }
+    return null;
+  }
+
+  /**
+   * 画胶囊下方的转写条。
+   *
+   * 关键约束（每秒一次的计时 tick 会反复调到这里）：
+   *   - 只在「最新非空字幕的签名（id + role + text + live）」真的变化时才刷新文案、重置定时器，
+   *     否则 tick 会把已经淡隐的旧字幕重新唤醒；
+   *   - 定时器一定 unref，且在收起解除 / 字幕关闭 / 通话结束 / 审批条弹出 / destroy 时清掉。
+   *
+   * @param {boolean} showPill 胶囊此刻是否可见
+   */
+  function renderPillCaption(showPill) {
+    const latest = latestCaption();
+    const canShow = showPill
+      && state.captionsOpen !== false
+      && approvalHost.hidden === true
+      && Boolean(latest);
+
+    if (!canShow) {
+      clearPillCaptionTimer();
+      pillCaption.hidden = true;
+      pillCaption.classList.remove('is-visible');
+      // 回到全屏 / 通话结束：连「淡隐过」这个状态一起复位，下次收起从干净状态开始
+      if (!showPill) {
+        pillCaptionSignature = '';
+        pillCaptionExpired = false;
+      }
+      return;
+    }
+
+    const caption = /** @type {{ id?: string, role?: string, text: string, live?: boolean }} */ (latest);
+    const trimmed = caption.text.trim();
+    const sig = `${caption.id ?? ''}\u0000${caption.role ?? ''}\u0000${trimmed}\u0000${caption.live === true ? 1 : 0}`;
+
+    if (sig !== pillCaptionSignature) {
+      pillCaptionSignature = sig;
+      pillCaptionExpired = false;
+      pillCaptionRole.textContent = caption.role === 'user' ? '你' : (state.agentName || '助手');
+      pillCaptionText.textContent = trimmed;
+      pillCaption.dataset.role = caption.role === 'user' ? 'user' : 'assistant';
+      pillCaption.classList.toggle('is-live', caption.live === true);
+
+      clearPillCaptionTimer();
+      // live（还在说）不设到期；说完了才给它 captionFadeMs 让用户读完。
+      if (caption.live !== true) schedulePillCaptionFade();
+    }
+
+    // 审批条 / captionsOpen 曾在淡隐前打断过显示：恢复时签名没变，
+    // 但计时器已被清掉，这里必须补启，否则字幕会永久挂在屏幕上。
+    if (caption.live !== true) schedulePillCaptionFade();
+
+    const visible = !pillCaptionExpired;
+    pillCaption.hidden = !visible;
+    pillCaption.classList.toggle('is-visible', visible);
   }
 
   function renderOverlay() {
@@ -773,7 +952,16 @@ export function createCasualCallView({
       // 卡片被换掉（新一通电话 / reset）：旧缓存连同之前的保存态一起作废
       const liveIds = new Set(state.cards.map((card) => card.cardId));
       for (const id of [...cardWrappers.keys()]) {
-        if (!liveIds.has(id)) cardWrappers.delete(id);
+        if (liveIds.has(id)) continue;
+        const entry = cardWrappers.get(id);
+        if (entry && typeof entry.dispose === 'function') {
+          try {
+            entry.dispose();
+          } catch {
+            // 释放失败不能拦住后续清理
+          }
+        }
+        cardWrappers.delete(id);
       }
       for (const id of [...savingCards]) {
         if (!liveIds.has(id)) savingCards.delete(id);
@@ -838,10 +1026,25 @@ export function createCasualCallView({
   function destroy() {
     for (const entry of captionNodes.values()) entry.row.remove();
     captionNodes.clear();
+    for (const entry of cardWrappers.values()) {
+      if (entry && typeof entry.dispose === 'function') {
+        try {
+          entry.dispose();
+        } catch {
+          // 单个卡片释放失败不能拦住视图销毁
+        }
+      }
+    }
     cardWrappers.clear();
     savingCards.clear();
     // 反馈态定时器也要清：否则视图拆了还会在 450ms 后去动已不在文档里的节点
     clearApprovalFeedbackTimer();
+    // 转写条的淡隐定时器同理：视图没了还去改 hidden 就是动已摘掉的节点
+    clearPillCaptionTimer();
+    pillCaption.hidden = true;
+    pillCaption.classList.remove('is-visible');
+    pillCaptionSignature = '';
+    pillCaptionExpired = false;
     if (root.parentNode) root.parentNode.removeChild(root);
   }
 
@@ -855,6 +1058,8 @@ export function createCasualCallView({
     hideCapabilityDialog,
     isOverlayOpen,
     isPillVisible,
+    /** 胶囊下方那条单行转写条此刻是否可见（供单测与调试）。 */
+    isPillCaptionVisible: () => pillCaption.hidden !== true,
     isCapabilityOpen,
     destroy,
     /** 测试与调试用：当前快照。 */

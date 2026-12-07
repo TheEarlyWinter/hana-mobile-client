@@ -52,6 +52,27 @@ export function createScrollPin(options = {}) {
   /** @type {Element|null} */
   let attached = null;
 
+  /**
+   * 手势已经明确表示「要看历史」，且还没有自己滚回底部。
+   *
+   * 为什么需要这个标记：手势脱钩之后位置往往仍在 threshold 内（上滑 10px 也还在
+   * 160px 里），纯几何的 nearBottom() 会立刻把意图改回 true，下一批字一到就又把人
+   * 拽到底。脱钩必须有粘性，只有用户自己向下滚回底部或显式 pin() 才能恢复。
+   */
+  let gestureDetached = false;
+  /**
+   * 手指正按在内容上。
+   *
+   * 为什么不是靠脱钩阈值就行：慢慢拖够 6px 要上百毫秒，而流式内容每 ~75ms 到一批，
+   * 中间 pinNow 每次都把人拽回底部——真机上的手感就是「来回拉扯」。手指已经落在
+   * 内容上，这本身就是「我要接管滚动」的信号，不必等位移攒够。
+   * 这里只冻结自动跟随，不设粘性；抬手时若没真正翻历史，意图回到几何判定。
+   */
+  let touchActive = false;
+  /** 触摸手势的锚点与累计位移（向上看历史为正）。 */
+  let touchAnchorY = null;
+  let touchAccum = 0;
+
   function resolveElement() {
     const node = getElement ? getElement() : fixedElement;
     return node || null;
@@ -81,6 +102,9 @@ export function createScrollPin(options = {}) {
   /** 立即滚到底并重新挂钩，下一帧再补一次（异步内容可能这时才撑高）。 */
   function pin() {
     pinned = true;
+    // 显式回底（用户点按钮、自己发消息）也要把「手势脱钩」这条标记清掉，
+    // 否则后续粘性逻辑会把他又按回不跟随。
+    gestureDetached = false;
     pinNow();
     const seq = scrollSeq;
     scheduleFrame(() => {
@@ -101,6 +125,8 @@ export function createScrollPin(options = {}) {
       pin();
       return true;
     }
+    // 手指按在内容上：先别动。等抬手再按几何位置决定要不要继续跟。
+    if (touchActive) return false;
     if (!pinned) return false;
     pinNow();
     if (!followRafPending) {
@@ -118,6 +144,87 @@ export function createScrollPin(options = {}) {
 
   /** 用户往上拖就脱钩的容差：小于这个位移当作抖动或亚像素舍入。 */
   const DRIFT = 2;
+
+  /**
+   * 手势累计到这么多像素就认定「用户要看历史」，不等下一次 scroll 事件。
+   *
+   * 为什么不能靠 scroll 的方向判定扛下来：流式内容每 ~75ms 贴一次底，pinNow 每次都把
+   * lastTop 重置到新底部。每步 ≤2px 的慢滑正好落在 DRIFT 的严格小于与回声容差
+   * （<= DRIFT）之间，整段手势祭不出位移，一帧都逃不掉。触摸/滚轮事件的粒度比 scroll
+   * 高得多，而且它表达的是人的意图，不需要跟基线比较。
+   */
+  const GESTURE_DETACH_PX = 6;
+
+  /**
+   * 手势表明要看历史：立刻暂停自动跟随，并让已排队的补帧失效。
+   *
+   * scrollSeq 递增是一个关键点：follow() / pin() 排的那一帧醒来会先对 scrollSeq，
+   * 不先作废它，脱钩之后还会被补一次底。
+   */
+  function detachByGesture() {
+    if (!pinned && gestureDetached) return false;
+    pinned = false;
+    gestureDetached = true;
+    scrollSeq += 1;
+    return true;
+  }
+
+  function onTouchStart(event) {
+    const touches = event && event.touches;
+    if (!touches || touches.length === 0) {
+      touchAnchorY = null;
+      touchAccum = 0;
+      touchActive = false;
+      return;
+    }
+    // 任何手指数都算「手在屏幕上」：双指缩放时也别把内容拽走。
+    touchActive = true;
+    if (touches.length !== 1) {
+      touchAnchorY = null;
+      touchAccum = 0;
+      return;
+    }
+    const y = Number(touches[0] && touches[0].clientY);
+    touchAnchorY = Number.isFinite(y) ? y : null;
+    touchAccum = 0;
+  }
+
+  function onTouchMove(event) {
+    if (touchAnchorY === null) return;
+    const touches = event && event.touches;
+    if (!touches || touches.length !== 1) return;
+    const y = Number(touches[0] && touches[0].clientY);
+    if (!Number.isFinite(y)) return;
+    const delta = y - touchAnchorY;
+    touchAnchorY = y;
+    if (delta > 0) {
+      // 手指向下 = 内容向上 = 看更早的内容
+      touchAccum += delta;
+      if (touchAccum >= GESTURE_DETACH_PX) detachByGesture();
+      return;
+    }
+    // 反向（或零位移）把累计清零：来回抹动不算「要看历史」。
+    touchAccum = 0;
+  }
+
+  function onTouchEnd() {
+    // 只有真的按下过才收尾：touchend 也可能在没有触摸时被别的路径调进来。
+    const wasActive = touchActive;
+    touchAnchorY = null;
+    touchAccum = 0;
+    touchActive = false;
+    if (!wasActive) return;
+    // 全程没攒够脱钩阈值：手指只是点了一下或小幅抖动，把手势期间的临时冻结
+    // 交还给几何判定。已经真脱钩的（gestureDetached）不受影响，继续粘住。
+    if (!gestureDetached) pinned = nearBottom();
+  }
+
+  function onWheel(event) {
+    const deltaY = Number(event && event.deltaY);
+    if (!Number.isFinite(deltaY)) return;
+    // 只认向上滚。deltaMode 是行/页也不影响方向判断。
+    if (deltaY < 0) detachByGesture();
+  }
 
   /** 绑到 scroll 事件上，把用户意图记下来。 */
   function onScroll() {
@@ -168,18 +275,38 @@ export function createScrollPin(options = {}) {
     // 程序滚底也会走到这里：位置和 pinTarget 一样就不是用户干的。
     if (top !== pinTarget) scrollSeq += 1;
 
+    // 手势脱钩的粘性：上滑 10px 时位置仍在 threshold 内，纯几何判定会立刻把他挂回去。
+    // 只有「用户自己向下滚到底」才恢复跟随。
+    if (gestureDetached) {
+      // prevTop >= 0 是前提：第一次观测时基线还没建立，-1 参与比较会把任何位置都算成「向下」。
+      if (prevTop >= 0 && top > prevTop && nearBottom()) {
+        gestureDetached = false;
+        pinned = true;
+      } else {
+        pinned = false;
+      }
+      return pinned;
+    }
+
     // 其余情况（往下翻、程序改位置、位置本来就停在历史处）依旧按距离判。
     pinned = nearBottom();
     return pinned;
   }
 
-  /** 绑定容器的 scroll 事件；容器还没上屏时返回 false，下次调用再试。 */
+  /** 绑定容器的 scroll / 手势事件；容器还没上屏时返回 false，下次调用再试。 */
   function attach() {
     const node = resolveElement();
     if (!node || typeof node.addEventListener !== 'function') return false;
     if (attached === node) return true;
     detach();
     node.addEventListener('scroll', onScroll, { passive: true });
+    // 手势事件单独绑：scroll 是在内容已经动过之后才来的，而「用户要看历史」这个意图
+    // 在手指动的那一刻就已经确定。两条都绑，快速滑动靠 scroll 方向，慢速拖动靠手势累计。
+    node.addEventListener('touchstart', onTouchStart, { passive: true });
+    node.addEventListener('touchmove', onTouchMove, { passive: true });
+    node.addEventListener('touchend', onTouchEnd, { passive: true });
+    node.addEventListener('touchcancel', onTouchEnd, { passive: true });
+    node.addEventListener('wheel', onWheel, { passive: true });
     attached = node;
     return true;
   }
@@ -190,7 +317,14 @@ export function createScrollPin(options = {}) {
       return;
     }
     attached.removeEventListener('scroll', onScroll);
+    attached.removeEventListener('touchstart', onTouchStart);
+    attached.removeEventListener('touchmove', onTouchMove);
+    attached.removeEventListener('touchend', onTouchEnd);
+    attached.removeEventListener('touchcancel', onTouchEnd);
+    attached.removeEventListener('wheel', onWheel);
     attached = null;
+    touchAnchorY = null;
+    touchAccum = 0;
   }
 
   return {
@@ -204,6 +338,9 @@ export function createScrollPin(options = {}) {
     setPinned: (value) => { pinned = Boolean(value); },
     reset: () => {
       pinned = true;
+      gestureDetached = false;
+      touchAnchorY = null;
+      touchAccum = 0;
       lastTop = -1;
       lastView = -1;
       lastTotal = -1;

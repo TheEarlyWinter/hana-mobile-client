@@ -251,11 +251,16 @@ await t('attach() 幂等，detach() 之后不再响应滚动', () => {
   const pin = createScrollPin({ element: box, raf: () => {} });
 
   assert.equal(pin.attach(), true);
+  // 一次 attach 会挂上一组监听（scroll + 手势）：数量本身不是契约，
+  // 「重复 attach 不再增加」才是。
+  const bound = box.listeners.length;
+  assert.ok(bound >= 1, '至少要绑上 scroll');
   assert.equal(pin.attach(), true);
-  assert.equal(box.listeners.length, 1, '重复 attach 不能绑出两份监听');
+  assert.equal(box.listeners.length, bound, '重复 attach 不能绑出两份监听');
+  assert.equal(box.listeners.filter((l) => l.type === 'scroll').length, 1, 'scroll 只能有一份');
 
   pin.detach();
-  assert.equal(box.listeners.length, 0);
+  assert.equal(box.listeners.length, 0, 'detach 要把这一组监听全部摘掉');
 
   box.scrollTop = 300;
   assert.equal(pin.isPinned(), true, 'detach 之后不再跟踪');

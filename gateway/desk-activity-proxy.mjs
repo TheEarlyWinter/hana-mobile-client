@@ -47,6 +47,10 @@ const HOP_BY_HOP_REQUEST_HEADERS = new Set([
   'upgrade',
   'content-length',
   'cookie',
+  // 这个代理要 JSON.parse 上游正文：手机 WebView 的 fetch 必然带
+  // accept-encoding（它是 forbidden header，页面没法关），原样转发就会拿到
+  // gzip/br 的字节然后按 utf8 解——必然 502。不转发，下面统一改写成 identity。
+  'accept-encoding',
 ]);
 
 function normalizeHost(host) {
@@ -222,6 +226,9 @@ export function createDeskActivityProxy({
     out.host = hostHeader(ownerHost, port);
     out.authorization = `Bearer ${token}`;
     out.accept = 'application/json';
+    // 要明文：下游逻辑是 Buffer.toString('utf8') + JSON.parse，拿压缩体只会解析失败。
+    // 同仓 tail-serve.mjs 与 card-package-host.mjs 都做了这件事，这里以前漏了。
+    out['accept-encoding'] = 'identity';
     out.connection = 'close';
     return out;
   }
@@ -311,6 +318,15 @@ export function createDeskActivityProxy({
 
             upstreamRes.on('end', () => {
               if (tooLarge || settled) return;
+              // 防御：即使要了 identity，上游也可能自作主张压缩（代理链、CDN、
+              // 某些框架默认开 gzip）。这时按 utf8 解只会得到乱码再报
+              // invalid_upstream_response，现场看不出真因。单独给个能认的错码。
+              const encoding = String(upstreamRes.headers['content-encoding'] || '').trim().toLowerCase();
+              if (encoding && encoding !== 'identity') {
+                sendJsonError(res, 502, 'upstream_encoding_unsupported');
+                finish();
+                return;
+              }
               const rawBody = Buffer.concat(chunks).toString('utf8');
 
               if (status >= 400 && status < 500) {

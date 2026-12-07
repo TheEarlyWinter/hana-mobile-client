@@ -710,5 +710,42 @@ await t('approval 条目保留 1.6.22-beta 待决选项并支持 expired 状态'
   assert.equal(page.entries[1].item.status, 'expired');
 });
 
+
+/* ---- 附件会话（1.6.25） ---- */
+
+await t('ensureAttachmentSession 打到 /attachment-session，回 sessionId 与 sessionPath', async () => {
+  const seen = [];
+  const client = createCasualClient({
+    agentId: 'hanako',
+    request: async (path, init = {}) => {
+      seen.push({ path, method: init.method || 'GET' });
+      return { sessionId: 'sess-1', sessionPath: '/vault/sessions/sess-1' };
+    },
+  });
+  const out = await client.ensureAttachmentSession();
+  assert.deepEqual(out, { sessionId: 'sess-1', sessionPath: '/vault/sessions/sess-1' });
+  assert.equal(seen[0].path, '/api/casual/hanako/attachment-session');
+  assert.equal(seen[0].method, 'POST');
+});
+
+await t('ensureAttachmentSession：缺字段直接报错，不返回半个会话', async () => {
+  const make = (body) => createCasualClient({
+    agentId: 'hanako',
+    request: async () => body,
+  });
+  await assert.rejects(make({ sessionPath: '/p' }).ensureAttachmentSession(), /sessionId/);
+  await assert.rejects(make({ sessionId: 's' }).ensureAttachmentSession(), /sessionPath/);
+  await assert.rejects(make({ sessionId: '  ', sessionPath: '/p' }).ensureAttachmentSession(), /sessionId/);
+});
+
+await t('send(/reset) 兼容 1.6.25-beta 精简回执 { reset: true }，不因缺 entries/entryId 报错', async () => {
+  const client = createCasualClient({
+    agentId: 'hanako',
+    request: async () => ({ reset: true }),
+  });
+  const out = await client.reset();
+  assert.deepEqual(out, { entryId: '', entries: [], reset: true });
+});
+
 console.log(bad === 0 ? '\nALL PASS' : `\n${bad} FAILED`);
 process.exit(bad === 0 ? 0 : 1);

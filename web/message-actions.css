@@ -248,6 +248,12 @@
   bottom: var(--kb, 0px);
   z-index: 65;
   background: transparent;
+  /*
+   * 外壳只是定位容器，不再命中指针：命中透传后，卡外的滑动照常交给正文的原生滚动，
+   * 卡外的轻点也才看得见底下的真实目标。浮卡自己恢复命中（见 .msg-branch-pop）；
+   * 卡外轻点由 message-actions.js 在 body 捕获阶段消费并关闭，不让它落到下层按钮上。
+   */
+  pointer-events: none;
 }
 
 .msg-branch-pop-backdrop[hidden] {
@@ -269,6 +275,8 @@
   box-shadow: 0 10px 30px rgba(28, 26, 24, 0.16), 0 1px 2px rgba(28, 26, 24, 0.06);
   overflow: hidden;
   animation: msg-actions-rise var(--duration-fast, 0.15s) var(--ease-out, ease-out);
+  /* 外壳已透传命中，卡片本身必须重新接收指针，否则两项按钮点不到。 */
+  pointer-events: auto;
 }
 
 .msg-branch-pop:focus {

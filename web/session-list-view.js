@@ -5,7 +5,7 @@
  */
 
 import { createAvatarView, agentAvatarUrl } from './avatar-view.js';
-import { isPinned } from './session-actions.js';
+import { colorTagOf, isPinned } from './session-actions.js';
 import { formatUnread, sessionKeyOf } from './session-read-state.js';
 
 /**
@@ -118,6 +118,21 @@ function sameSessionRef(a, b) {
 }
 
 /**
+ * 置顶组内的排序（HanaAgent 1.6.30-beta 的 pinOrder）：
+ *   - 双方都有有限 pinOrder → 按数值升序（0 在最前，与桌面端拖拽后的顺序一致）；
+ *   - 只有一方有 → 有 order 的在前（服务端显式排过序的比「只有 pinnedAt」的更权威）；
+ *   - 都没有 → 维持外层的 sessionTime 降序（旧宿主 / 乐观更新都不带 pinOrder）。
+ */
+function comparePinnedOrder(a, b) {
+  const ao = Number.isFinite(a?.pinOrder) ? a.pinOrder : null;
+  const bo = Number.isFinite(b?.pinOrder) ? b.pinOrder : null;
+  if (ao !== null && bo !== null) return ao - bo;
+  if (ao !== null) return -1;
+  if (bo !== null) return 1;
+  return sessionTime(b) - sessionTime(a);
+}
+
+/**
  * 创建会话列表视图。
  *
  * @param {object} [options]
@@ -185,6 +200,9 @@ export function createSessionListView({
     // 不重绘整个列表（重绘会丢掉抽屉的滚动位置）。
     const key = sessionKeyOf(s);
     if (key) rowEl.setAttribute('data-session-key', key);
+    // 会话色标（1.6.30-beta）：只有服务端给的有效 6 色才写属性，样式全走 CSS 变量。
+    const tag = colorTagOf(s);
+    if (tag) rowEl.setAttribute('data-color-tag', tag);
     const ctx = getContext?.() || {};
 
     const agent = s.agentName || s.agentId || ctx.agentName || '';
@@ -308,7 +326,8 @@ export function createSessionListView({
     }
 
     // 置顶的单独成组放最前面，剩下的才按日期分组（日期从剩下的里算，避免把置顶挤掉）
-    const pinned = normal.filter((s) => isPinned(s));
+    // 置顶组内优先按 pinOrder 升序（1.6.30-beta），没有 pinOrder 的仍旧按时间降序。
+    const pinned = normal.filter((s) => isPinned(s)).sort(comparePinnedOrder);
     const rest = normal.filter((s) => !isPinned(s));
     if (pinned.length) {
       container.appendChild(el('div', 'group-label', '置顶'));

@@ -340,11 +340,37 @@ export function createTailServe({
    * 什么都不做即可——它本来就不模拟失效。
    * @returns {number} 作废了几条
    */
+  /**
+   * 会话内容代次。每次 invalidateSession 递增；capture 用它判断「这次响应出发之后，
+   * 会话有没有被别人标记过变化」。
+   *
+   * 为什么需要：请求 A 在路上时 WS 说「这个会话有新内容」，而 A 的响应回来的是变化
+   * 之前的旧内容——直接写进缓存等于把过期快照重新变成新鲜的，接下来一段时间手机
+   * 拿到的都是旧历史，直到条目自然过期。
+   */
+  const sessionEpochs = new Map();
+
+  /** 请求上的「出发时代次」标记。用 Symbol 避免和 req 上其它字段撞名。 */
+  const EPOCH_MARK = Symbol('hana.tail.epoch');
+
+  function epochKeyOf(session) {
+    const id = typeof session?.sessionId === 'string' ? session.sessionId.trim() : '';
+    const p = normalizeSessionPath(session?.path);
+    return `${id}\u0000${p}`;
+  }
+
+  function currentEpoch(session) {
+    return sessionEpochs.get(epochKeyOf(session)) || 0;
+  }
+
   function invalidateSession(session) {
     if (!session) return 0;
     const wantId = typeof session.sessionId === 'string' ? session.sessionId.trim() : '';
     const wantPath = normalizeSessionPath(session.path);
     if (wantId || wantPath) {
+      // 先推代次再删条目：正在路上的响应回来时会用这个数对账。
+      const epochKey = epochKeyOf(session);
+      sessionEpochs.set(epochKey, (sessionEpochs.get(epochKey) || 0) + 1);
       for (const [key, job] of refreshJobs) {
         const hit = (wantId !== '' && job.sessionId === wantId)
           || (wantPath !== '' && job.path === wantPath);
@@ -384,6 +410,19 @@ export function createTailServe({
         if (!result || result.status !== 200 || !result.body) return;
         // 跑到一半这个会话被作废了（ws 帧说它又有新内容）：这份结果是作废前取的，扔掉。
         if (!isCurrentRefresh(key, token)) return;
+        // 与 capture 同一套入库标准。刷新路径以前不看这两个头：上游（或它前面的代理）
+        // 自己压过的体、或返回的不是 JSON，都会直接把字节存下来，命中时当明文发出去，
+        // 而手机拿到的是「无法解码的 JSON」——一直错到条目过期。
+        const encoding = String(result.contentEncoding || '').trim().toLowerCase();
+        if (encoding && encoding !== 'identity') {
+          if (typeof log === 'function') log(`tail refresh skipped: upstream encoding ${encoding}`);
+          return;
+        }
+        const type = String(result.contentType || '').split(';')[0].trim().toLowerCase();
+        if (type && type !== 'application/json') {
+          if (typeof log === 'function') log(`tail refresh skipped: upstream content-type ${type}`);
+          return;
+        }
         if (containsActiveWorkBlock(result.body)) {
           invalidateSession({ sessionId, path: pathParam });
           return;
@@ -436,6 +475,23 @@ export function createTailServe({
   /**
    * 命中就直接回包。返回 true 表示这个请求已经处理完，调用方不要再转给上游。
    */
+  /**
+   * 缓存条目的 gzip 结果。
+   *
+   * 同一份缓存体会被反复命中（手机每几秒拉一次），而 gzipSync 是同步 CPU 活，
+   * 打在网关的主事件循环上。按 entry 对象记忆：条目被刷新/作废后旧 entry 自然
+   * 不可达，WeakMap 随之释放，不需要手动失效。
+   */
+  const gzipByEntry = new WeakMap();
+
+  function gzipForEntry(entry, body) {
+    const cached = gzipByEntry.get(entry);
+    if (cached) return cached;
+    const gz = gzipSync(body);
+    gzipByEntry.set(entry, gz);
+    return gz;
+  }
+
   function tryServe(req, res) {
     const located = locate(req);
     if (!located) return false;
@@ -456,7 +512,17 @@ export function createTailServe({
     }
 
     const hit = cache.get(located.key);
-    if (!hit || hit.state === 'miss') return false;
+    if (!hit || hit.state === 'miss') {
+      // 记下出发时的代次：这条请求进上游之后、回来之前，WS 可能已经把会话标成变了。
+      if (req && typeof req === 'object') {
+        try {
+          req[EPOCH_MARK] = currentEpoch(located.session);
+        } catch {
+          // 冻结的 req 打不上标就退回到「不拦」的旧行为
+        }
+      }
+      return false;
+    }
 
     const entry = hit.entry || {};
     if (hasStat && entry.stat !== currentStat) {
@@ -465,7 +531,7 @@ export function createTailServe({
     }
     const body = Buffer.isBuffer(entry.body) ? entry.body : Buffer.from(String(entry.body ?? ''));
     const compressed = acceptsGzip(req?.headers);
-    const payload = compressed ? gzipSync(body) : body;
+    const payload = compressed ? gzipForEntry(entry, body) : body;
     const headers = {
       'content-type': JSON_TYPE,
       'content-length': String(payload.length),
@@ -492,6 +558,10 @@ export function createTailServe({
     const located = locate(req);
     if (!located) return false;
     if (status !== 200) return false;
+    // 请求出发后这个会话被作废过：响应描述的是变化之前的内容，写进去会把旧快照
+    // 重新变成新鲜的。宁可空着等下一次，也不要用旧内容冒充新数据。
+    const marked = req && typeof req === 'object' ? req[EPOCH_MARK] : undefined;
+    if (typeof marked === 'number' && marked !== currentEpoch(located.session)) return false;
     // 上游自己压过的体（gzip/br/zstd…）不能存：命中时是当明文、按需自己再压发的，
     // 存压缩字节就会把「无法解码的 JSON」发给手机，而且一直发到条目过期。
     // 网关自己的 gzip 不在这里：http-proxy 传进来的是压缩前的上游头。
@@ -579,7 +649,13 @@ export function createTailServe({
               done(null);
               return;
             }
-            done({ status, body: Buffer.concat(chunks), etag: upstreamRes.headers?.etag || '' });
+            done({
+              status,
+              body: Buffer.concat(chunks),
+              etag: upstreamRes.headers?.etag || '',
+              contentType: upstreamRes.headers?.['content-type'] || '',
+              contentEncoding: upstreamRes.headers?.['content-encoding'] || '',
+            });
           });
           upstreamRes.on('error', () => done(null));
         },

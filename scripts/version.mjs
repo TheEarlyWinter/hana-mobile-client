@@ -220,18 +220,49 @@ export function setVersion(version) {
   const nextLockText = rewriteLockVersion(lockText, nextVersion);
 
   // ---- 4. 三份都备好了才写 ----
+  //
+  // 以前是三份各自 writeFileSync。中途抬错（磁盘满、权限、被打开的编辑器锁着）
+  // 就会停在「package.json 新、manifest 旧」这种半新半旧的状态，下次 build 报的错
+  // 跟真正原因差十万八千里。改成两阶段：先把要改的全部写成 .tmp，全部成功后再
+  // 逐个 rename 覆盖；rename 阶段失败则把已经换掉的那几份写回原内容。
+  const plan = [
+    [packageJsonPath, nextPkgText, pkgText],
+    [manifestPath, nextManifestText, manifestText],
+    [lockPath, nextLockText, lockText],
+  ].filter(([, next, before]) => next !== before);
+
+  const staged = [];
+  try {
+    for (const [filePath, next] of plan) {
+      const tmp = `${filePath}.version-tmp`;
+      fs.writeFileSync(tmp, next, 'utf8');
+      staged.push([tmp, filePath]);
+    }
+  } catch (err) {
+    for (const [tmp] of staged) {
+      try { fs.unlinkSync(tmp); } catch { /* 清不掉也不该盖住真正的错 */ }
+    }
+    throw new Error(`版本文件写入失败，三份都没改：${err.message}`);
+  }
+
   const changed = [];
-  if (nextPkgText !== pkgText) {
-    fs.writeFileSync(packageJsonPath, nextPkgText, 'utf8');
-    changed.push(packageJsonPath);
-  }
-  if (nextManifestText !== manifestText) {
-    fs.writeFileSync(manifestPath, nextManifestText, 'utf8');
-    changed.push(manifestPath);
-  }
-  if (nextLockText !== lockText) {
-    fs.writeFileSync(lockPath, nextLockText, 'utf8');
-    changed.push(lockPath);
+  try {
+    for (const [tmp, filePath] of staged) {
+      fs.renameSync(tmp, filePath);
+      changed.push(filePath);
+    }
+  } catch (err) {
+    // 回滚已经换掉的那几份：宁可三份都是旧的，也不要三份各不相同
+    for (const filePath of changed) {
+      const before = plan.find(([p]) => p === filePath)?.[2];
+      if (typeof before === 'string') {
+        try { fs.writeFileSync(filePath, before, 'utf8'); } catch { /* 回滚失败只能靠调用方重跑 */ }
+      }
+    }
+    for (const [tmp] of staged) {
+      try { fs.unlinkSync(tmp); } catch { /* 同上 */ }
+    }
+    throw new Error(`版本文件替换失败（已尝试回滚）：${err.message}`);
   }
 
   return { version: nextVersion, versionCode: nextCode, changed };

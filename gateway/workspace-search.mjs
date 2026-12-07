@@ -35,6 +35,8 @@ const MOUNT_CACHE_TTL_MS = 15_000;
 const MOUNT_CACHE_MAX_ENTRIES = 64;
 const UPSTREAM_META_TIMEOUT_MS = 5_000;
 const UPSTREAM_META_MAX_BYTES = 512 * 1024;
+/** 目录条目超过这个数就不排序（超大的驱动根/下载目录见过几万条）。 */
+const MAX_SORTABLE_ENTRIES = 2000;
 const SEARCH_PATHS = new Set(['/api/workspace/search', '/api/mobile/workspace/search']);
 
 function sendJson(res, status, data, headOnly = false) {
@@ -135,7 +137,18 @@ export async function searchLocalWorkspace(rootDir, query, options = {}) {
       continue;
     }
 
-    entries.sort((a, b) => a.name.localeCompare(b.name));
+    // 预算门要在排序之前：readdir 刚回来就已经知道访问数/耗时了，
+    // 这时候再对一个几千项的目录做 localeCompare 排序，是把配额花在了马上要被丢掉的结果上。
+    if (visited >= maxVisited || Date.now() - startedAt >= maxDurationMs) {
+      truncated = true;
+      break;
+    }
+
+    // 排序保证遍历顺序确定（截断到 maxResults 时结果可重现）。但排序本身是同步 CPU 活，
+    // 超大目录（几万条）会占着主循环；超过阈值就不排了，先从预算里活下来要紧。
+    if (entries.length <= MAX_SORTABLE_ENTRIES) {
+      entries.sort((a, b) => a.name.localeCompare(b.name));
+    }
 
     for (const dirent of entries) {
       visited += 1;

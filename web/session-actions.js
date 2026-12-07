@@ -90,6 +90,49 @@ export function isPinned(session) {
   return Boolean(session.pinnedAt);
 }
 
+/* ------------------------------------------------------------------ */
+/* 会话色标（HanaAgent 1.6.30-beta）                                    */
+/* ------------------------------------------------------------------ */
+
+/**
+ * 官方 6 色枚举，顺序与服务端 / 桌面端一致（POST /api/sessions/color-tag）。
+ * 这里只做本地校验与渲染顺序，颜色值一律走 CSS 变量（--tag-*-bg / --tag-*-ink）。
+ */
+export const SESSION_COLOR_TAGS = Object.freeze(['mist', 'sage', 'wheat', 'clay', 'rose', 'lilac']);
+
+/** 官方中文名（核自 1.6.30-beta 的 locales/zh.json）；`none` 是「清除色标」那一项。 */
+export const SESSION_COLOR_TAG_LABELS = Object.freeze({
+  none: '无',
+  mist: '雾蓝',
+  sage: '灰绿',
+  wheat: '麦黄',
+  clay: '陶土',
+  rose: '灰粉',
+  lilac: '藕紫',
+});
+
+/**
+ * 是否是官方色标值。
+ * @param {unknown} value
+ * @returns {boolean}
+ */
+export function isValidColorTag(value) {
+  return typeof value === 'string' && SESSION_COLOR_TAGS.includes(value);
+}
+
+/**
+ * 取一行会话的有效色标；未知值（含宿主将来新增的颜色）按「无色」处理，
+ * 这样旧前端碰到新色标只是不显示，不会渲染出一个没有样式的属性。
+ * @param {object|null|undefined} session
+ * @returns {string|null}
+ */
+export function colorTagOf(session) {
+  if (!session || typeof session !== 'object') return null;
+  const tag = /** @type {{ colorTag?: unknown }} */ (session).colorTag;
+  if (typeof tag !== 'string') return null;
+  return isValidColorTag(tag) ? tag : null;
+}
+
 /**
  * 两行是否同一个会话。路径是主身份（斜杠/大小写不敏感）；
  * 只有两边都缺路径时才退回 id 比对，避免「一侧有路径一侧只有 id」被错配。
@@ -184,7 +227,51 @@ export function planTogglePin(session) {
     action: 'pin',
     target: session,
     request: { method: 'POST', url: '/api/sessions/pin', body: { pinned, ...body } },
-    apply: (list) => patchRows(list, session, { pinned }),
+    /**
+     * 置顶时补一个 pinnedAt（官方 /api/sessions/pin 成功会回一个），
+     * 取消置顶时把 pinnedAt / pinOrder 一起清成 null：留着旧 pinnedAt
+     * 会让「只有 pinnedAt 没有 pinned」的真实服务端行看起来还在置顶态。
+     */
+    apply: (list) => patchRows(
+      list,
+      session,
+      pinned
+        ? { pinned: true, pinnedAt: session?.pinnedAt || new Date().toISOString() }
+        : { pinned: false, pinnedAt: null, pinOrder: null },
+    ),
+  };
+}
+
+/**
+ * 设置会话色标（6 色或 null 清除）。
+ *
+ * 宿主契约：POST /api/sessions/color-tag { colorTag, sessionId?, sessionPath? }，
+ * 与 /api/sessions/pin 同源（sessions.write）。非法色标在规划阶段就拒，
+ * 不发请求、不动列表——服务端也会 400 (session_color_tag_invalid)。
+ *
+ * @param {object} session
+ * @param {string|null} colorTag
+ * @returns {{ action: 'color-tag', target: object,
+ *             request: { method: string, url: string, body: object },
+ *             apply: (list: object[]) => object[] }}
+ */
+export function planSetColorTag(session, colorTag) {
+  const body = identityBody(session);
+  if (colorTag !== null && !isValidColorTag(colorTag)) {
+    throw new SessionActionError(
+      'invalid-color-tag',
+      `色标只接受 ${SESSION_COLOR_TAGS.join(' / ')} 或 null，实际收到 ${describe(colorTag)}`,
+    );
+  }
+  return {
+    action: 'color-tag',
+    target: session,
+    request: {
+      method: 'POST',
+      url: '/api/sessions/color-tag',
+      body: { colorTag, ...body },
+    },
+    apply: (list) => patchRows(list, session, { colorTag }),
   };
 }
 
@@ -224,6 +311,22 @@ export function planRestore(session) {
 /* 执行器：乐观更新 + 回滚                                              */
 /* ------------------------------------------------------------------ */
 
+/**
+ * 一条乐观覆写。pending 表示写请求在途；settled 表示已成功落地，
+ * 但还要在「这次 GET 发起时它有没有落地」这个窗口里继续覆写服务端数据。
+ *
+ * @typedef {object} SessionActionOverlay
+ * @property {number} id 入队序号（越大越晚）
+ * @property {string} key 会话写队列分桶键（空串表示没有身份，不排队）
+ * @property {string} action
+ * @property {object} target
+ * @property {(list: object[]) => object[]} apply
+ * @property {'pending'|'settled'} status
+ * @property {number} settledMark 落地时取的时钟刻度（与 beginListLoad 同源）
+ * @property {number} settledAt 落地时刻（now()）
+ * @property {any} context 入队时的身份快照
+ */
+
 function sameList(a, b) {
   if (!Array.isArray(a) || !Array.isArray(b)) return false;
   if (a.length !== b.length) return false;
@@ -245,12 +348,18 @@ function sameList(a, b) {
  *   不再提交回滚、不再触发 onError，结果以 stale=true 返回
  * @param {(event: object) => void} [options.onError] 失败回调，用于闪提示
  * @param {number} [options.timeoutMs=15000] 单次请求超时
+ * @param {() => number} [options.now=() => Date.now()] 单调时间源（只给单测确定性验证用）
+ * @param {number} [options.settledHoldMs=15000] 已落地覆写的兜底保留时长（毫秒）
  * @returns {{
  *   run: (plan: object) => Promise<object>,
  *   rename: (session: object, title: string) => Promise<object>,
  *   togglePin: (session: object) => Promise<object>,
  *   archive: (session: object) => Promise<object>,
- *   restore: (session: object) => Promise<object>
+ *   restore: (session: object) => Promise<object>,
+ *   setColorTag: (session: object, colorTag: string|null) => Promise<object>,
+ *   beginListLoad: () => number,
+ *   reconcileList: (serverList: object[], meta?: { loadMark?: number|null }) => object[],
+ *   reset: () => void
  * }}
  *
  * 每个方法都解析成同一个结果形状，不 reject（避免调用方漏 catch）：
@@ -269,10 +378,187 @@ export function createSessionActions({
   getContext,
   onError = () => {},
   timeoutMs = 15000,
+  now = () => Date.now(),
+  settledHoldMs = 15000,
 } = {}) {
+  /*
+   * 防回跳的三件套（弱网 / 公网隧道下 GET /api/sessions 比写操作回得更晚是常态）：
+   *   clock        — 单调刻度。beginListLoad() 与写操作落地共用同一支计数器，
+   *                  所以「这次 GET 发起时写操作落地了没有」可以精确比较。
+   *   overlays     — 有序乐观覆写层。每次写操作入队时推一条，落地后转 settled 保留一阵子，
+   *                  期间任何列表刷新都先把这些补丁叠回服务端数据上。
+   *   queuesByKey  — 按会话分桶的串行网络队列。同一会话的写请求严格按触发顺序发出，
+   *                  不同会话互不等待。
+   */
+  let clock = 0;
+  let overlaySeq = 0;
+  /** @type {SessionActionOverlay[]} */
+  const overlays = [];
+  /** @type {Map<string, Promise<void>>} */
+  const queuesByKey = new Map();
+  /** @type {{ rawList: object[], resultList: object[], context: any, loadMark: number|null }|null} */
+  let lastReconciled = null;
+
   function readList() {
     const list = getList();
     return Array.isArray(list) ? list : [];
+  }
+
+  /** 会话写队列的分桶键：路径优先（归一化），其次 sessionId；都没有就不排队。 */
+  function queueKeyOf(target) {
+    return normalizePath(sessionPathOf(target)) || sessionIdOf(target) || '';
+  }
+
+  /** 当前身份快照：与 run() 里比对的是同一个口径。 */
+  function currentContext() {
+    return typeof getContext === 'function' ? getContext() : undefined;
+  }
+
+  /**
+   * 把任务挂到该会话队列的尾部。
+   * 队列的「队尾」永远是一个不会 reject 的 Promise：前序请求失败不阻断后续请求，
+   * 但严格保证同会话的写请求按触发顺序先后发往服务端。
+   *
+   * @param {string} key
+   * @param {() => Promise<any>} task
+   * @returns {Promise<any>} 本次任务自身的 Promise（成败由调用方处理）
+   */
+  function enqueueByKey(key, task) {
+    const prev = queuesByKey.get(key);
+    // 队空时立刻发（同步进入 perform，请求必须在调用返回前就出去，
+    // 上层依赖「点完这一下就已经在途」的时序）；只有真的排在别的请求后面时才延后。
+    let chained;
+    if (prev) {
+      chained = prev.then(() => task());
+    } else {
+      try {
+        chained = Promise.resolve(task());
+      } catch (error) {
+        chained = Promise.reject(error);
+      }
+    }
+    const tail = chained.then(() => undefined, () => undefined);
+    queuesByKey.set(key, tail);
+    tail.then(() => {
+      if (queuesByKey.get(key) === tail) queuesByKey.delete(key);
+    });
+    return chained;
+  }
+
+  /**
+   * 把当前生效的覆写条目依次叠到给定列表上。单条 apply 抛异常只跳过该条，
+   * 不能让一条坏数据把整张列表变成空的。
+   *
+   * @param {object[]} list
+   * @param {SessionActionOverlay[]} entries 已按本次 GET 过滤后的覆写条目
+   * @param {any} context
+   * @returns {object[]}
+   */
+  function applyActiveOverlays(list, entries, context) {
+    let acc = list;
+    for (const entry of entries) {
+      if (entry.context !== context) continue;
+      try {
+        acc = entry.apply(acc);
+      } catch {
+        // 隔离单条异常：剩下几条照叠
+      }
+    }
+    return acc;
+  }
+
+  /**
+   * 当前这次 GET 真正生效的覆写条目。
+   * 已落地（settled）的条目只在「GET 发起时它还没落地」时算，避免旧值被重新带回。
+   */
+  function activeOverlaysFor(context, loadMark) {
+    return overlays.filter(
+      (entry) => entry.context === context
+        && (entry.status === 'pending' || (loadMark != null && entry.settledMark > loadMark)),
+    );
+  }
+
+  function removeOverlay(entry) {
+    const idx = overlays.indexOf(entry);
+    if (idx >= 0) overlays.splice(idx, 1);
+  }
+
+  function sameListSafe(list) {
+    try {
+      return sameList(readList(), list);
+    } catch {
+      return false;
+    }
+  }
+
+  /**
+   * 列表里是否真有这条会话。
+   * 用于判定「该不该对这份列表做 reconcile 回滚」：改名的会话在 Code 桶里，
+   * 抽屉这时装的是 Chat 列表——那份列表里根本没有这条会话，谈不上回滚它，
+   * 硬回滚只会把当前抽屉换成另一份（内容相同、引用不同）的列表。
+   *
+   * @param {any} list
+   * @param {object} target
+   * @returns {boolean}
+   */
+  function listContainsSession(list, target) {
+    if (!Array.isArray(list)) return false;
+    try {
+      return list.some((row) => sameSession(row, target));
+    } catch {
+      return false;
+    }
+  }
+
+  /**
+   * 发起一次 GET /api/sessions 前调用：拿到的刻度传回 reconcileList，
+   * 用于判定「这条覆写在这次刷新发起时落地了没有」。
+   * @returns {number}
+   */
+  function beginListLoad() {
+    clock += 1;
+    return clock;
+  }
+
+  /**
+   * 把服务端列表与在途/刚落地的乐观覆写合并。
+   *
+   * @param {object[]} serverList 服务端原样列表（不会被就地修改）
+   * @param {{ loadMark?: number|null }} [meta] loadMark 来自 beginListLoad()
+   * @returns {object[]} 合并后的列表；无生效覆写时原样返回 serverList
+   */
+  function reconcileList(serverList, { loadMark = null } = {}) {
+    const list = Array.isArray(serverList) ? serverList : [];
+    const context = currentContext();
+    const stamp = typeof now === 'function' ? now() : Date.now();
+
+    // 1. 清理：身份已换、这条 GET 发起时覆写就已落地、或保留期已过。
+    for (let i = overlays.length - 1; i >= 0; i -= 1) {
+      const entry = overlays[i];
+      if (entry.status !== 'settled') continue;
+      const coveredByLoad = loadMark != null && loadMark >= entry.settledMark;
+      const expired = stamp - entry.settledAt > settledHoldMs;
+      if (entry.context !== context || coveredByLoad || expired) overlays.splice(i, 1);
+    }
+
+    // 2. 仍生效的条目：在途的一定算；已落地的只在「这次 GET 是它落地之前发起的」时算。
+    const active = activeOverlaysFor(context, loadMark);
+
+    if (!active.length) {
+      lastReconciled = null;
+      return list;
+    }
+
+    const resultList = applyActiveOverlays(list, active, context);
+    lastReconciled = { rawList: list, resultList, context, loadMark };
+    return resultList;
+  }
+
+  /** 账号切换 / 退出登录：在途覆写、串行队列与回滚快照一起作废。 */
+  function reset() {
+    overlays.length = 0;
+    queuesByKey.clear();
+    lastReconciled = null;
   }
 
   // 读数失败也不能把异常漏给调用方：统一退化成空列表，只影响本次判断。
@@ -366,7 +652,7 @@ export function createSessionActions({
     }
 
     const action = plan.action || 'unknown';
-    const context = typeof getContext === 'function' ? getContext() : undefined;
+    const context = currentContext();
     const contextChanged = () => typeof getContext === 'function' && getContext() !== context;
     const before = safeReadList();
 
@@ -377,7 +663,8 @@ export function createSessionActions({
       return reportError(action, error, { phase: 'plan' });
     }
 
-    // 乐观更新：先让界面动，再发请求。
+    // 乐观更新：先让界面动，再发请求。这一步必须在第一个 await 之前同步落地，
+    // 调用方「调完马上看列表」的口径才不会退化。
     // commitList 可能返回关联首页缓存的一次性回滚闭包；返回 void 的调用方照样兼容。
     let undoOptimistic;
     try {
@@ -386,10 +673,48 @@ export function createSessionActions({
       return reportError(action, error, { phase: 'plan' });
     }
 
+    // 记一条覆写：写请求在途 / 刚落地期间，任何列表刷新都要先把它叠回去。
+    const key = queueKeyOf(plan.target);
+    overlaySeq += 1;
+    /** @type {SessionActionOverlay} */
+    const entry = {
+      id: overlaySeq,
+      key,
+      action,
+      target: plan.target,
+      apply: plan.apply,
+      status: 'pending',
+      settledMark: Infinity,
+      settledAt: 0,
+      context,
+    };
+    overlays.push(entry);
+
+    /** 真正发请求前再确认一次身份：排队等待期间可能已经换号/换上下文。 */
+    const sendRequest = () => {
+      if (contextChanged()) {
+        throw new SessionActionError('stale-context', '身份已切换，这次会话操作没有发出');
+      }
+      return perform(plan.request);
+    };
+
     try {
-      await perform(plan.request);
-      return { ok: true, action, phase: 'request', list: after, stale: contextChanged() };
+      if (key) await enqueueByKey(key, sendRequest);
+      else await sendRequest();
+
+      if (contextChanged()) {
+        removeOverlay(entry);
+        return { ok: true, action, phase: 'request', list: after, stale: true };
+      }
+      // 落地：转 settled 并记下刻度，但绝不再调一次 commitList——
+      // 列表已经停在自己的乐观结果上，重复提交会让上层白白重绘一次。
+      entry.status = 'settled';
+      entry.settledMark = clock += 1;
+      entry.settledAt = now();
+      return { ok: true, action, phase: 'request', list: after, stale: false };
     } catch (error) {
+      removeOverlay(entry);
+
       // await 后身份已换：旧请求既不能回滚新列表，也不能把旧错误闪到新界面。
       if (contextChanged()) {
         return {
@@ -402,23 +727,56 @@ export function createSessionActions({
           list: safeReadList(),
         };
       }
-      // 只有列表还停在自己的乐观结果上才回滚；否则说明用户/别的操作已经改了列表。
-      let stillMine = false;
-      try {
-        stillMine = sameList(readList(), after);
-      } catch {
-        stillMine = false;
+
+      // 同一会话上已有更晚的操作（同字段写，或归档）：失败的是被覆盖的那一次，
+      // 回滚会把用户刚点的新状态顶掉，所以只报错不回滚。
+      const superseded = Boolean(key) && overlays.some(
+        (other) => other.id > entry.id
+          && other.key === key
+          && (other.action === action || other.action === 'archive'),
+      );
+      if (superseded) {
+        return reportError(action, error, { phase: 'request', rolledBack: false, stale: true });
       }
+
+      let rolledBack = false;
+      // 只有列表还停在自己的乐观结果上才原样回滚；否则说明用户/别的操作已经改了列表。
+      const stillMine = sameListSafe(after);
       if (stillMine) {
         try {
           commitList(before, { action, target: plan.target, phase: 'rollback' });
+          rolledBack = true;
         } catch {
-          stillMine = false;
+          rolledBack = false;
+        }
+      } else if (
+        lastReconciled
+        && lastReconciled.context === context
+        && listContainsSession(lastReconciled.rawList, plan.target)
+        && sameListSafe(lastReconciled.resultList)
+      ) {
+        /*
+         * 期间有过一次 reconcileList：抽屉里现在装的是「服务端列表 + 在途补丁」，
+         * 不再是 after，靠 sameList 判不出「还是我的」。这时把这条失败条目摘掉之后
+         * 重新对原始服务端列表叠一遍，回滚才闭合——否则失败的乐观色标会永远卡在界面上。
+         */
+        const active = activeOverlaysFor(lastReconciled.context, lastReconciled.loadMark);
+        const reconciledRollback = applyActiveOverlays(
+          lastReconciled.rawList,
+          active,
+          lastReconciled.context,
+        );
+        lastReconciled.resultList = reconciledRollback;
+        try {
+          commitList(reconciledRollback, { action, target: plan.target, phase: 'rollback' });
+          rolledBack = true;
+        } catch {
+          rolledBack = false;
         }
       }
       // 抽屉已经切走（列表不再是自己那份）时，首页桶仍可能停在自己的乐观结果上：
       // 用乐观写入时拿到的一次性闭包只恢复那个命名空间的首页缓存，版本已被推进则自行失效。
-      // 抽屉列表依旧只在 sameList 成立时回滚，不能把旧列表写回当前抽屉。
+      // 抽屉列表依旧只在上面两条成立时回滚，不能把旧列表写回当前抽屉。
       if (typeof undoOptimistic === 'function') {
         try {
           undoOptimistic();
@@ -428,8 +786,8 @@ export function createSessionActions({
       }
       return reportError(action, error, {
         phase: 'request',
-        rolledBack: stillMine,
-        stale: !stillMine,
+        rolledBack,
+        stale: !rolledBack,
       });
     }
   }
@@ -451,6 +809,10 @@ export function createSessionActions({
     togglePin: (session) => guarded('pin', () => planTogglePin(session)),
     archive: (session) => guarded('archive', () => planArchive(session)),
     restore: (session) => guarded('restore', () => planRestore(session)),
+    setColorTag: (session, colorTag) => guarded('color-tag', () => planSetColorTag(session, colorTag)),
+    beginListLoad,
+    reconcileList,
+    reset,
   };
 }
 
@@ -539,6 +901,9 @@ export function createSessionActionsView({
   let root = null;
   let sheet = null;
   let actionsPanel = null;
+  let colorRow = null;
+  /** @type {any[]} 色标行里的 7 个色点（none + 6 色），单独维护以便 busy 同步 */
+  const swatchBtns = [];
   let renamePanel = null;
   let confirmPanel = null;
   let confirmTextEl = null;
@@ -603,6 +968,20 @@ export function createSessionActionsView({
       if (btn) btn.disabled = busy;
     }
     for (const btn of actionButtons()) btn.disabled = busy;
+    // 色点不在 actionButtons() 的扫描范围里（它们挂在 .sa-color-swatches 内），单独同步。
+    for (const btn of swatchBtns) btn.disabled = busy;
+  }
+
+  /** 把当前会话的色标高亮到 7 个色点上（无有效色标时高亮「无」）。 */
+  function paintColorRow() {
+    if (!colorRow) return;
+    const activeTag = colorTagOf(current) || 'none';
+    for (const btn of swatchBtns) {
+      const tag = btn.getAttribute('data-color-tag');
+      const selected = tag === activeTag;
+      btn.setAttribute('aria-checked', selected ? 'true' : 'false');
+      btn.classList.toggle('is-selected', selected);
+    }
   }
 
   function actionButtons() {
@@ -618,6 +997,7 @@ export function createSessionActionsView({
     if (!root) return;
     nameEl.textContent = current ? resolveTitle(current) : '';
     pinBtn.textContent = isPinned(current) ? '取消置顶' : '置顶';
+    paintColorRow();
 
     if (mode === 'rename') {
       renameInput.value = current ? renameSeed(current) : '';
@@ -650,6 +1030,29 @@ export function createSessionActionsView({
     head.appendChild(closeBtn);
 
     actionsPanel = el('div', 'sa-actions');
+
+    /*
+     * 色标行放在动作列表顶部：单手一眼可见，且不改动下面三个整行按钮的结构
+     * （也正因为它是个 div 包着的按钮组，actionButtons() 只会扫到那三个 .sa-action）。
+     */
+    colorRow = el('div', 'sa-color-row');
+    colorRow.setAttribute('role', 'radiogroup');
+    colorRow.setAttribute('aria-label', '会话颜色');
+    colorRow.appendChild(el('span', 'sa-color-label', '颜色'));
+    const swatchBox = el('div', 'sa-color-swatches');
+    for (const tag of ['none', ...SESSION_COLOR_TAGS]) {
+      const swatch = el('button', 'sa-color-swatch');
+      swatch.setAttribute('type', 'button');
+      swatch.setAttribute('data-color-tag', tag);
+      swatch.setAttribute('aria-label', SESSION_COLOR_TAG_LABELS[tag]);
+      swatch.setAttribute('aria-checked', tag === 'none' ? 'true' : 'false');
+      swatchBtns.push(swatch);
+      bind(swatch, 'click', () => pickColor(tag));
+      swatchBox.appendChild(swatch);
+    }
+    colorRow.appendChild(swatchBox);
+    actionsPanel.appendChild(colorRow);
+
     const renameBtn = el('button', 'sa-action', '重命名');
     renameBtn.setAttribute('type', 'button');
     pinBtn = el('button', 'sa-action', '置顶');
@@ -796,6 +1199,23 @@ export function createSessionActionsView({
     close();
   }
 
+  /**
+   * 点色点：`none` 翻译成 null（清除）。
+   * 点到当前已选的那一支就直接关菜单——省掉一次没有意义的 POST。
+   * @param {string} tag
+   */
+  function pickColor(tag) {
+    if (busy || !current) return;
+    const nextTag = tag === 'none' ? null : tag;
+    if (nextTag === colorTagOf(current)) {
+      close();
+      return;
+    }
+    const session = current;
+    onAction({ type: 'color-tag', session, colorTag: nextTag });
+    close();
+  }
+
   function open(target) {
     if (disposed) return false;
     const session = resolveTarget(target);
@@ -838,6 +1258,8 @@ export function createSessionActionsView({
     root = null;
     sheet = null;
     actionsPanel = null;
+    colorRow = null;
+    swatchBtns.length = 0;
     renamePanel = null;
     confirmPanel = null;
     confirmTextEl = null;

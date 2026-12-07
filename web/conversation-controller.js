@@ -534,6 +534,12 @@ export function createConversationController({
   let olderPagesLoaded = 0;
   // 首屏/重载是否要等「这一页真的到了」再替换 DOM（见 loadHistory 注释）。
   let historyPendingReplace = false;
+  //
+  // loadHistory 的代次：每次进函数就 +1。目的是区分「这次请求还是不是最后一次」——
+  // 两次重载可能在同一个 navEpoch 里叠在一起（回执重拉、首屏重试），只靠会话身份
+  // 分不开。旧的失败如果无条件回滚 historyPendingReplace，就会把新一次刚置上的
+  // 「整页替换」降级成「追加」，屏幕上的旧历史叠在新页前面。
+  let loadHistorySeq = 0;
   // 后台静默同步（focus / visibility / idle）撞上 busy 时压住状态带，不把「[重试] 正在生成回复」顶到屏上。
   let suppressBusyBanner = false;
 
@@ -1391,6 +1397,8 @@ export function createConversationController({
     skipIfUnchanged = false,
   } = {}) {
     if (!state.session) return;
+    loadHistorySeq += 1;
+    const myLoadSeq = loadHistorySeq;
     // 后台静默同步在生成中直接让路：生成期间既不能整页替换，也不该把「[重试] 正在生成回复」
     // 的提示条顶到首屏上；真正空闲后会由 onSessionIdle 再排一次同步。
     if (silentBusy && state.busy) return;
@@ -1449,8 +1457,12 @@ export function createConversationController({
       if (probeToken && pendingSilentProbe === probeToken) pendingSilentProbe = null;
     }
     if (silentBusy && !opened && state.busy) {
-      historyPageRendered = prevPageRendered;
-      historyPendingReplace = false;
+      // 只在自己仍是最后一次重载时才回滚：更新的一次可能已经把 historyPendingReplace
+      // 重新置成 true（它等着整页替换），被这次的失败抹掉就变成了追加。
+      if (loadHistorySeq === myLoadSeq) {
+        historyPageRendered = prevPageRendered;
+        historyPendingReplace = false;
+      }
     }
   }
 

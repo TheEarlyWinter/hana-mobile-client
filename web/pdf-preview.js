@@ -150,7 +150,7 @@ function installMainThreadWorker(workerModule) {
 
 /* ------------------------------ 取字节 ------------------------------ */
 
-async function readPdfBytes({ url, headers, win, maxBytes = MAX_PDF_BYTES }) {
+async function readPdfBytes({ url, fallbackUrl = null, headers, win, maxBytes = MAX_PDF_BYTES }) {
   const fetchImpl = typeof win?.fetch === 'function' ? win.fetch : globalThis.fetch;
   if (typeof fetchImpl !== 'function') {
     throw new PdfPreviewError('这个环境不支持读取文件（没有 fetch）');
@@ -164,6 +164,15 @@ async function readPdfBytes({ url, headers, win, maxBytes = MAX_PDF_BYTES }) {
       credentials: 'same-origin',
       headers: headers && typeof headers === 'object' ? headers : undefined,
     });
+    // 与 file-preview 的 fetchReadResponse 同一套回退：workspace content 按目录名
+    // 匹配失配时会回 404，条目带真实 filePath 时换 /gw/file 再试一次。
+    // 以前 PDF 是唯一没有这层回退的类型，同一份文件其它格式能看、PDF 看不了。
+    if ((!res || res.ok === false) && fallbackUrl && fallbackUrl !== url) {
+      res = await fetchImpl(fallbackUrl, {
+        credentials: 'same-origin',
+        headers: headers && typeof headers === 'object' ? headers : undefined,
+      });
+    }
   } catch (err) {
     throw new PdfPreviewError('PDF 读取失败（网络中断）', err);
   }
@@ -254,6 +263,7 @@ function disposeTask(task) {
  *
  * @param {object} [options]
  * @param {string} [options.url]            同源读取地址（/api/…）
+ * @param {string|null} [options.fallbackUrl] 主地址 404 时的备用读取地址（与 file-preview 的 fetchReadResponse 同一套回退）
  * @param {Element} [options.container]     容器，内容由本模块独占
  * @param {object} [options.headers]      额外请求头
  * @param {() => Promise<object>} [options.loadLibrary] 库加载器（测试注入假库）
@@ -264,6 +274,7 @@ function disposeTask(task) {
 export async function mountPdf(options = {}) {
   const {
     url,
+    fallbackUrl = null,
     container,
     headers = null,
     loadLibrary = loadPdfLibrary,
@@ -280,7 +291,7 @@ export async function mountPdf(options = {}) {
   }
 
   /* 1. 取字节（同源凭据；不是 PDF 就直接挡在库加载之前） */
-  const data = await readPdfBytes({ url, headers, win });
+  const data = await readPdfBytes({ url, fallbackUrl, headers, win });
 
   /* 2. 加载库：默认实现是 await import(...)，主包里没有 pdf.js */
   let api;

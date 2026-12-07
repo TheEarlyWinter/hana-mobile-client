@@ -4,7 +4,9 @@ import assert from 'node:assert/strict';
 import {
   MEMORY_STORAGE_KEY,
   createSessionControls,
+  formatContextUsageSummary,
   formatMemoryStatusLabel,
+  formatTokenCount,
   getDraftMemoryEnabled,
   isCompactSlashCommand,
   toggleDraftMemoryEnabled,
@@ -825,6 +827,234 @@ await t('triggerSlash、slash_result 消费与 tryHandleSlashCommand 扩展', ()
 
   wiring.dispose();
   defaultWiring.dispose();
+});
+
+/* ------------------------------------------------------------------ */
+/* 上下文用量实数（1.6.30-beta：tokens / contextWindow + ~ 估算标记）      */
+/* ------------------------------------------------------------------ */
+
+await t('formatTokenCount：千位以下原样，k/M 去尾零', () => {
+  assert.equal(formatTokenCount(0), '0');
+  assert.equal(formatTokenCount(850), '850');
+  assert.equal(formatTokenCount(999), '999');
+  assert.equal(formatTokenCount(1000), '1k');
+  assert.equal(formatTokenCount(18234), '18.2k');
+  assert.equal(formatTokenCount(200000), '200k');
+  assert.equal(formatTokenCount(1000000), '1M');
+  assert.equal(formatTokenCount(1250000), '1.25M');
+  assert.equal(formatTokenCount(null), '');
+  assert.equal(formatTokenCount(undefined), '');
+  assert.equal(formatTokenCount(Number.NaN), '');
+  assert.equal(formatTokenCount(-1), '');
+  assert.equal(formatTokenCount('18234'), '');
+});
+
+await t('formatContextUsageSummary：精确值 / ~ 估算 / 只有百分比 / 只有 tokens / 全空', () => {
+  assert.equal(
+    formatContextUsageSummary({ tokens: 18234, contextWindow: 200000, percent: 9.1 }),
+    '18.2k / 200k · 9%',
+  );
+  assert.equal(
+    formatContextUsageSummary({ tokens: 18234, contextWindow: 200000, percent: 9.1, contextWindowEstimated: true }),
+    '18.2k / ~200k · 9%',
+  );
+  assert.equal(formatContextUsageSummary({ tokens: 5000, contextWindow: 100000 }), '5k / 100k');
+  assert.equal(formatContextUsageSummary({ percent: 42.6 }), '43%');
+  assert.equal(formatContextUsageSummary({ tokens: 850 }), '850 tokens');
+  assert.equal(formatContextUsageSummary({}), '');
+  assert.equal(formatContextUsageSummary(), '');
+  // 窗口未知（0 / null）时不能拼出「/ 0」
+  assert.equal(formatContextUsageSummary({ tokens: 1000, contextWindow: 0, percent: 0 }), '0%');
+  assert.equal(formatContextUsageSummary({ tokens: 1000, contextWindow: null }), '1k tokens');
+});
+
+function makeUsageControls({ session = { sessionId: 'sess-u', path: '/p/u.jsonl' } } = {}) {
+  const { doc, byId } = createMockDom();
+  const anchorBtn = doc.createElement('button');
+  anchorBtn.id = 'btnSessionControls';
+  doc.body.appendChild(anchorBtn);
+
+  const ctrl = createSessionControls({
+    api: async (pathname) => {
+      if (pathname.startsWith('/api/session-permission-mode')) {
+        return { mode: 'operate', accessMode: 'operate', defaultMode: 'auto' };
+      }
+      return {};
+    },
+    sendWs: () => true,
+    getSession: () => session,
+    document: doc,
+  });
+  ctrl.mount();
+  return { ctrl, doc, byId, anchorBtn };
+}
+
+await t('context_usage：只接受当前会话，跨会话事件被忽略', () => {
+  const { ctrl } = makeUsageControls();
+
+  assert.equal(ctrl.handleEvent({
+    type: 'context_usage',
+    sessionPath: '/p/u.jsonl',
+    tokens: 18234,
+    contextWindow: 200000,
+    percent: 9.1,
+  }), true);
+  assert.equal(ctrl.getState().contextTokens, 18234);
+  assert.equal(ctrl.getState().contextWindow, 200000);
+  assert.equal(ctrl.getState().contextPercent, 9);
+
+  // 别的会话：不能污染当前用量
+  ctrl.handleEvent({
+    type: 'context_usage',
+    sessionPath: '/p/other.jsonl',
+    tokens: 99999,
+    contextWindow: 1000,
+    percent: 88,
+  });
+  assert.equal(ctrl.getState().contextTokens, 18234, '跨会话事件不得改当前 tokens');
+  assert.equal(ctrl.getState().contextPercent, 9, '跨会话事件不得改当前百分比');
+
+  // null 是「未知」，要能清空成 null，而不是留旧值
+  ctrl.handleEvent({ type: 'context_usage', sessionPath: '/p/u.jsonl', tokens: null, percent: null });
+  assert.equal(ctrl.getState().contextTokens, null);
+  assert.equal(ctrl.getState().contextPercent, null);
+  ctrl.dispose();
+});
+
+await t('context_usage：contextWindowEstimated 跟随窗口取值，窗口清空后回到 false', () => {
+  const { ctrl } = makeUsageControls();
+  ctrl.handleEvent({
+    type: 'context_usage',
+    sessionPath: '/p/u.jsonl',
+    tokens: 1000,
+    contextWindow: 200000,
+    contextWindowEstimated: true,
+    percent: 1,
+  });
+  assert.equal(ctrl.getState().contextWindowEstimated, true);
+
+  ctrl.handleEvent({
+    type: 'context_usage',
+    sessionPath: '/p/u.jsonl',
+    tokens: 1000,
+    contextWindow: 200000,
+    percent: 1,
+  });
+  assert.equal(ctrl.getState().contextWindowEstimated, false, '缺字段就是精确值');
+
+  ctrl.handleEvent({ type: 'context_usage', sessionPath: '/p/u.jsonl', contextWindow: null });
+  assert.equal(ctrl.getState().contextWindowEstimated, false);
+  ctrl.dispose();
+});
+
+await t('reset()：切换会话清空上下文用量与估算标记', () => {
+  const { ctrl } = makeUsageControls();
+  ctrl.handleEvent({
+    type: 'context_usage',
+    sessionPath: '/p/u.jsonl',
+    tokens: 18234,
+    contextWindow: 200000,
+    contextWindowEstimated: true,
+    percent: 9,
+  });
+  ctrl.reset();
+  assert.equal(ctrl.getState().contextTokens, null);
+  assert.equal(ctrl.getState().contextWindow, null);
+  assert.equal(ctrl.getState().contextPercent, null);
+  assert.equal(ctrl.getState().contextWindowEstimated, false);
+  ctrl.dispose();
+});
+
+await t('浮层：有用量时渲染 .sc-context-box 与实数，无用量时不渲染假 0 / 0', async () => {
+  const { ctrl, byId, anchorBtn } = makeUsageControls();
+
+  // 没有用量：不渲染用量块
+  await anchorBtn.click();
+  const popoverRoot = byId.get('sessionControlsPopover');
+  assert.equal(
+    popoverRoot.querySelectorAll((n) => n.classList?.contains('sc-context-box')).length,
+    0,
+    '没有用量时不能凭空画一个 0 / 0',
+  );
+  ctrl.close();
+
+  ctrl.handleEvent({
+    type: 'context_usage',
+    sessionPath: '/p/u.jsonl',
+    tokens: 18234,
+    contextWindow: 200000,
+    percent: 9,
+  });
+  await anchorBtn.click();
+
+  const boxes = popoverRoot.querySelectorAll((n) => n.classList?.contains('sc-context-box'));
+  assert.equal(boxes.length, 1);
+  const values = popoverRoot.querySelectorAll((n) => n.classList?.contains('sc-context-value'));
+  assert.equal(values[0].textContent, '18.2k / 200k · 9%');
+  const fills = popoverRoot.querySelectorAll((n) => n.classList?.contains('sc-context-fill'));
+  assert.equal(fills.length, 1);
+  assert.equal(fills[0].style.width, '9%');
+  assert.equal(boxes[0].getAttribute('data-estimated'), 'false');
+
+  // 估算窗口：值里要有 ~
+  ctrl.handleEvent({
+    type: 'context_usage',
+    sessionPath: '/p/u.jsonl',
+    tokens: 18234,
+    contextWindow: 200000,
+    contextWindowEstimated: true,
+    percent: 9,
+  });
+  const estimatedBoxes = popoverRoot.querySelectorAll((n) => n.classList?.contains('sc-context-box'));
+  const estimatedValues = popoverRoot.querySelectorAll((n) => n.classList?.contains('sc-context-value'));
+  assert.equal(estimatedValues[0].textContent, '18.2k / ~200k · 9%');
+  assert.equal(estimatedBoxes[0].getAttribute('data-estimated'), 'true');
+  assert.equal(estimatedValues[0].getAttribute('title'), '模型上下文窗口为估算值');
+  ctrl.dispose();
+});
+
+await t('浮层：用量进度条阈值配色（<80 accent / 80~91 warn / >=92 high）', async () => {
+  const { ctrl, byId, anchorBtn } = makeUsageControls();
+  await anchorBtn.click();
+  const popoverRoot = byId.get('sessionControlsPopover');
+  const fillNow = () => popoverRoot.querySelectorAll((n) => n.classList?.contains('sc-context-fill'))[0];
+
+  ctrl.handleEvent({ type: 'context_usage', sessionPath: '/p/u.jsonl', tokens: 50000, contextWindow: 200000, percent: 25 });
+  let bar = fillNow();
+  assert.equal(bar.classList.contains('is-warn'), false);
+  assert.equal(bar.classList.contains('is-high'), false);
+
+  ctrl.handleEvent({ type: 'context_usage', sessionPath: '/p/u.jsonl', tokens: 170000, contextWindow: 200000, percent: 85 });
+  bar = fillNow();
+  assert.equal(bar.classList.contains('is-warn'), true);
+  assert.equal(bar.classList.contains('is-high'), false);
+
+  ctrl.handleEvent({ type: 'context_usage', sessionPath: '/p/u.jsonl', tokens: 190000, contextWindow: 200000, percent: 96 });
+  bar = fillNow();
+  assert.equal(bar.classList.contains('is-warn'), false);
+  assert.equal(bar.classList.contains('is-high'), true);
+  assert.equal(bar.style.width, '96%');
+
+  // 只有 tokens / contextWindow（没有 percent）时用比例兜底，且钳到 [0,100]
+  ctrl.handleEvent({ type: 'context_usage', sessionPath: '/p/u.jsonl', tokens: 100000, contextWindow: 100000, percent: null });
+  bar = fillNow();
+  assert.equal(bar.style.width, '100%');
+  ctrl.dispose();
+});
+
+await t('compaction_lifecycle_end：同步 contextTokens 与百分比', () => {
+  const { ctrl } = makeUsageControls();
+  ctrl.handleEvent({
+    type: 'compaction_lifecycle_end',
+    sessionPath: '/p/u.jsonl',
+    tokens: 6200,
+    contextWindow: 200000,
+    percent: 3.1,
+  });
+  assert.equal(ctrl.getState().contextTokens, 6200);
+  assert.equal(ctrl.getState().contextPercent, 3);
+  assert.equal(ctrl.getState().contextWindow, 200000);
+  ctrl.dispose();
 });
 
 console.log(`\nsession_controls tests: pass=${bad === 0 ? 'yes' : 'no'}${bad ? ` failing=${bad}` : ''}`);

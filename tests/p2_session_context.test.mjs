@@ -269,6 +269,48 @@ await t('已有会话没有 memoryEnabled 时显示未知，不拿全局开关�
   controls().close();
 });
 
+/* ---------------------------------------------------------------- */
+/* 4. context_usage 事件：副标题零回归 + 浮层实数                       */
+/* ---------------------------------------------------------------- */
+
+await t('context_usage 帧：保留 #chatSub 的上下文 XX%，并同步到会话控制浮层', async () => {
+  await openChat(A);
+
+  const ws = h.MockWebSocket.instances[h.MockWebSocket.instances.length - 1];
+  assert.ok(ws, '前置：WS 实例已创建');
+  if (ws.readyState !== 1) ws.open();
+
+  ws.push({
+    type: 'context_usage',
+    sessionPath: A.path,
+    tokens: 18234,
+    contextWindow: 200000,
+    percent: 9.1,
+  });
+  await h.waitFor(
+    () => String(h.getEl('chatSub').textContent || '').includes('上下文 9%'),
+    '副标题显示上下文 9%',
+  );
+
+  // 浮层里要能看到实数，而不是只有百分比
+  controls().openPopover();
+  await h.waitFor(() => controls().isOpen(), '会话控制浮层打开');
+  const pop = h.allNodes.find((n) => n && n.id === 'sessionControlsPopover') || null;
+  const text = h.textOf(pop);
+  assert.ok(text.includes('18.2k / 200k · 9%'), `浮层要展示 tokens / contextWindow 实数（实得：${text}）`);
+  assert.equal(controls().getState().contextTokens, 18234, '用量归会话控制持有');
+  assert.equal(controls().getState().contextPercent, 9);
+  controls().close();
+
+  // null 用量：副标题不留旧百分比（未知就是未知）
+  ws.push({ type: 'context_usage', sessionPath: A.path, tokens: null, percent: null });
+  await h.waitFor(
+    () => !String(h.getEl('chatSub').textContent || '').includes('上下文'),
+    '未知用量时副标题不再显示上下文占用',
+  );
+  assert.equal(controls().getState().contextTokens, null);
+});
+
 if (bad > 0) {
   console.log(`\n${bad} TESTS FAILED`);
   process.exit(1);

@@ -192,7 +192,11 @@ t('下载文件名优先取 URL 的 name 参数', () => {
   assert.ok(guessAt > queryAt, '取不到才退回 guessFileName');
   assert.match(dl, /sanitizeDownloadFileName\s*\(/, 'name 参数也要过同一个清洗');
   assert.match(dl, /isWorkspaceContentUrl\s*\(\s*url\s*,\s*startUrl\s*\)/, '同源白名单不能因为改文件名而放松');
-  assert.match(dl, /new\s+AlertDialog\.Builder/, '下载前仍要原生确认');
+  // 确认框在 P1-14d 之后住在 showDownloadConfirm 里（文件名与冲突判定已挪到后台线程）
+  assert.match(dl, /showDownloadConfirm\s*\(/, '下载前仍要原生确认');
+  const confirmBody = method(java, 'private void showDownloadConfirm(Uri target, String fileName, String userAgent, String mimeType)');
+  assert.ok(confirmBody, '找不到 showDownloadConfirm');
+  assert.match(confirmBody, /new\s+AlertDialog\.Builder/, '确认框本体不能消失');
 });
 
 t('系统分享在工作线程复制，桥就绪后按批投递', () => {

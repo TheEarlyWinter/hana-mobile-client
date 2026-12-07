@@ -246,4 +246,50 @@ await test('陪伴文案与输入框占位符随当前 Agent 与记忆开关同�
   widgets.dispose();
 });
 
-console.log(`Passed ${passed}/3 test(s)`);
+await test('最近对话卡片带会话色点：有色标才渲染 7px 圆点，且在命名空间标签左侧', async () => {
+  const { doc, getEl } = makeFakeDoc();
+  const nowMs = Date.UTC(2026, 10, 14, 12, 0, 0);
+
+  const widgets = createHomeWidgetsFeature({
+    document: doc,
+    getElement: (id) => doc.getElementById(id),
+    api: async () => ({ sessions: [] }),
+    getIdentity: () => ({ username: 'u1', agentId: 'a1' }),
+    getActiveNamespace: () => 'home',
+    now: () => nowMs,
+  });
+  widgets.mount();
+
+  widgets.syncSessions(
+    [
+      { path: '/c1.jsonl', id: 'c1', title: '雾蓝会话', colorTag: 'mist', updatedAt: new Date(nowMs - 60_000).toISOString() },
+      { path: '/c2.jsonl', id: 'c2', title: '无色会话', colorTag: null, updatedAt: new Date(nowMs - 120_000).toISOString() },
+      { path: '/c3.jsonl', id: 'c3', title: '非法色会话', colorTag: 'blue', updatedAt: new Date(nowMs - 180_000).toISOString() },
+    ],
+    'home',
+  );
+
+  const grid = getEl('homeRecentSlot').children[1];
+  assert.equal(grid.children.length, 3);
+
+  const meta0 = grid.children[0].children[0];
+  assert.equal(meta0.classList.contains('home-recent-meta'), true);
+  assert.equal(meta0.children[0].className, 'home-recent-tag', '色点必须是 meta 的第一个子节点');
+  assert.equal(meta0.children[0].getAttribute('data-color-tag'), 'mist');
+  assert.equal(meta0.children[0].getAttribute('aria-hidden'), 'true', '色点只是视觉提示，不进无障碍树');
+  assert.equal(meta0.children[0].textContent, '', '色点是纯色块，不带文字');
+  assert.equal(meta0.children[1].className, 'home-recent-ns is-home', '色点之后才是命名空间标签');
+
+  for (const idx of [1, 2]) {
+    const meta = grid.children[idx].children[0];
+    assert.equal(
+      meta.children.some((c) => c.className === 'home-recent-tag'),
+      false,
+      `第 ${idx + 1} 张卡片没有有效色标，不能画色点`,
+    );
+  }
+
+  widgets.dispose();
+});
+
+console.log(`Passed ${passed}/4 test(s)`);

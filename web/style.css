@@ -872,7 +872,7 @@ html, body {
   outline-offset: 1px;
 }
 
-.session-list { display: flex; flex-direction: column; }
+.session-list { display: flex; flex-direction: column; gap: 3px; }
 
 .group-label {
   padding: var(--space-16) var(--space-8) var(--space-4);
@@ -976,6 +976,43 @@ html, body {
 
 .session-item.is-unread .session-title {
   font-weight: 600;
+}
+
+/* --- 会话色标（HanaAgent 1.6.30-beta） -------------------------------------
+ * 行底色 / 行内文字色只由主题里的 --tag-*-bg / --tag-*-ink 决定，
+ * 这里只负责把「哪个 tag 用哪一对变量」绑到 --row-bg / --row-ink。
+ * 行内的次级文字与角标一律用 var(--row-ink) + opacity / 中性半透明叠层，
+ * 不用 color-mix()（部分 Android WebView 不支持，会把整条声明丢掉）。 */
+.session-item[data-color-tag="mist"]  { --row-bg: var(--tag-mist-bg, #50738A);  --row-ink: var(--tag-mist-ink, #FCFAF5); }
+.session-item[data-color-tag="sage"]  { --row-bg: var(--tag-sage-bg, #59775F);  --row-ink: var(--tag-sage-ink, #FCFAF5); }
+.session-item[data-color-tag="wheat"] { --row-bg: var(--tag-wheat-bg, #82703F); --row-ink: var(--tag-wheat-ink, #FCFAF5); }
+.session-item[data-color-tag="clay"]  { --row-bg: var(--tag-clay-bg, #93604E);  --row-ink: var(--tag-clay-ink, #FCFAF5); }
+.session-item[data-color-tag="rose"]  { --row-bg: var(--tag-rose-bg, #8E636C);  --row-ink: var(--tag-rose-ink, #FCFAF5); }
+.session-item[data-color-tag="lilac"] { --row-bg: var(--tag-lilac-bg, #6E6584); --row-ink: var(--tag-lilac-ink, #FCFAF5); }
+
+.session-item[data-color-tag] {
+  background: var(--row-bg);
+  color: var(--row-ink);
+}
+
+.session-item[data-color-tag]:active {
+  background: var(--row-bg);
+  box-shadow: inset 0 0 0 999px rgba(0, 0, 0, 0.08);
+}
+
+.session-item[data-color-tag] .session-title { color: var(--row-ink); }
+.session-item[data-color-tag] .session-meta { color: var(--row-ink); opacity: 0.78; }
+.session-item[data-color-tag] .session-time { color: var(--row-ink); opacity: 0.72; }
+
+.session-item[data-color-tag] .session-ns-badge,
+.session-item[data-color-tag] .session-branch-badge {
+  background: rgba(255, 255, 255, 0.16);
+  color: var(--row-ink);
+}
+
+.session-item[data-color-tag] .session-unread {
+  background: rgba(255, 255, 255, 0.22);
+  color: var(--row-ink);
 }
 
 .empty {
@@ -1624,15 +1661,21 @@ body.file-preview-open { overflow: hidden; }
   text-decoration: none;
 }
 
-/* 助手正文：不套气泡，行高 1.75。正文用 UI 字体——官方聊天区也是无衬线，
+/* 助手正文：不套气泡，行高 1.68。正文用 UI 字体——官方聊天区也是无衬线，
    衬线只在标题/文档阅读里用；不随字体包发，靠系统字体保底。 */
 .turn-assistant-text {
   max-width: 100%;
   color: var(--content-chat-ink, #1D2B3F);
   font-size: var(--chat-message-font-size);
-  line-height: 1.75;
+  line-height: 1.68;
   word-break: break-word;
   overflow-wrap: anywhere;
+}
+
+/* 多步汇报（工具/思考隔断后被拆开的多段正文）：段与段之间留一次呼吸，
+   与单段内 .md-p 的间距形成一致的节奏。 */
+.turn-assistant-text + .turn-assistant-text {
+  margin-top: var(--space-6, 6px);
 }
 
 /* 尾注：时间 + 本轮的耗能数字（弱到几乎看不见）+ 右侧极轻快捷图标栏 */
@@ -1742,8 +1785,9 @@ body.file-preview-open { overflow: hidden; }
   display: none;
 }
 
-/* 流式光标 */
-.streaming .turn-assistant-text::after {
+/* 流式光标：只属于当前正在吐字的那一段。
+   一轮被工具/思考拆成多段后，已封口的旧段绝不能残留光标。 */
+.streaming .turn-assistant-text.is-streaming-seg::after {
   content: "";
   display: inline-block;
   width: 2px;
@@ -2301,16 +2345,30 @@ blockquote code,
   font-family: var(--font-mono);
   font-size: 0.86em;
   background: var(--overlay-light, rgba(0,0,0,.05));
-  padding: 1px 4px;
   border-radius: var(--radius-xs);
 }
 
+/* 行内代码：轻薄贴行，窄屏遇到 pruneExpiredSessions 这类长标识符时断行，
+   而不是把前一行撕出一大块空白。 */
+.md-p code,
+.md-li code,
+blockquote code,
+.md-quote code {
+  padding: 0.08em 0.35em;
+  line-height: 1.4;
+  overflow-wrap: break-word;
+  word-break: break-word;
+}
+
+/* 代码块显式保底：上面的断行规则不能污染 <pre> 的横向滚动。 */
 .md-code code {
   background: none;
   padding: 0;
   font-size: inherit;
   line-height: inherit;
   white-space: pre;
+  word-break: normal;
+  overflow-wrap: normal;
 }
 
 /* 语言标放在右上角，不占行高 */

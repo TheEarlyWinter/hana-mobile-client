@@ -301,6 +301,30 @@ if (!IS_WIN) {
         assert.match(run.stdout, /DryRun/, 'DryRun 应打印将要执行的命令而不是真的构建');
       });
 
+      t('gateway/process-identity.ps1 在 5.1 下可正确识别本项目 supervise 与完整路径', () => {
+        const piPath = path.join(ROOT, 'gateway', 'process-identity.ps1').replace(/'/g, "''");
+        const repoEsc = ROOT.replace(/'/g, "''");
+        const supEsc = path.join(ROOT, 'gateway', 'supervise.cmd').replace(/'/g, "''");
+        const probe = [
+          `. '${piPath}'`,
+          `$eq = Test-GatewayPathEqual '${supEsc}' '${supEsc.toUpperCase()}'`,
+          `$rel = Test-GatewayPathEqual 'C:foo\\supervise.cmd' '${supEsc}'`,
+          `$cmd = 'cmd.exe /d /c set "HANA_GW_MODE=tunnel" && set "HANA_GW_PORT=24000" && set "HANA_GW_HOST=127.0.0.1" && call "' + '${supEsc}' + '"'`,
+          `$info = Get-GatewaySupervisorCommand -CommandLine $cmd -RepoRoot '${repoEsc}'`,
+          '"EQ=" + $eq',
+          '"REL=" + $rel',
+          '"OWNED=" + $info.IsOwned',
+          '"MODE=" + $info.Mode',
+        ].join('\n');
+        const run = ps51(['-NoProfile', '-EncodedCommand', Buffer.from(probe, 'utf16le').toString('base64')]);
+        assert.equal(run.status, 0, `退出码 ${run.status}\n${run.stdout}\n${run.stderr}`);
+        const res = keyValues(run.stdout);
+        assert.equal(res.EQ, 'True', `5.1 下完整路径比较失败：${run.stdout}`);
+        assert.equal(res.REL, 'False', `5.1 下盘符相对路径应被拒绝：${run.stdout}`);
+        assert.equal(res.OWNED, 'True', `5.1 下 Get-GatewaySupervisorCommand 未认出本项目守护：${run.stdout}`);
+        assert.equal(res.MODE, 'tunnel', `5.1 下 Mode 解析异常：${run.stdout}`);
+      });
+
       t('gateway/tunnel.ps1 -CheckOnly 在 5.1 下跑通（临时桩密钥）', () => {
         const tmp = os.tmpdir();
         // keyPath 会被拼进 run.cmd，脚本自己会拒绝含 cmd 元字符的路径；这里提前避开而不是去测它的拒绝逻辑。

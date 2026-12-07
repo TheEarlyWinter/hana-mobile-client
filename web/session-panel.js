@@ -47,6 +47,9 @@ import { blurFocusWithin } from './dom-focus.js';
  * @param {(s: object) => void} [options.onRowAction] 行级：长按/右键开菜单（宿主组装）
  * @param {(list: object[], meta?: { loading?: boolean, namespace?: string }) => void} [options.onSessionsLoaded] 列表数据的落地回调，宿主据此维护 S.sessions
  * @param {() => string} [options.homeFolderOf] 会话文件夹兜底（宿主传 `() => S.homeFolder`）
+ * @param {(() => number)|null} [options.beginLoad] 可选：请求发出前采集刷新刻度（透传给 list controller）
+ * @param {((list: object[], meta: { loadMark: number, namespace: string }) => object[])|null} [options.reconcileList]
+ *   可选：把服务端列表与在途乐观覆写合并（透传给 list controller）
  * @returns {{
  *   openDrawer: () => void, closeDrawer: () => void, isDrawerOpen: () => boolean,
  *   loadSessions: (namespace?: string) => Promise<object[]|undefined>,
@@ -65,6 +68,8 @@ export function createSessionPanel({
   onRowAction = () => {},
   onSessionsLoaded = () => {},
   homeFolderOf = () => '',
+  beginLoad = null,
+  reconcileList = null,
 } = {}) {
   if (!doc) throw new TypeError('createSessionPanel requires { document }');
   if (typeof getElement !== 'function') throw new TypeError('createSessionPanel requires { getElement }');
@@ -135,6 +140,10 @@ export function createSessionPanel({
 
   const controller = createSessionListController({
     api,
+    // 防回跳：刻度由会话操作执行器提供（与写操作落地共用一支单调时钟），
+    // 合并逻辑也在那边，这里只负责透传，控制器本身不认识乐观更新。
+    beginLoad,
+    reconcileList,
     onLoading: (namespace) => {
       view.showLoading();
       // 只有真的换了筛选才丢掉上一份目录数据（宿主据此清 S.sessions）：

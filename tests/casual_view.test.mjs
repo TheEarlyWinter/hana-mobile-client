@@ -1,7 +1,7 @@
 /* tests/casual_view.test.mjs — Hana 宿主闲聊（Casual Chat）视图层测试
  *
  * 测试覆盖：
- * 1. 8 种 item.kind 各渲染出对应节点（voice 走文字兜底）
+ * 1. 8 种 item.kind 各渲染出对应节点（voice 渲染为可播放语音气泡）
  * 2. 未知 kind 不崩，安全退化为灰色占位
  * 3. 自己与对方气泡分侧（.casual-row--user 与 .casual-row--agent）及连续气泡圆角修饰
  * 4. pending / failed 标记与点击失败重试（onRetry）
@@ -42,7 +42,7 @@ const tick = (ms = 10) => new Promise((resolve) => setTimeout(resolve, ms));
 /* =========================================================================
  * 1. 8 种 item.kind 渲染与 voice 文字兜底
  * ========================================================================= */
-await t('8 种 item.kind 各渲染出对应结构（voice 走文字兜底）', () => {
+await t('8 种 item.kind 各渲染出对应结构（voice 渲染为语音气泡）', () => {
   const h = createHarness({ debug: false });
   const view = createCasualView({ document: h.doc });
 
@@ -105,10 +105,15 @@ await t('8 种 item.kind 各渲染出对应结构（voice 走文字兜底）', (
   assert.ok(resetTip, 'reset 应渲染为系统提示条');
   assert.equal(resetTip.textContent, '会话已重置');
 
-  // 8. voice (文字兜底)
+  // 8. voice（语音气泡：无 url 不可播，但转文字仍可展开）
   const voiceEl = root.querySelector('.casual-voice');
-  assert.ok(voiceEl, 'voice 应对齐文字兜底节点');
-  assert.equal(voiceEl.textContent, '语音：喵呜，好梦呀！');
+  assert.ok(voiceEl, 'voice 应渲染 .casual-voice 语音气泡');
+  const voicePlay = voiceEl.querySelector('.casual-voice-play');
+  assert.ok(voicePlay, '语音气泡应有播放入口');
+  assert.equal(voicePlay.disabled, true, '无 url 的语音播放按钮必须禁用');
+  assert.equal(voiceEl.querySelector('.casual-voice-transcript').hidden, true, '转文字默认收起');
+  assert.ok(voiceEl.querySelector('.casual-voice-transcript').textContent.includes('喵呜，好梦呀！'));
+  assert.equal(voiceEl.querySelector('.casual-voice-transcript-toggle').textContent, '转文字');
 
   view.destroy();
 });
@@ -1384,10 +1389,1274 @@ await t('闲聊审批：pending 但拿不到活体决策时只说明失效，不
 });
 
 /* =========================================================================
+ * 17. 闲聊回复防上跳与增量渲染（版块 1）
+ *
+ * 真机现象：模型回复期间列表被反复 replaceChildren，未读从 0→1→0 各重建一次；
+ * 清空瞬间 scrollTop 归零被当成用户上滑，误触 onLoadEarlier，界面还会闪一下。
+ * 这里钉住：尾部增量追加零重建、unread 解耦只动分隔线、typing 跟底不拽人、
+ * 重建期间的程序性 scroll 不得脱钩或补页。
+ * ========================================================================= */
+
+/** 两条以上同 actor 尾部追加的素材（时间连续，不产生时间分隔线）。 */
+function casualAppendEntries() {
+  return [
+    { id: 'r1', actor: 'agent', occurredAt: 1700000000000, item: { kind: 'text', text: '第一句' } },
+    { id: 'r2', actor: 'agent', occurredAt: 1700000001000, item: { kind: 'text', text: '第二句' } },
+    { id: 'r3', actor: 'agent', occurredAt: 1700000002000, item: { kind: 'text', text: '第三句' } },
+  ];
+}
+
+await t('模型连续回复 1→2→3 条：旧行节点原地保留，贴底用户始终跟随最新底部', () => {
+  const h = createHarness({ debug: false });
+  const view = createCasualView({ document: h.doc });
+  const root = h.doc.body.querySelector('.casual-view');
+  const messagesEl = root.querySelector('.casual-messages');
+  messagesEl.clientHeight = 600;
+  messagesEl.scrollHeight = 1000;
+
+  const [r1, r2, r3] = casualAppendEntries();
+  view.open();
+  view.setState({ entries: [r1] });
+
+  const firstRow = root.querySelector('.casual-row-id-r1');
+  assert.ok(firstRow, '第一条应已渲染');
+  assert.equal(messagesEl.scrollTop, 1000, '夹具：起始应贴底');
+
+  messagesEl.scrollHeight = 1100;
+  view.setState({ entries: [r1, r2] });
+  assert.ok(root.querySelector('.casual-row-id-r1') === firstRow, '追加第 2 条不得重建第 1 条 DOM');
+  assert.equal(messagesEl.scrollTop, 1100, '追加第 2 条后应继续贴底');
+
+  const secondRow = root.querySelector('.casual-row-id-r2');
+  messagesEl.scrollHeight = 1200;
+  view.setState({ entries: [r1, r2, r3] });
+  assert.ok(root.querySelector('.casual-row-id-r1') === firstRow, '追加第 3 条不得重建第 1 条 DOM');
+  assert.ok(root.querySelector('.casual-row-id-r2') === secondRow, '追加第 3 条不得重建第 2 条 DOM');
+  assert.equal(messagesEl.scrollTop, 1200, '追加第 3 条后应继续贴底');
+
+  view.destroy();
+});
+
+await t('已读回包 unread 2→0 期间未读分隔线保持钉住，发消息/退出移除也不重建行或改 scrollTop', () => {
+  const h = createHarness({ debug: false });
+  let loadEarlier = 0;
+  const view = createCasualView({ document: h.doc, onLoadEarlier: () => { loadEarlier += 1; } });
+  const root = h.doc.body.querySelector('.casual-view');
+  const messagesEl = root.querySelector('.casual-messages');
+  messagesEl.clientHeight = 600;
+  messagesEl.scrollHeight = 2000;
+
+  const entries = [
+    { id: 'm1', actor: 'user', occurredAt: 1700000000000, item: { kind: 'text', text: '1' } },
+    { id: 'm2', actor: 'agent', occurredAt: 1700000001000, item: { kind: 'text', text: '2' } },
+    { id: 'm3', actor: 'agent', occurredAt: 1700000002000, item: { kind: 'text', text: '3' } },
+    { id: 'm4', actor: 'agent', occurredAt: 1700000003000, item: { kind: 'text', text: '4' } },
+  ];
+
+  view.open();
+  view.setState({ entries, unread: 2, hasMore: true, loadingEarlier: true });
+  assert.ok(root.querySelector('.casual-unread-divider'), '夹具：进场未读分隔线应在');
+
+  const m1 = root.querySelector('.casual-row-id-m1');
+  const m3 = root.querySelector('.casual-row-id-m3');
+  assert.ok(m1 && m3, '夹具：行应已渲染');
+
+  // 把视口放到顶部附近并派发一次用户 scroll：若 unread 归零触发了重建/补页，
+  // 这里会立刻多一次 onLoadEarlier（loadingEarlier 挡住夹具自身那一次）。
+  messagesEl.scrollTop = 10;
+  messagesEl.dispatchEvent('scroll');
+
+  // 方案 A：已读回包把 unread 归零后，当前仍停留在闲聊内，分隔线应继续钉在 m3 上方，
+  // 不会刚点进来 100ms 就「呼」一下消失，且不重建行、不动 scrollTop。
+  view.setState({ entries, unread: 0 });
+  const dividerAfterRead = root.querySelector('.casual-unread-divider');
+  assert.ok(dividerAfterRead, '已读回包归零时仍应钉住进场未读分隔线，避免刚进来就闪没');
+  assert.ok(dividerAfterRead.nextSibling === m3, '分隔线必须仍钉在第一条未读 m3 上方');
+  assert.ok(root.querySelector('.casual-row-id-m1') === m1, 'unread 归零不得重建已有行');
+  assert.ok(root.querySelector('.casual-row-id-m3') === m3, 'unread 归零不得重建已有行');
+  assert.equal(messagesEl.scrollTop, 10, 'unread 归零不得写回 scrollTop');
+  assert.equal(loadEarlier, 0, 'unread 归零不得误触发 onLoadEarlier');
+
+  // 退出闲聊（close）时清掉钉住的分隔线，同样不得重建已有行或改 scrollTop。
+  view.close();
+  assert.ok(root.querySelector('.casual-unread-divider') === null, '退出闲聊后必须清掉未读分隔线');
+  assert.ok(root.querySelector('.casual-row-id-m1') === m1, '清分隔线不得重建已有行');
+  assert.ok(root.querySelector('.casual-row-id-m3') === m3, '清分隔线不得重建已有行');
+  assert.equal(messagesEl.scrollTop, 10, '退出清分隔线不得写回 scrollTop');
+
+  view.destroy();
+});
+
+await t('typing 出现/消失：贴底用户继续贴底，看历史用户纹丝不动', () => {
+  const h = createHarness({ debug: false });
+  const view = createCasualView({ document: h.doc });
+  const root = h.doc.body.querySelector('.casual-view');
+  const messagesEl = root.querySelector('.casual-messages');
+  messagesEl.clientHeight = 600;
+  messagesEl.scrollHeight = 1200;
+
+  view.open();
+  view.setState({ entries: casualAppendEntries().slice(0, 2) });
+  assert.equal(messagesEl.scrollTop, 1200, '夹具：初始贴底');
+
+  // 条目没变，只是「对方正在输入…」出现：高度变化后必须跟着贴底。
+  messagesEl.scrollHeight = 1260;
+  view.setState({ typing: true });
+  assert.equal(messagesEl.scrollTop, 1260, '贴底用户在 typing 出现时应跟随到底');
+
+  // 用户主动上翻看历史后，typing 的显隐都不能把视口拽回底部。
+  messagesEl.scrollTop = 300;
+  messagesEl.dispatchEvent('scroll');
+  messagesEl.scrollHeight = 1320;
+  view.setState({ typing: false });
+  view.setState({ typing: true });
+  assert.equal(messagesEl.scrollTop, 300, '看历史时 typing 显隐不得动滚动位置');
+
+  view.destroy();
+});
+
+await t('同 actor 尾部增量追加：前一行同步隐藏头像并更新 consecutive / group 类', () => {
+  const h = createHarness({ debug: false });
+  const view = createCasualView({ document: h.doc });
+  const root = h.doc.body.querySelector('.casual-view');
+  const user = { id: 'u1', actor: 'user', occurredAt: 1700000000000, item: { kind: 'text', text: '我来啦' } };
+  const r2 = { id: 'r2', actor: 'agent', occurredAt: 1700000001000, item: { kind: 'text', text: '第二条' } };
+  const r3 = { id: 'r3', actor: 'agent', occurredAt: 1700000002000, item: { kind: 'text', text: '第三条' } };
+
+  view.setState({ agentName: '小鲸鱼', avatarUrl: 'https://avatar/a.png', entries: [user, r2] });
+  const row2 = root.querySelector('.casual-row-id-r2');
+  assert.ok(row2, '第二条应已渲染');
+  assert.equal(row2.classList.contains('casual-row--consecutive'), false, '夹具：用户与助手不同组，不是 consecutive');
+  const avatar2 = row2.querySelector('.casual-avatar');
+  assert.ok(avatar2, '助手行应有头像框');
+  assert.ok(avatar2.querySelector('img'), '夹具：组尾行头像应有图');
+
+  view.setState({ entries: [user, r2, r3] });
+  assert.ok(root.querySelector('.casual-row-id-r2') === row2, '增量追加不得重建前一行');
+  assert.equal(row2.classList.contains('casual-row--group-start'), true, '前一行应从组尾变成组首');
+  assert.equal(row2.classList.contains('casual-row--group-end'), false, '前一行不再是组尾');
+  assert.equal(avatar2.classList.contains('casual-avatar--empty'), true, '前一行头像应被占位隐藏');
+  assert.ok(avatar2.querySelector('img') === null, '占位头像不应残留图片');
+
+  const row3 = root.querySelector('.casual-row-id-r3');
+  assert.equal(row3.classList.contains('casual-row--group-end'), true, '新尾行应为组尾');
+
+  // 再追加一条：原本的组尾变成中间行（consecutive + 头像占位），新行成为组尾。
+  const r4 = { id: 'r4', actor: 'agent', occurredAt: 1700000003000, item: { kind: 'text', text: '第四条' } };
+  view.setState({ entries: [user, r2, r3, r4] });
+  assert.ok(root.querySelector('.casual-row-id-r3') === row3, '连续追加不得重建已有行');
+  assert.equal(row3.classList.contains('casual-row--consecutive'), true, '中间行应为 consecutive');
+  assert.equal(row3.querySelector('.casual-avatar').classList.contains('casual-avatar--empty'), true, '中间行头像应占位');
+  assert.equal(root.querySelector('.casual-row-id-r4').classList.contains('casual-row--group-end'), true, '末行应为组尾');
+
+  view.destroy();
+});
+
+await t('全量重建期间 scrollTop 被浏览器暂置 0：不脱钩、不误拉更早页', () => {
+  const h = createHarness({ debug: false });
+  let loadEarlier = 0;
+  const view = createCasualView({ document: h.doc, onLoadEarlier: () => { loadEarlier += 1; } });
+  const root = h.doc.body.querySelector('.casual-view');
+  const messagesEl = root.querySelector('.casual-messages');
+  const listEl = root.querySelector('.casual-list');
+  messagesEl.clientHeight = 600;
+  messagesEl.scrollHeight = 1200;
+
+  const newer = { id: 'p2', actor: 'agent', occurredAt: 1700000001000, item: { kind: 'text', text: '新一点' } };
+  const older = { id: 'p1', actor: 'agent', occurredAt: 1700000000000, item: { kind: 'text', text: '更早' } };
+  view.open();
+  view.setState({ entries: [newer], hasMore: true, loadingEarlier: false });
+  assert.equal(messagesEl.scrollTop, 1200, '夹具：贴底');
+
+  // 模拟浏览器：replaceChildren 清空高度时同步派发一次 scrollTop=0 的 scroll。
+  const original = listEl.replaceChildren.bind(listEl);
+  let injected = false;
+  listEl.replaceChildren = (...args) => {
+    if (!injected) {
+      injected = true;
+      messagesEl.scrollTop = 0;
+      messagesEl.dispatchEvent('scroll');
+    }
+    return original(...args);
+  };
+
+  // 前插一页更早历史（首条 id 变化，走全量重建；贴底意图不能被清零）。
+  messagesEl.scrollHeight = 1400;
+  view.setState({ entries: [older, newer] });
+  listEl.replaceChildren = original;
+  assert.ok(injected, '夹具：重建路径确实被走过');
+  assert.equal(loadEarlier, 0, '重建期间的 scrollTop=0 不得误触发 onLoadEarlier');
+  assert.equal(messagesEl.scrollTop, 1400, '贴底意图必须保住并跟到新底部');
+
+  // 若重建期间被误脱钩，这次尾部追加就不会跟底。
+  messagesEl.scrollHeight = 1500;
+  view.setState({
+    entries: [older, newer, { id: 'p3', actor: 'agent', occurredAt: 1700000002000, item: { kind: 'text', text: '又一条' } }],
+  });
+  assert.equal(messagesEl.scrollTop, 1500, '重建后仍应保持贴底意图');
+
+  view.destroy();
+});
+
+await t('.casual-messages 声明 overflow-anchor: none，阻断浏览器滚动锚定补偿', async () => {
+  const fs = await import('node:fs');
+  const path = await import('node:path');
+  const { fileURLToPath } = await import('node:url');
+  const repoRoot = path.dirname(path.dirname(fileURLToPath(import.meta.url)));
+  const css = fs.readFileSync(path.join(repoRoot, 'web', 'casual.css'), 'utf8');
+  const block = /(?:^|\n)\.casual-messages\s*\{([^}]*)\}/m.exec(css);
+  assert.ok(block, 'casual.css 应存在 .casual-messages 规则');
+  assert.match(block[1], /overflow-anchor:\s*none\s*;/, '.casual-messages 必须关闭 overflow-anchor');
+});
+
+await t('列表内容异步撑高（如历史卡片 iframe 加载）：贴底时跟到底，翻历史时不拽回', async () => {
+  const h = createHarness({ debug: false });
+  const resizeObserver = installResizeObserver();
+  try {
+    const view = createCasualView({ document: h.doc });
+    const root = h.doc.body.querySelector('.casual-view');
+    const messagesEl = root.querySelector('.casual-messages');
+    const listEl = root.querySelector('.casual-list');
+    const scroll = installClampedScroll(messagesEl, { clientHeight: 600, scrollHeight: 2400 });
+
+    view.open();
+    view.setState({ entries: casualTextEntries(24) });
+    await tick(30);
+    assert.ok(
+      resizeObserver.observersOf(listEl).length > 0,
+      '必须同时观察 .casual-list，否则卡片异步撑高时 overflow-anchor:none 会把最新消息挤到屏外',
+    );
+    assert.equal(messagesEl.scrollTop, 1800, '夹具：初始贴底');
+
+    // 模拟更早一条卡片 iframe 异步回填高度（+600px）：clientHeight 不变，scrollHeight 变大。
+    messagesEl.scrollHeight = 3000;
+    resizeObserver.deliver(listEl);
+    await tick(30);
+    assert.equal(messagesEl.scrollTop, 2400, '贴底时 listEl 撑高必须补跟到新底部');
+
+    // 用户往上翻看历史后，listEl 再次撑高绝不能把人拽回底部。
+    messagesEl.scrollTop = 900;
+    messagesEl.dispatchEvent('scroll');
+    messagesEl.scrollHeight = 3400;
+    resizeObserver.deliver(listEl);
+    await tick(30);
+    assert.equal(messagesEl.scrollTop, 900, '翻历史时 listEl 撑高绝不能强拽回底部');
+
+    view.destroy();
+    assert.equal(resizeObserver.observersOf(listEl).length, 0, 'destroy 必须断开 listEl 的尺寸观察');
+  } finally {
+    resizeObserver.uninstall();
+  }
+});
+
+await t('乐观发送转服务端确认（尾部替换）：只原地修补尾部，零 replaceChildren 且不重复时间分隔线', () => {
+  const h = createHarness({ debug: false });
+  const view = createCasualView({ document: h.doc });
+  const root = h.doc.body.querySelector('.casual-view');
+  const listEl = root.querySelector('.casual-list');
+
+  const e1 = { id: 'e1', actor: 'agent', occurredAt: 1700000000000, item: { kind: 'text', text: '旧消息1' } };
+  const e2 = { id: 'e2', actor: 'agent', occurredAt: 1700000001000, item: { kind: 'text', text: '旧消息2' } };
+  // 跨过 5 分钟门槛，顺带验证尾部替换不会留下重复的 .casual-time-divider
+  const pending = {
+    id: 'local-1',
+    actor: 'user',
+    occurredAt: 1700000400000,
+    pending: true,
+    item: { kind: 'text', text: '刚发的' },
+  };
+  const confirmed = {
+    id: 'srv-101',
+    actor: 'user',
+    occurredAt: 1700000400500,
+    pending: false,
+    item: { kind: 'text', text: '刚发的' },
+  };
+
+  view.open();
+  view.setState({ entries: [e1, e2, pending] });
+  const rowsBefore = listEl.querySelectorAll('.casual-row');
+  assert.equal(rowsBefore.length, 3);
+  const row1Before = rowsBefore[0];
+  const row2Before = rowsBefore[1];
+  assert.equal(listEl.querySelectorAll('.casual-time-divider').length, 2, '夹具：2 条时间分隔线');
+
+  let rebuildCalls = 0;
+  const origReplace = listEl.replaceChildren.bind(listEl);
+  listEl.replaceChildren = (...args) => {
+    rebuildCalls += 1;
+    return origReplace(...args);
+  };
+
+  // 乐观条目转为服务端确认条目（id / pending / occurredAt 变化）：应走尾部修补，绝不整表重建。
+  view.setState({ entries: [e1, e2, confirmed] });
+  assert.equal(rebuildCalls, 0, '乐观发送转服务端确认不得触发 replaceChildren 整表重建');
+  const rowsAfter = listEl.querySelectorAll('.casual-row');
+  assert.equal(rowsAfter.length, 3);
+  assert.ok(rowsAfter[0] === row1Before, '前序节点 1 必须原地保留（避免重挂历史卡片 iframe）');
+  assert.ok(rowsAfter[1] === row2Before, '前序节点 2 必须原地保留');
+  assert.equal(listEl.querySelectorAll('.casual-status--pending').length, 0, '确认后不应再有发送中标记');
+  assert.equal(listEl.querySelectorAll('.casual-time-divider').length, 2, '尾部替换不能产生重复时间分隔线');
+
+  // 紧接着模型回复追加：仍零整表重建。
+  const reply = { id: 'srv-102', actor: 'agent', occurredAt: 1700000402000, item: { kind: 'text', text: '收到' } };
+  view.setState({ entries: [e1, e2, confirmed, reply] });
+  assert.equal(rebuildCalls, 0, '确认后再追加回复也不得整表重建');
+  assert.ok(listEl.querySelectorAll('.casual-row')[0] === row1Before, '回复到达后前序节点仍原地保留');
+
+  listEl.replaceChildren = origReplace;
+  view.destroy();
+});
+
+await t('被替换的尾部包含卡片条目时安全退回整表重建，避免卡片桥泄漏', () => {
+  const h = createHarness({ debug: false });
+  const view = createCasualView({ document: h.doc });
+  const root = h.doc.body.querySelector('.casual-view');
+  const listEl = root.querySelector('.casual-list');
+
+  const e1 = { id: 'e1', actor: 'agent', occurredAt: 1700000000000, item: { kind: 'text', text: '前缀' } };
+  const c1 = { id: 'c1', actor: 'agent', occurredAt: 1700000001000, item: { kind: 'card', block: { cardId: 'k1', title: 'v1' } } };
+  const c2 = { id: 'c1', actor: 'agent', occurredAt: 1700000001000, item: { kind: 'card', block: { cardId: 'k1', title: 'v2' } } };
+
+  view.open();
+  view.setState({ entries: [e1, c1] });
+
+  let rebuildCalls = 0;
+  const origReplace = listEl.replaceChildren.bind(listEl);
+  listEl.replaceChildren = (...args) => {
+    rebuildCalls += 1;
+    return origReplace(...args);
+  };
+
+  view.setState({ entries: [e1, c2] });
+  assert.equal(rebuildCalls, 1, '被替换的尾部含卡片时必须走 rebuild 以执行 disposeMountedCards');
+
+  listEl.replaceChildren = origReplace;
+  view.destroy();
+});
+
+await t('贴底实时看回复：不闪出「以下为新消息」分隔线，但仍静默上报已读', () => {
+  const h = createHarness({ debug: false });
+  const markedIds = [];
+  const view = createCasualView({
+    document: h.doc,
+    onMarkRead: (id) => {
+      markedIds.push(id);
+      return Promise.resolve(true);
+    },
+  });
+  const root = h.doc.body.querySelector('.casual-view');
+  const messagesEl = root.querySelector('.casual-messages');
+  messagesEl.clientHeight = 600;
+  messagesEl.scrollHeight = 1600;
+
+  const e1 = { id: 'live-1', actor: 'user', occurredAt: 1700000000000, item: { kind: 'text', text: '发十条' } };
+  // 模拟真实进场：open → loading → 首屏到达（无未读）
+  view.open();
+  view.setState({ loading: true, entries: [], unread: 0 });
+  view.setState({ loading: false, entries: [e1], unread: 0 });
+  assert.ok(root.querySelector('.casual-unread-divider') === null, '首屏无未读时无分隔线');
+
+  // 停在底部连续收到两批回复：每批宿主都会把 unread 顶成 1，然后已读回包归零。
+  const r1 = { id: 'live-2', actor: 'agent', occurredAt: 1700000001000, item: { kind: 'text', text: '1' } };
+  messagesEl.scrollHeight = 1700;
+  view.setState({ entries: [e1, r1], unread: 1 });
+  assert.ok(root.querySelector('.casual-unread-divider') === null, '贴底实时看回复不得闪出「以下为新消息」');
+  assert.deepEqual(markedIds, ['live-2'], '不画分隔线但仍需静默上报已读');
+
+  view.setState({ entries: [e1, r1], unread: 0 });
+  assert.ok(root.querySelector('.casual-unread-divider') === null);
+
+  const r2 = { id: 'live-3', actor: 'agent', occurredAt: 1700000002000, item: { kind: 'text', text: '2' } };
+  messagesEl.scrollHeight = 1800;
+  view.setState({ entries: [e1, r1, r2], unread: 1 });
+  assert.ok(root.querySelector('.casual-unread-divider') === null, '连续第 2 条实时回复同样不得闪出分隔线');
+  assert.deepEqual(markedIds, ['live-2', 'live-3'], '第 2 条同样静默上报已读');
+
+  view.destroy();
+});
+
+await t('退出期间有新消息再进场：未读分隔线钉在首条未读上不闪走，连发不飘，发新消息或退出才清', () => {
+  const h = createHarness({ debug: false });
+  const markedIds = [];
+  const view = createCasualView({
+    document: h.doc,
+    onMarkRead: (id) => {
+      markedIds.push(id);
+      return Promise.resolve(true);
+    },
+  });
+  const root = h.doc.body.querySelector('.casual-view');
+  const messagesEl = root.querySelector('.casual-messages');
+  const inputEl = root.querySelector('.casual-input');
+  const sendBtn = root.querySelector('.casual-send-btn');
+  messagesEl.clientHeight = 600;
+  messagesEl.scrollHeight = 2000;
+
+  const base = [
+    { id: 'u1', actor: 'user', occurredAt: 1700000000000, item: { kind: 'text', text: '旧' } },
+    { id: 'u2', actor: 'agent', occurredAt: 1700000001000, item: { kind: 'text', text: '未读1' } },
+    { id: 'u3', actor: 'agent', occurredAt: 1700000002000, item: { kind: 'text', text: '未读2' } },
+  ];
+
+  // 1. 退出状态期间 WS 收到 2 条未读，再点进闲聊：open 立即上报已读，同时把分隔线钉在 u2。
+  view.setState({ loading: false, entries: base, unread: 2 });
+  view.open();
+  assert.deepEqual(markedIds, ['u2'], '进场立刻上报已读让首页红点清零');
+  // 模拟紧随 open 的 store.refresh（loading → false）与已读回包（unread → 0）
+  view.setState({ loading: true, entries: base, unread: 2 });
+  view.setState({ showCallButton: true });
+  view.setState({ loading: false, entries: base, unread: 0 });
+  const u2Row = root.querySelector('.casual-row-id-u2');
+  const divAfterRead = root.querySelector('.casual-unread-divider');
+  assert.ok(divAfterRead, '已读回包归零后，本次停留在闲聊期间分隔线必须留着不闪走');
+  assert.ok(divAfterRead.nextSibling === u2Row, '分隔线仍应钉在首条未读 u2 上方');
+
+  // 2. 助手在末尾继续连发 u4：分隔线依然钉在 u2，不跟着往下飘。
+  const u4 = { id: 'u4', actor: 'agent', occurredAt: 1700000003000, item: { kind: 'text', text: '续发3' } };
+  view.setState({ entries: [...base, u4], unread: 1 });
+  view.setState({ entries: [...base, u4], unread: 0 });
+  const divAfterMore = root.querySelector('.casual-unread-divider');
+  assert.ok(divAfterMore && divAfterMore.nextSibling === u2Row, '后续连发期间锚点稳稳留在 u2 上方');
+
+  // 3. 用户自己发新消息（输入发送）：立刻清除未读分隔线。
+  inputEl.value = '看到了';
+  inputEl.dispatchEvent('input');
+  sendBtn.click();
+  assert.ok(root.querySelector('.casual-unread-divider') === null, '用户发新消息时应立刻清除未读分隔线');
+  const u5 = { id: 'u5', actor: 'user', occurredAt: 1700000004000, item: { kind: 'text', text: '看到了' } };
+  view.setState({ entries: [...base, u4, u5], unread: 0 });
+  assert.ok(root.querySelector('.casual-unread-divider') === null, '发送落盘后不再闪回分隔线');
+
+  // 4. 用户往上翻历史（脱钩）后新来一条回复：重新钉出「以下为新消息」，且已读归零仍留着，直到贴纸/用户消息或退出才清。
+  messagesEl.scrollTop = 200;
+  messagesEl.dispatchEvent('scroll');
+  const u6 = { id: 'u6', actor: 'agent', occurredAt: 1700000005000, item: { kind: 'text', text: '翻历史时新来' } };
+  view.setState({ entries: [...base, u4, u5, u6], unread: 1 });
+  view.setState({ entries: [...base, u4, u5, u6], unread: 0 });
+  const divScrolledUp = root.querySelector('.casual-unread-divider');
+  assert.ok(divScrolledUp && divScrolledUp.nextSibling === root.querySelector('.casual-row-id-u6'), '翻历史时新来的未读应钉在 u6 上方不闪走');
+
+  // 模拟贴纸等绕过输入框的用户消息追加：同样自动清掉未读分隔线。
+  const u7 = { id: 'u7', actor: 'user', occurredAt: 1700000006000, item: { kind: 'sticker', url: '/s/1.png' } };
+  view.setState({ entries: [...base, u4, u5, u6, u7], unread: 0 });
+  assert.ok(root.querySelector('.casual-unread-divider') === null, '用户发出贴纸等新消息后自动清除未读分隔线');
+
+  view.destroy();
+});
+
+await t('翻历史期间新消息头像/贴纸 img 触发 load，不得把视口强制拽回底部；贴底时正常跟底', () => {
+  const h = createHarness({ debug: false });
+  const view = createCasualView({ document: h.doc });
+  const root = h.doc.body.querySelector('.casual-view');
+  const messagesEl = root.querySelector('.casual-messages');
+  const listEl = root.querySelector('.casual-list');
+  messagesEl.clientHeight = 600;
+  messagesEl.scrollHeight = 2000;
+
+  const base = [
+    { id: 'ml-1', actor: 'user', occurredAt: 1700000000000, item: { kind: 'text', text: '旧消息' } },
+    { id: 'ml-2', actor: 'agent', occurredAt: 1700000001000, item: { kind: 'text', text: '旧回复' } },
+  ];
+  view.open();
+  view.setState({ avatarUrl: '/api/agents/hakimi/avatar', entries: base, unread: 0 });
+  assert.equal(messagesEl.scrollTop, 2000, '夹具：初始贴底');
+
+  // 用户往上翻看历史（脱钩）
+  messagesEl.scrollTop = 200;
+  messagesEl.dispatchEvent('scroll');
+
+  // 模型发来一条带头像的新消息，随后头像 <img> 触发 load（捕获阶段落到 listEl）
+  const next = { id: 'ml-3', actor: 'agent', occurredAt: 1700000002000, item: { kind: 'text', text: '新消息' } };
+  messagesEl.scrollHeight = 2120;
+  view.setState({ entries: [...base, next], unread: 1 });
+  const avatarImg = root.querySelector('.casual-row-id-ml-3 .casual-avatar-img');
+  assert.ok(avatarImg, '夹具：新助手消息应带头像 img');
+  listEl.dispatchEvent('load', { target: avatarImg });
+  assert.equal(messagesEl.scrollTop, 200, '翻历史时新消息头像 img load 绝不能强拽回底部');
+
+  // 用户自己滚回底部重新挂钩后，贴纸/图片异步加载撑高应正常跟到底
+  messagesEl.scrollTop = 1520;
+  messagesEl.dispatchEvent('scroll');
+  const sticker = {
+    id: 'ml-4',
+    actor: 'agent',
+    occurredAt: 1700000003000,
+    item: { kind: 'sticker', stickerId: 's1', url: '/api/casual/stickers/file/p/a.webp' },
+  };
+  view.setState({ entries: [...base, next, sticker], unread: 1 });
+  messagesEl.scrollHeight = 2300;
+  const stickerImg = root.querySelector('.casual-row-id-ml-4 .casual-sticker-img');
+  assert.ok(stickerImg, '夹具：贴纸应带 img');
+  listEl.dispatchEvent('load', { target: stickerImg });
+  assert.equal(messagesEl.scrollTop, 2300, '贴底时贴纸 img load 撑高必须继续跟到底');
+
+  view.destroy();
+});
+
+/* =========================================================================
+ * 18. 闲聊可播放语音气泡（版块 2）
+ *
+ * 真实 DTO 常常不带 durationMs / waveform：前端绝不能显示 0" 或 NaN"，
+ * 必须在 loadedmetadata 后回填并按 key 缓存；转文字默认收起，展开态跨轮询保持；
+ * 播放器是闭包级单实例，严格互斥，close/reset/destroy 立刻静音。
+ * ========================================================================= */
+
+/** 假 Audio：记录 play/pause 与监听器，用例可以手动派发 loadedmetadata / playing / error。 */
+function createMockAudio() {
+  const listeners = new Map();
+  const audio = {
+    src: '',
+    paused: true,
+    currentTime: 0,
+    duration: Number.NaN,
+    playCalls: 0,
+    pauseCalls: 0,
+    addEventListener(type, fn) {
+      if (!listeners.has(type)) listeners.set(type, []);
+      listeners.get(type).push(fn);
+    },
+    removeEventListener(type, fn) {
+      if (!listeners.has(type)) return;
+      listeners.set(type, listeners.get(type).filter((one) => one !== fn));
+    },
+    emit(type) {
+      for (const fn of [...(listeners.get(type) || [])]) fn({ type, target: audio });
+    },
+    listenerCount() {
+      let total = 0;
+      for (const list of listeners.values()) total += list.length;
+      return total;
+    },
+    listenersFor(type) {
+      return [...(listeners.get(type) || [])];
+    },
+    play() {
+      audio.playCalls += 1;
+      audio.paused = false;
+      return Promise.resolve();
+    },
+    pause() {
+      audio.pauseCalls += 1;
+      audio.paused = true;
+      audio.emit('pause');
+    },
+    setDuration(seconds) {
+      audio.duration = seconds;
+      audio.emit('loadedmetadata');
+    },
+  };
+  return audio;
+}
+
+const voiceEntry = (overrides = {}, entryId = 'v1') => ({
+  id: entryId,
+  actor: 'agent',
+  occurredAt: 1700000000000,
+  item: {
+    kind: 'voice',
+    text: '诶，怎么了，这会儿情绪还在吗？',
+    url: '/api/resources/res_1/content',
+    mime: 'audio/mpeg',
+    durationMs: 2500,
+    ...overrides,
+  },
+});
+
+await t('有效语音：可播按钮 + 时长 3" + 转文字默认收起', () => {
+  const h = createHarness({ debug: false });
+  const audio = createMockAudio();
+  const view = createCasualView({ document: h.doc, createAudio: () => audio });
+  view.setState({ entries: [voiceEntry()] });
+
+  const root = h.doc.body.querySelector('.casual-view');
+  const voice = root.querySelector('.casual-voice');
+  assert.ok(voice, '应渲染语音气泡');
+  assert.equal(voice.dataset.voiceKey, 'v1');
+  assert.equal(voice.dataset.playable, 'true');
+
+  const play = voice.querySelector('.casual-voice-play');
+  assert.ok(play, '应有播放入口');
+  assert.equal(play.disabled, false);
+  assert.equal(play.getAttribute('aria-pressed'), 'false');
+  assert.equal(voice.querySelector('.casual-voice-duration').textContent, '3"');
+
+  const toggle = voice.querySelector('.casual-voice-transcript-toggle');
+  assert.ok(toggle, '有原文时应给「转文字」');
+  assert.equal(toggle.textContent, '转文字');
+  assert.equal(toggle.getAttribute('aria-expanded'), 'false');
+  const transcript = voice.querySelector('.casual-voice-transcript');
+  assert.equal(transcript.hidden, true, '转文字默认必须收起');
+  assert.ok(transcript.textContent.includes('这会儿情绪还在吗'));
+
+  view.destroy();
+});
+
+await t('无 durationMs 时不显示 0"/NaN"，loadedmetadata 后回填并按 key 缓存', () => {
+  const h = createHarness({ debug: false });
+  const audio = createMockAudio();
+  const view = createCasualView({ document: h.doc, createAudio: () => audio });
+  const noDuration = voiceEntry({ durationMs: undefined });
+  view.setState({ entries: [noDuration] });
+
+  const root = h.doc.body.querySelector('.casual-view');
+  const voice = root.querySelector('.casual-voice');
+  const durationEl = voice.querySelector('.casual-voice-duration');
+  assert.doesNotMatch(durationEl.textContent, /0"|NaN/);
+
+  voice.querySelector('.casual-voice-play').click();
+  audio.emit('playing');
+  assert.equal(voice.classList.contains('is-playing'), true, 'playing 事件后进入播放态');
+
+  audio.setDuration(4.4);
+  assert.equal(durationEl.textContent, '4"', 'loadedmetadata 后应按实测时长回填');
+
+  // 切走再切回来：缓存命中，不依赖服务端 durationMs。
+  view.setState({ entries: [voiceEntry({ durationMs: undefined }, 'v2')] });
+  const second = root.querySelector('.casual-voice');
+  assert.equal(second.dataset.voiceKey, 'v2');
+  assert.equal(second.querySelector('.casual-voice-duration').textContent, '语音');
+
+  view.destroy();
+});
+
+await t('点「转文字」展开原文并切换收起文案，轮询 / 追加新消息后展开态保持', () => {
+  const h = createHarness({ debug: false });
+  const view = createCasualView({ document: h.doc, createAudio: () => createMockAudio() });
+  view.setState({ entries: [voiceEntry()] });
+  const root = h.doc.body.querySelector('.casual-view');
+  let voice = root.querySelector('.casual-voice');
+  const toggle = voice.querySelector('.casual-voice-transcript-toggle');
+
+  toggle.click();
+  assert.equal(voice.querySelector('.casual-voice-transcript').hidden, false, '点击后应展开');
+  assert.equal(toggle.textContent, '收起文字');
+  assert.equal(toggle.getAttribute('aria-expanded'), 'true');
+
+  // 同条目轮询：签名不变，不能把展开态冲掉。
+  view.setState({ typing: true });
+  voice = root.querySelector('.casual-voice');
+  assert.equal(voice.querySelector('.casual-voice-transcript').hidden, false, '轮询后展开态保持');
+  assert.equal(voice.querySelector('.casual-voice-transcript-toggle').textContent, '收起文字');
+
+  // 尾部追加新消息：旧语音节点保留，展开态继续保持。
+  view.setState({
+    entries: [
+      voiceEntry(),
+      { id: 't2', actor: 'agent', occurredAt: 1700000001000, item: { kind: 'text', text: '新的一条' } },
+    ],
+  });
+  voice = root.querySelector('.casual-voice');
+  assert.equal(voice.querySelector('.casual-voice-transcript').hidden, false, '追加新消息后展开态保持');
+
+  // 再次点击收起。
+  voice.querySelector('.casual-voice-transcript-toggle').click();
+  assert.equal(voice.querySelector('.casual-voice-transcript').hidden, true);
+  assert.equal(voice.querySelector('.casual-voice-transcript-toggle').textContent, '转文字');
+
+  view.destroy();
+});
+
+await t('单音频严格互斥：A→B 自动停 A，再点 B 停止，切歌不产生 pause 误复位', () => {
+  const h = createHarness({ debug: false });
+  const audio = createMockAudio();
+  const view = createCasualView({ document: h.doc, createAudio: () => audio });
+  view.setState({
+    entries: [
+      voiceEntry({ url: '/a.mp3' }, 'va'),
+      voiceEntry({ url: '/b.mp3' }, 'vb'),
+    ],
+  });
+  const root = h.doc.body.querySelector('.casual-view');
+  const [voiceA, voiceB] = root.querySelectorAll('.casual-voice');
+
+  voiceA.querySelector('.casual-voice-play').click();
+  audio.emit('playing');
+  assert.equal(audio.src, '/a.mp3');
+  assert.equal(voiceA.classList.contains('is-playing'), true);
+
+  voiceB.querySelector('.casual-voice-play').click();
+  assert.equal(audio.pauseCalls >= 1, true, '切歌前必须先暂停上一条');
+  assert.equal(audio.src, '/b.mp3');
+  audio.emit('playing');
+  assert.equal(voiceB.classList.contains('is-playing'), true);
+  assert.equal(voiceA.classList.contains('is-playing'), false, 'A 必须停下来');
+  assert.equal(audio.playCalls, 2);
+
+  // 再点 B：停止并回到空闲。
+  voiceB.querySelector('.casual-voice-play').click();
+  assert.equal(voiceB.classList.contains('is-playing'), false);
+  assert.equal(voiceB.querySelector('.casual-voice-play').getAttribute('aria-pressed'), 'false');
+
+  view.destroy();
+});
+
+await t('播放 A 期间模型追加新消息：播放不断、语音节点不被重建', () => {
+  const h = createHarness({ debug: false });
+  const audio = createMockAudio();
+  const view = createCasualView({ document: h.doc, createAudio: () => audio });
+  view.setState({ entries: [voiceEntry({ id: 'va', url: '/a.mp3' })] });
+  const root = h.doc.body.querySelector('.casual-view');
+  const voice = root.querySelector('.casual-voice');
+  voice.querySelector('.casual-voice-play').click();
+  audio.emit('playing');
+  const pauseBefore = audio.pauseCalls;
+
+  view.setState({
+    entries: [
+      voiceEntry({ id: 'va', url: '/a.mp3' }),
+      { id: 'new1', actor: 'agent', occurredAt: 1700000001000, item: { kind: 'text', text: '插一条新消息' } },
+    ],
+  });
+
+  const sameVoice = root.querySelector('.casual-voice');
+  assert.ok(sameVoice === voice, '增量追加不得重建正在播放的语音节点');
+  assert.equal(sameVoice.classList.contains('is-playing'), true, '轮询追加不得中断播放');
+  assert.equal(audio.pauseCalls, pauseBefore, '不得调用 pause');
+  assert.equal(audio.src, '/a.mp3');
+
+  view.destroy();
+});
+
+await t('play() reject 与 error 事件都安全降级为错误态，不抛未捕获异常', async () => {
+  const h = createHarness({ debug: false });
+  const audio = createMockAudio();
+  audio.play = () => Promise.reject(new Error('autoplay blocked'));
+  const view = createCasualView({ document: h.doc, createAudio: () => audio });
+  view.setState({ entries: [voiceEntry()] });
+  const root = h.doc.body.querySelector('.casual-view');
+  const voice = root.querySelector('.casual-voice');
+
+  voice.querySelector('.casual-voice-play').click();
+  await tick(0);
+  assert.equal(voice.classList.contains('is-error'), true, 'play reject 必须落到错误态，不能是未处理拒绝');
+  assert.equal(voice.querySelector('.casual-voice-error').hidden, false, '应显示失败提示');
+
+  // 再点一次重试：这次成功。
+  audio.play = () => { audio.playCalls += 1; return Promise.resolve(); };
+  voice.querySelector('.casual-voice-play').click();
+  audio.emit('playing');
+  assert.equal(voice.classList.contains('is-playing'), true);
+  assert.equal(voice.classList.contains('is-error'), false);
+
+  // 播放中触发 error：同样安全回到错误态。
+  audio.emit('error');
+  assert.equal(voice.classList.contains('is-error'), true);
+  assert.equal(voice.classList.contains('is-playing'), false);
+
+  view.destroy();
+});
+
+await t('close / reset / destroy 立刻停止播放并清理解码器；reset 清展开态', () => {
+  const h = createHarness({ debug: false });
+  const audio = createMockAudio();
+  const view = createCasualView({ document: h.doc, createAudio: () => audio });
+  view.setState({ entries: [voiceEntry()] });
+  const root = h.doc.body.querySelector('.casual-view');
+  const play = () => {
+    root.querySelector('.casual-voice-play').click();
+    audio.emit('playing');
+  };
+
+  view.open();
+  play();
+  assert.equal(root.querySelector('.casual-voice').classList.contains('is-playing'), true);
+  const beforeClose = audio.pauseCalls;
+  view.close();
+  assert.equal(audio.pauseCalls > beforeClose, true, 'close() 必须立刻静音');
+  assert.equal(root.querySelector('.casual-voice').classList.contains('is-playing'), false);
+
+  view.open();
+  play();
+  root.querySelector('.casual-voice-transcript-toggle').click();
+  assert.equal(root.querySelector('.casual-voice-transcript').hidden, false);
+  const beforeReset = audio.pauseCalls;
+  view.reset();
+  assert.equal(audio.pauseCalls > beforeReset, true, 'reset() 必须停止播放');
+  // reset 后同一份 entries 重新到达：重建后转文字回到默认收起。
+  view.setState({ entries: [voiceEntry()] });
+  assert.equal(root.querySelector('.casual-voice-transcript').hidden, true, 'reset() 必须清掉展开态');
+
+  view.open();
+  play();
+  const beforeDestroy = audio.pauseCalls;
+  view.destroy();
+  assert.equal(audio.pauseCalls > beforeDestroy, true, 'destroy() 必须停止播放');
+  assert.equal(audio.listenerCount(), 0, 'destroy() 必须解绑 audio 全部监听');
+});
+
+await t('expired / missing / 无 url：播放禁用并给不可用文案，转文字仍可看', () => {
+  const h = createHarness({ debug: false });
+  const view = createCasualView({ document: h.doc, createAudio: () => createMockAudio() });
+  view.setState({
+    entries: [
+      voiceEntry({ status: 'expired', url: '/e.mp3' }, 've'),
+      voiceEntry({ status: 'missing', url: '/m.mp3' }, 'vm'),
+      voiceEntry({ url: '' }, 'vn'),
+    ],
+  });
+  const root = h.doc.body.querySelector('.casual-view');
+  const voices = root.querySelectorAll('.casual-voice');
+  assert.equal(voices.length, 3);
+
+  for (const voice of voices) {
+    assert.equal(voice.dataset.playable, 'false');
+    assert.equal(voice.querySelector('.casual-voice-play').disabled, true, '不可播按钮必须真禁用');
+  }
+  assert.equal(voices[0].querySelector('.casual-voice-duration').textContent, '已过期');
+  assert.equal(voices[1].querySelector('.casual-voice-duration').textContent, '语音不可用');
+  assert.equal(voices[2].querySelector('.casual-voice-duration').textContent, '语音不可用');
+
+  // 不可播但有原文：转文字仍能展开。
+  voices[0].querySelector('.casual-voice-transcript-toggle').click();
+  assert.equal(voices[0].querySelector('.casual-voice-transcript').hidden, false);
+
+  view.destroy();
+});
+
+await t('语音签名纳入 url / status / durationMs：变更后会重绘对应气泡', () => {
+  const h = createHarness({ debug: false });
+  const view = createCasualView({ document: h.doc, createAudio: () => createMockAudio() });
+  view.setState({ entries: [voiceEntry()] });
+  const root = h.doc.body.querySelector('.casual-view');
+  assert.equal(root.querySelector('.casual-voice-duration').textContent, '3"');
+
+  view.setState({ entries: [voiceEntry({ durationMs: 5000 })] });
+  assert.equal(root.querySelector('.casual-voice-duration').textContent, '5"', 'durationMs 变化必须重绘');
+
+  view.setState({ entries: [voiceEntry({ durationMs: 5000, status: 'expired' })] });
+  assert.equal(root.querySelector('.casual-voice-play').disabled, true, 'status 变化必须重绘');
+  assert.equal(root.querySelector('.casual-voice-duration').textContent, '已过期');
+
+  view.destroy();
+});
+
+
+
+await t('reset() 清空已渲染元数据：同前缀新列表必须整表重建，不能增量复用死卡片', () => {
+  const h = createHarness({ debug: false });
+  const view = createCasualView({ document: h.doc, createAudio: () => createMockAudio() });
+  const v1 = voiceEntry({}, 'r1');
+  const v2 = voiceEntry({}, 'r2');
+  const v3 = voiceEntry({}, 'r3');
+
+  view.setState({ entries: [v1, v2] });
+  const root = h.doc.body.querySelector('.casual-view');
+  const firstBefore = root.querySelector('.casual-voice');
+  assert.ok(firstBefore, '初始应渲染语音行');
+
+  // reset 会 disposeMountedCards()，旧 DOM 的卡片桥已注销；此时若还允许 append，
+  // 会把死卡片留在屏上。清空 _renderedEntries / _renderedFirstId 后必须走 rebuild。
+  view.reset();
+  view.setState({ entries: [v1, v2, v3] });
+
+  const firstAfter = root.querySelector('.casual-voice');
+  assert.ok(firstAfter !== firstBefore, 'reset 后必须重建节点，不能复用已注销桥的旧节点');
+  assert.equal(root.querySelectorAll('.casual-voice').length, 3, '重建后三行都在');
+
+  view.destroy();
+});
+
+await t('语音 URL 白名单：只放行站内路径 / http(s) / blob，脚本与协议相对外链一律不可播', () => {
+  const h = createHarness({ debug: false });
+  const audio = createMockAudio();
+  const view = createCasualView({ document: h.doc, createAudio: () => audio });
+  view.setState({
+    entries: [
+      voiceEntry({ url: 'javascript:alert(1)' }, 'x1'),
+      voiceEntry({ url: '//evil.example/a.mp3' }, 'x2'),
+      voiceEntry({ url: 'data:audio/mpeg;base64,AAAA' }, 'x3'),
+      voiceEntry({ url: 'https://cdn.example/a.mp3' }, 'x4'),
+    ],
+  });
+  const root = h.doc.body.querySelector('.casual-view');
+  const voices = root.querySelectorAll('.casual-voice');
+  assert.equal(voices.length, 4);
+
+  assert.equal(voices[0].dataset.playable, 'false', 'javascript: 不可播');
+  assert.equal(voices[0].querySelector('.casual-voice-play').disabled, true);
+  assert.equal(voices[1].dataset.playable, 'false', '协议相对 //host 不是站内路径');
+  assert.equal(voices[2].dataset.playable, 'false', 'data: 不在白名单');
+  assert.equal(voices[3].dataset.playable, 'true', 'https: 正常放行');
+
+  voices[3].querySelector('.casual-voice-play').click();
+  assert.equal(audio.src, 'https://cdn.example/a.mp3', '放行的 https 地址应真正交给 audio');
+
+  view.destroy();
+});
+
+await t('快速切歌：A 迟到的 loadedmetadata / error 不得污染已切到的 B', () => {
+  const h = createHarness({ debug: false });
+  const audio = createMockAudio();
+  // A 一直 loading，模拟弱网下 metadata 迟到。
+  audio.play = () => new Promise(() => {});
+  const view = createCasualView({ document: h.doc, createAudio: () => audio });
+  view.setState({
+    entries: [
+      voiceEntry({ url: '/a.mp3', durationMs: undefined }, 'ga'),
+      voiceEntry({ url: '/b.mp3', durationMs: undefined }, 'gb'),
+    ],
+  });
+  const root = h.doc.body.querySelector('.casual-view');
+  const [voiceA, voiceB] = root.querySelectorAll('.casual-voice');
+
+  voiceA.querySelector('.casual-voice-play').click();
+  assert.equal(voiceA.classList.contains('is-loading'), true);
+  const staleMetadataA = audio.listenersFor('loadedmetadata').at(-1);
+  const staleErrorA = audio.listenersFor('error').at(-1);
+
+  voiceB.querySelector('.casual-voice-play').click();
+  assert.equal(voiceB.classList.contains('is-loading'), true, 'B 应接管 loading');
+  assert.equal(voiceA.classList.contains('is-loading'), false, 'A 必须回到空闲');
+
+  // A 的旧回调迟到：即使 audio.duration 此刻有值，也不能写到 B 的时长上。
+  audio.duration = 9;
+  staleMetadataA();
+  assert.equal(voiceB.querySelector('.casual-voice-duration').textContent, '语音', 'B 的时长不能被 A 的元数据污染');
+  assert.doesNotMatch(voiceB.querySelector('.casual-voice-duration').textContent, /9"/);
+
+  staleErrorA();
+  assert.equal(voiceB.classList.contains('is-error'), false, 'A 的错误不能把 B 打成错误态');
+  assert.equal(voiceB.classList.contains('is-loading'), true, 'B 仍在正常 loading');
+
+  audio.emit('playing');
+  assert.equal(voiceB.classList.contains('is-playing'), true);
+
+  view.destroy();
+});
+
+await t('真实公网 origin 绝对 currentSrc 匹配站内相对语音地址：不吞 loadedmetadata 与 playing', () => {
+  const h = createHarness({ debug: false });
+  // 模拟真机在公网隧道 HTTPS 页面下运行（不是 http://localhost）
+  h.doc.baseURI = 'https://mobile.example.test:8443/';
+  const audio = createMockAudio();
+  // 模拟真实 WebView：赋值相对路径 /api/resources/... 后浏览器将 currentSrc 解析为公网 HTTPS 绝对 URL。
+  audio.play = () => {
+    audio.playCalls += 1;
+    audio.currentSrc = `https://mobile.example.test:8443${audio.src}`;
+    return Promise.resolve();
+  };
+  const view = createCasualView({ document: h.doc, createAudio: () => audio });
+  view.setState({
+    entries: [
+      voiceEntry({ url: '/api/resources/res_sf_real1/content', durationMs: undefined }, 'pub1'),
+    ],
+  });
+  const root = h.doc.body.querySelector('.casual-view');
+  const voice = root.querySelector('.casual-voice');
+
+  voice.querySelector('.casual-voice-play').click();
+  audio.duration = 4.2;
+  audio.emit('loadedmetadata');
+  audio.emit('playing');
+
+  assert.equal(voice.classList.contains('is-playing'), true, '公网绝对 currentSrc 必须匹配成功并切入播放态');
+  assert.equal(voice.querySelector('.casual-voice-duration').textContent, '4"', '公网绝对 currentSrc 必须正确回填时长');
+
+  // 不同路径的音频源仍必须被拒绝
+  audio.currentSrc = 'https://mobile.example.test:8443/api/resources/res_sf_other/content';
+  audio.duration = 19;
+  audio.emit('loadedmetadata');
+  assert.equal(voice.querySelector('.casual-voice-duration').textContent, '4"', '其他语音路径的 metadata 不得覆盖当前时长');
+
+  view.destroy();
+});
+
+await t('错误提示可点击重试：失败后点提示本身即可重新起播', async () => {
+  const h = createHarness({ debug: false });
+  const audio = createMockAudio();
+  audio.play = () => Promise.reject(new Error('network'));
+  const view = createCasualView({ document: h.doc, createAudio: () => audio });
+  view.setState({ entries: [voiceEntry()] });
+  const root = h.doc.body.querySelector('.casual-view');
+  const voice = root.querySelector('.casual-voice');
+  const errorEl = voice.querySelector('.casual-voice-error');
+
+  voice.querySelector('.casual-voice-play').click();
+  await tick(0);
+  assert.equal(errorEl.hidden, false, '失败后错误提示应显示');
+  assert.ok(errorEl.textContent.includes('重试'), '文案要告诉用户点这里重试');
+
+  audio.play = () => { audio.playCalls += 1; return Promise.resolve(); };
+  errorEl.click();
+  assert.equal(voice.classList.contains('is-loading'), true, '点错误提示应重新进入 loading');
+  audio.emit('playing');
+  assert.equal(voice.classList.contains('is-playing'), true);
+  assert.equal(errorEl.hidden, true, '重试成功后错误提示必须收起');
+
+  view.destroy();
+});
+
+
+/* =========================================================================
  * 总结判定
  * ========================================================================= */
 if (bad > 0) {
   console.error(`\nFAILED (${bad} tests failed)`);
+  process.exit(1);
+} else {
+  console.log('\nALL PASS');
+}
+
+/* =========================================================================
+ * 1.6.25 附件只读交互：文件夹不可点、普通文件进预览、图片进灯箱
+ * ========================================================================= */
+await t('文件夹只展示不可点，副行写明是桌面端本地目录', () => {
+  const h = createHarness({ debug: false });
+  const seen = [];
+  const view = createCasualView({ document: h.doc, onOpenFile: (item) => seen.push(item) });
+  view.setState({
+    entries: [
+      { id: '1', actor: 'agent', occurredAt: 1700000000000, item: { kind: 'file', name: 'photos', mime: 'inode/directory', isDirectory: true } },
+      { id: '2', actor: 'agent', occurredAt: 1700000001000, item: { kind: 'file', name: 'gone', mime: 'inode/directory', isDirectory: true, status: 'missing' } },
+    ],
+  });
+  const root = h.doc.body.querySelector('.casual-view');
+  const boxes = root.querySelectorAll('.casual-file');
+  assert.equal(boxes.length, 2, '两个文件夹气泡');
+  for (const box of boxes) {
+    assert.equal(box.tagName, 'DIV', '文件夹不能用 button，点了会什么都没有');
+    assert.ok(box.className.includes('is-directory'));
+    assert.notEqual(box.disabled, true, '文件夹不需要禁用态，它根本不响应点击');
+  }
+  const metas = root.querySelectorAll('.casual-file-meta').map((n) => n.textContent);
+  assert.equal(metas[0], '文件夹 · 桌面端本地目录');
+  assert.equal(metas[1], '原目录已移走');
+  assert.equal(seen.length, 0, '文件夹不该触发预览');
+});
+
+await t('普通文件可点，点了把 name/size/url 交给预览层', () => {
+  const h = createHarness({ debug: false });
+  const seen = [];
+  const view = createCasualView({ document: h.doc, onOpenFile: (item) => seen.push(item) });
+  view.setState({
+    entries: [
+      { id: '1', actor: 'agent', occurredAt: 1700000000000, item: { kind: 'file', name: 'report.md', mime: 'text/markdown', size: 2048, url: '/api/casual/agent-1/previews/e1/0' } },
+    ],
+  });
+  const root = h.doc.body.querySelector('.casual-view');
+  const box = root.querySelector('.casual-file');
+  assert.equal(box.tagName, 'BUTTON');
+  assert.ok(box.className.includes('is-clickable'));
+  box.click();
+  assert.equal(seen.length, 1);
+  assert.equal(seen[0].name, 'report.md');
+  assert.equal(seen[0].url, '/api/casual/agent-1/previews/e1/0');
+  assert.equal(seen[0].size, 2048);
+});
+
+await t('没有 url / 已失效的文件按钮不亮，点了也没反应', () => {
+  const h = createHarness({ debug: false });
+  const seen = [];
+  const view = createCasualView({ document: h.doc, onOpenFile: (item) => seen.push(item) });
+  view.setState({
+    entries: [
+      { id: '1', actor: 'agent', occurredAt: 1700000000000, item: { kind: 'file', name: 'a.txt', mime: 'text/plain' } },
+      { id: '2', actor: 'agent', occurredAt: 1700000001000, item: { kind: 'file', name: 'b.txt', mime: 'text/plain', url: '/api/x', status: 'missing' } },
+      { id: '3', actor: 'agent', occurredAt: 1700000002000, item: { kind: 'file', name: 'c.txt', mime: 'text/plain', url: '/api/y', status: 'elsewhere' } },
+    ],
+  });
+  const root = h.doc.body.querySelector('.casual-view');
+  const boxes = root.querySelectorAll('.casual-file');
+  for (const box of boxes) {
+    assert.equal(box.disabled, true, '不可预览要真 disabled');
+    assert.ok(box.className.includes('is-disabled'));
+    assert.equal(box.className.includes('is-clickable'), false);
+  }
+  const metas = root.querySelectorAll('.casual-file-meta').map((n) => n.textContent);
+  assert.equal(metas[1], '文件已过期或移走');
+  assert.equal(metas[2], '位于其他设备');
+  assert.equal(seen.length, 0);
+});
+
+await t('点一张图：把整个列表里能显示的图汇总成组，序号对得上', () => {
+  const h = createHarness({ debug: false });
+  const opened = [];
+  const view = createCasualView({
+    document: h.doc,
+    onOpenImage: (items, index) => opened.push({ items, index }),
+  });
+  view.setState({
+    entries: [
+      { id: '1', actor: 'user', occurredAt: 1700000000000, item: { kind: 'image', url: 'https://img/a.jpg' } },
+      { id: '2', actor: 'agent', occurredAt: 1700000001000, item: { kind: 'text', text: '中间这句不是图' } },
+      { id: '3', actor: 'agent', occurredAt: 1700000002000, item: { kind: 'image', previewUrl: 'https://img/b-thumb.jpg' } },
+      { id: '4', actor: 'user', occurredAt: 1700000003000, item: { kind: 'image', url: '' } },
+    ],
+  });
+  const root = h.doc.body.querySelector('.casual-view');
+  const wraps = root.querySelectorAll('.casual-image-wrap');
+  assert.equal(wraps.length, 3);
+  assert.equal(wraps[0].className.includes('is-clickable'), true);
+  assert.equal(wraps[1].className.includes('is-clickable'), true, '只有 previewUrl 也要能点开');
+  assert.equal(wraps[2].className.includes('is-clickable'), false, '没图源就别做成可点');
+
+  wraps[1].click();
+  assert.equal(opened.length, 1);
+  assert.equal(opened[0].items.length, 2, '只收集有图源的两张');
+  assert.equal(opened[0].items[0].src, 'https://img/a.jpg');
+  assert.equal(opened[0].items[1].src, 'https://img/b-thumb.jpg');
+  assert.equal(opened[0].index, 1, '序号要指向被点的那张');
+});
+
+/* =========================================================================
+ * 1.6.25 待发附件：入口、托盘、上传中禁发、仅附件可发
+ * ========================================================================= */
+await t('选图与选文件是两个独立 input：图带 accept=image/*，都支持多选', () => {
+  const h = createHarness({ debug: false });
+  const view = createCasualView({ document: h.doc });
+  view.open();
+  const root = h.doc.body.querySelector('.casual-view');
+  const inputs = root.querySelectorAll('.casual-attach-input');
+  assert.equal(inputs.length, 2, '媒体与文件必须分开，壳的 picker 只看 accept');
+  const imageInput = inputs.find((n) => n.accept === 'image/*');
+  const fileInput = inputs.find((n) => n.accept !== 'image/*');
+  assert.ok(imageInput, '图片 input 要带 accept=image/*');
+  assert.equal(imageInput.multiple, true);
+  assert.ok(fileInput, '文件 input 不带 accept，才能调起文档选择器');
+  assert.equal(fileInput.multiple, true);
+  assert.equal(imageInput.hidden, true, 'input 本身不显示');
+});
+
+await t('托盘：有附件才展开，图显示缩略图、文件显示大小，删除回调带 id', () => {
+  const h = createHarness({ debug: false });
+  const removed = [];
+  const view = createCasualView({ document: h.doc, onRemoveAttachment: (id) => removed.push(id) });
+  view.open();
+  const root = h.doc.body.querySelector('.casual-view');
+  const tray = root.querySelector('.casual-attach-tray');
+  assert.equal(tray.hidden, true, '空托盘不占高度');
+
+  view.setAttachments([
+    { id: 'a1', name: '猫.png', size: 2048, kind: 'image', previewUrl: 'blob:cat', status: 'done' },
+    { id: 'a2', name: '报告.pdf', size: 10240, kind: 'file', status: 'uploading', progress: 0.42 },
+  ]);
+
+  assert.equal(tray.hidden, false);
+  const items = tray.querySelectorAll('.casual-attach-item');
+  assert.equal(items.length, 2);
+  const thumb = items[0].querySelector('.casual-attach-thumb');
+  assert.equal(thumb.src, 'blob:cat');
+  const metas = items.map((n) => n.querySelector('.casual-attach-meta').textContent);
+  assert.equal(metas[0], '2.0 KB');
+  assert.equal(metas[1], '上传中 42%');
+
+  items[1].querySelector('.casual-attach-remove').click();
+  assert.deepEqual(removed, ['a2']);
+
+  view.setAttachments([]);
+  assert.equal(tray.hidden, true, '清空后要收回去');
+});
+
+await t('有附件在上传时，发送键是禁用的，点了也不会发', () => {
+  const h = createHarness({ debug: false });
+  const sent = [];
+  const notices = [];
+  const view = createCasualView({
+    document: h.doc,
+    onSend: (text, atts) => sent.push({ text, atts }),
+    onNotice: (text) => notices.push(text),
+  });
+  view.open();
+  const root = h.doc.body.querySelector('.casual-view');
+  const sendBtn = root.querySelector('.casual-send-btn');
+
+  view.setAttachments([{ id: 'a1', name: '大文件.zip', size: 1024, kind: 'file', status: 'uploading', progress: 0.1 }]);
+  assert.equal(sendBtn.disabled, true);
+
+  sendBtn.click();
+  assert.equal(sent.length, 0, '上传中绝不能发出去一条少附件的消息');
+  assert.match(notices[0] || '', /还在上传/);
+
+  view.setAttachments([{ id: 'a1', name: '大文件.zip', size: 1024, kind: 'file', status: 'done' }]);
+  assert.equal(sendBtn.disabled, false, '传完了就能发');
+});
+
+await t('只发附件不写字：点发送也能发，且发完托盘清空', () => {
+  const h = createHarness({ debug: false });
+  const sent = [];
+  const view = createCasualView({ document: h.doc, onSend: (text, atts) => sent.push({ text, atts }) });
+  view.open();
+  const root = h.doc.body.querySelector('.casual-view');
+  const tray = root.querySelector('.casual-attach-tray');
+
+  view.setAttachments([{ id: 'a1', name: '图.png', size: 10, kind: 'image', previewUrl: 'blob:x', status: 'done' }]);
+  root.querySelector('.casual-send-btn').click();
+
+  assert.equal(sent.length, 1);
+  assert.equal(sent[0].text, '');
+  assert.equal(sent[0].atts.length, 1);
+  assert.equal(sent[0].atts[0].id, 'a1');
+  assert.equal(tray.hidden, true, '发完托盘要清');
+  assert.equal(view.getAttachments().length, 0);
+});
+
+await t('clearDraft 连托盘一起清：换助手不能把旧附件带过去', () => {
+  const h = createHarness({ debug: false });
+  const view = createCasualView({ document: h.doc });
+  view.open();
+  const root = h.doc.body.querySelector('.casual-view');
+  view.setAttachments([{ id: 'a1', name: '旧.png', size: 10, kind: 'image', previewUrl: 'blob:old', status: 'done' }]);
+  assert.equal(root.querySelector('.casual-attach-tray').hidden, false);
+
+  view.clearDraft();
+  assert.equal(view.getAttachments().length, 0);
+  assert.equal(root.querySelector('.casual-attach-tray').hidden, true);
+});
+
+await t('附件菜单点击外部、close 与 reset 都会自动收起', () => {
+  const h = createHarness({ debug: false });
+  const view = createCasualView({ document: h.doc });
+  view.open();
+  const root = h.doc.body.querySelector('.casual-view');
+  const attachBtn = root.querySelector('.casual-composer-attach');
+  const menu = root.querySelector('.casual-attach-menu');
+  const messages = root.querySelector('.casual-messages');
+
+  attachBtn.click();
+  assert.equal(menu.hidden, false);
+  assert.equal(view.isAttachMenuOpen(), true);
+
+  // 点击面板内非菜单区域收起
+  root.dispatchEvent({ type: 'click', target: messages });
+  assert.equal(menu.hidden, true);
+  assert.equal(view.isAttachMenuOpen(), false);
+
+  // close 也必须收起
+  attachBtn.click();
+  assert.equal(view.isAttachMenuOpen(), true);
+  view.close();
+  assert.equal(view.isAttachMenuOpen(), false);
+  view.destroy();
+});
+
+await t('托盘含失败附件时发纯文字：文字正常发出，失败附件保留在托盘不失步', () => {
+  const h = createHarness({ debug: false });
+  const sent = [];
+  const view = createCasualView({ document: h.doc, onSend: (text, atts) => sent.push({ text, atts }) });
+  view.open();
+  const root = h.doc.body.querySelector('.casual-view');
+  const input = root.querySelector('.casual-input');
+  const tray = root.querySelector('.casual-attach-tray');
+
+  view.setAttachments([{ id: 'f1', name: '坏.bin', size: 10, kind: 'file', status: 'failed', error: '网络断开' }]);
+  input.value = '先发一句文字';
+  root.querySelector('.casual-send-btn').click();
+
+  assert.equal(sent.length, 1);
+  assert.equal(sent[0].text, '先发一句文字');
+  assert.equal(sent[0].atts.length, 0);
+  assert.equal(tray.hidden, false, '失败附件仍留在托盘让用户看见或手动移除');
+  assert.equal(view.getAttachments().length, 1);
+  assert.equal(view.getAttachments()[0].id, 'f1');
+  view.destroy();
+});
+
+/* =========================================================================
+ * 总结判定
+ * ========================================================================= */
+if (bad > 0) {
+  console.error(`\nFAILED (`+bad+` tests failed)`);
   process.exit(1);
 } else {
   console.log('\nALL PASS');

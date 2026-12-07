@@ -46,13 +46,22 @@ function ConvertTo-GatewayPath {
   }
 }
 
+function Test-GatewayFullyQualifiedPath {
+  param([string]$Path)
+
+  if ([string]::IsNullOrWhiteSpace($Path)) { return $false }
+  # .NET Framework 4.8（Windows PowerShell 5.1）没有 [IO.Path]::IsPathFullyQualified；
+  # 显式拒绝普通相对路径、\root 相对盘符路径及 C:foo 盘符相对路径，只接受完整盘符路径、扩展路径与 UNC。
+  return ($Path -match '^(?:[A-Za-z]:[\\/]|\\\\\?\\[A-Za-z]:[\\/]|\\\\[^\\/?]+[\\/][^\\/]+)')
+}
+
 function Test-GatewayPathEqual {
   param([string]$Left, [string]$Right)
 
   if ([string]::IsNullOrWhiteSpace($Left) -or [string]::IsNullOrWhiteSpace($Right)) { return $false }
   try {
     # 发现其它进程时不能借用检查者的工作目录；普通相对路径和 C:foo 都拒绝。
-    if (-not [IO.Path]::IsPathFullyQualified($Left) -or -not [IO.Path]::IsPathFullyQualified($Right)) { return $false }
+    if (-not (Test-GatewayFullyQualifiedPath $Left) -or -not (Test-GatewayFullyQualifiedPath $Right)) { return $false }
     $leftPath = [IO.Path]::GetFullPath($Left)
     $rightPath = [IO.Path]::GetFullPath($Right)
     return [string]::Equals($leftPath, $rightPath, [StringComparison]::OrdinalIgnoreCase)

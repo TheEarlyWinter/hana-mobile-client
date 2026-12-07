@@ -218,6 +218,55 @@
   text-align: center;
 }
 
+/* --- 实时上下文用量（HanaAgent 1.6.30-beta：tokens / contextWindow） -------
+ * 数字用等宽数字，免得百分比跳动时整行宽度跟着抖。
+ * 估算窗口（contextWindowEstimated）只多一个「~」，不额外刷颜色，避免误读成告警。 */
+.sc-context-box {
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-4, 4px);
+  padding: var(--space-6, 6px) var(--space-8, 8px);
+  border-radius: var(--radius-md, 10px);
+  background: var(--overlay-subtle, rgba(0, 0, 0, 0.04));
+}
+
+.sc-context-head {
+  display: flex;
+  align-items: baseline;
+  justify-content: space-between;
+  gap: var(--space-8, 8px);
+}
+
+.sc-context-value {
+  font-size: var(--fs-micro, 0.72rem);
+  font-weight: 600;
+  color: var(--text, #3B3D3F);
+  font-variant-numeric: tabular-nums;
+  white-space: nowrap;
+}
+
+.sc-context-bar {
+  height: 4px;
+  border-radius: 999px;
+  background: var(--overlay-light, rgba(0, 0, 0, 0.06));
+  overflow: hidden;
+}
+
+.sc-context-fill {
+  height: 100%;
+  border-radius: 999px;
+  background: var(--accent, #537D96);
+  transition: width var(--duration-slow, 0.25s) var(--ease-out, ease-out);
+}
+
+.sc-context-fill.is-warn {
+  background: var(--warning, #D9A961);
+}
+
+.sc-context-fill.is-high {
+  background: var(--danger, #8B3A3A);
+}
+
 .sc-foot-note {
   padding-top: var(--space-6, 6px);
   border-top: 1px solid var(--border-soft, rgba(122, 96, 88, 0.10));
@@ -311,6 +360,23 @@
 
 :root[data-theme="dark"] .sc-mode-grid {
   background: rgba(255, 255, 255, 0.05);
+}
+
+/* 上下文用量块：深色下用白叠加当底，数字用暖白，条底同理 */
+:root[data-theme="dark"] .sc-context-box {
+  background: rgba(255, 255, 255, 0.05);
+}
+
+:root[data-theme="dark"] .sc-context-box .sc-section-label {
+  color: var(--text-muted, #9C9387);
+}
+
+:root[data-theme="dark"] .sc-context-value {
+  color: var(--text, #E5DFD4);
+}
+
+:root[data-theme="dark"] .sc-context-bar {
+  background: rgba(255, 255, 255, 0.10);
 }
 
 :root[data-theme="dark"] .sc-mode-btn {

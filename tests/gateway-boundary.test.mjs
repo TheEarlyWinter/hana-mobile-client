@@ -26,6 +26,7 @@ import {
   isWorkspaceContentPath,
   isWsPath,
   isWriteMethod,
+  isEncodedAliasOfProtectedPath,
   parseAllowedOrigins,
   sanitizeUpstreamHeaders,
   secureSetCookieHeaders,
@@ -823,6 +824,27 @@ t('HTTP 网关不因 X-Forwarded-Proto 给上游 Set-Cookie 加 Secure', async (
     'cookie_a=1; HttpOnly; SameSite=Lax; Path=/; Expires=Wed, 21 Oct 2026 07:28:00 GMT',
     'cookie_b=2; sEcUrE; Path=/',
   ]);
+});
+
+t('session-files upload 走上传超时，非上传路径不借光', () => {
+  // 1.6.25 闲聊主动发图/发文件走的就是这条：keep-alive 长传不能被 60s idle 掐掉。
+  assert.equal(
+    upstreamIdleTimeoutFor('/api/session-files/upload?sessionId=s1&name=a.pdf&type=application/pdf&size=12'),
+    300_000,
+  );
+  assert.equal(upstreamIdleTimeoutFor('/api/session-files/upload'), 300_000);
+  // 相邻路径不得借走长超时
+  assert.equal(upstreamIdleTimeoutFor('/api/session-files/upload/extra'), 60_000);
+  assert.equal(upstreamIdleTimeoutFor('/api/session-files/content'), 60_000);
+  assert.equal(upstreamIdleTimeoutFor('/api/session-files'), 60_000);
+  // 策略参数可注入
+  assert.equal(upstreamIdleTimeoutFor('/api/session-files/upload', { uploadMs: 500 }), 500);
+  assert.equal(upstreamIdleTimeoutFor('/api/session-files/upload', { defaultMs: 500 }), 300_000);
+
+  // 编码别名：上游会自己解，网关认不出来就等于绕过
+  assert.equal(isEncodedAliasOfProtectedPath('/api/session-files/%75pload'), true);
+  assert.equal(isEncodedAliasOfProtectedPath('/api/session-files/uplo%61d'), true);
+  assert.equal(isEncodedAliasOfProtectedPath('/api/session-files/upload'), false);
 });
 
 t('card-host tools invoke 使用独立 timeout 策略，其它路径仍 60s', () => {

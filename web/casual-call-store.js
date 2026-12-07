@@ -113,8 +113,16 @@ function freezeCaption(caption) {
 }
 
 /** @param {CallCard} card */
+// 快照必须能「稳定引用」：视图层靠在卡片对象引用上做「要不要原地 update」的判断，
+// 每秒一次的 tick 如果都换新对象，就会每秒调一次 update。内部对象换掉（card_update）
+// 才会得到新的 frozen，引用自然变了。
+const frozenCards = new WeakMap();
 function freezeCard(card) {
-  return Object.freeze({ ...card });
+  const hit = frozenCards.get(card);
+  if (hit) return hit;
+  const frozen = Object.freeze({ ...card });
+  frozenCards.set(card, frozen);
+  return frozen;
 }
 
 /**
@@ -196,11 +204,32 @@ export function createCallStore({
   let cards = [];
   let activeCardIndex = 0;
   let cardExpanded = false;
+  /**
+   * 活跃审批的精简摘要：只进 view_state.cards，让桌面端知道手机这还有卡。
+   * 不写进 cards：手机端顶部悬浮审批条自己有一套，叠进卡片相会重复。
+   */
+  let approvalSummaries = [];
   let missingCapabilities = null;
   let error = null;
 
   /** 每次 startCall 推进；所有 await 之后必须对得上。 */
   let callGen = 0;
+  /**
+   * 拨号取消代次：挂断时递增。
+   *
+   * 为什么不复用 callGen：帧回调（handleFrame）用 callGen 认「这是哪一通」，挂断之后
+   * 还要靠它收回 call_ended。取消是另一件事——它只作废「还在路上的拨号流程」，不能把
+   * 当前这通的帧也一起屏蔽掉。
+   */
+  let dialCancelSeq = 0;
+  /**
+   * 当前拨号的取消开关。
+   *
+   * dialCancelSeq 只让「晚到的检查」失效，握手本身还是会跑完；这个 controller 让
+   * openSocket 在挂断的那一刻就把连接扔掉，不用等它建好再靠 stale 判定去关。
+   * @type {AbortController|null}
+   */
+  let dialAbort = null;
   /** dispose 后不再往 UI 发快照（页面已经拆了）。 */
   let disposed = false;
   /** 进行中的通话资源（只在 active/connecting 时有值）。 */
@@ -293,32 +322,99 @@ export function createCallStore({
   }
 
   /**
-   * 卡片按 cardId 去重追加：宿主重推同一张卡（例如补一次 view_state）不该多出一张。
-   * @param {{ cardId?: string, title?: string, blockJson?: unknown, block?: unknown } | null | undefined} raw
+   * 卡片按 cardId 去重追加。
+   *
+   * 两种情形要分开：
+   * - 首次追加：切到新卡并广播 view_state；
+   * - 同 cardId 重推：只合并内容，不抢用户当前看的那一页，内容真变了才 emit。
+   *
+   * @param {{ cardId?: string, title?: string, blockJson?: unknown, block?: unknown, savedToChat?: boolean } | null | undefined} raw
+   * @returns {{ added: boolean, updated: boolean }}
    */
   function appendCard(raw) {
-    if (!raw || typeof raw !== 'object') return false;
+    if (!raw || typeof raw !== 'object') return { added: false, updated: false };
     const id = asText(raw.cardId);
-    if (!id) return false;
+    if (!id) return { added: false, updated: false };
     const block = raw.blockJson !== undefined && raw.blockJson !== null ? raw.blockJson : raw.block;
     const title = asText(raw.title) || '卡片';
+    const notesToChat = raw.savedToChat === true
+      || Boolean(block && typeof block === 'object' && /** @type {any} */ (block).type === 'chat_note');
 
     for (let index = 0; index < cards.length; index += 1) {
       if (cards[index].cardId !== id) continue;
-      cards[index] = { ...cards[index], title, ...(block !== undefined ? { block } : {}) };
-      return false;
+      const prev = cards[index];
+      const changed = title !== prev.title
+        || (block !== undefined && block !== prev.block)
+        || (notesToChat && prev.savedToChat !== true);
+      if (changed) {
+        cards[index] = {
+          ...prev,
+          title,
+          ...(block !== undefined ? { block } : {}),
+          ...(notesToChat ? { savedToChat: true } : {}),
+        };
+      }
+      return { added: false, updated: changed };
     }
 
-    const card = { cardId: id, title, ...(block !== undefined ? { block } : {}) };
-    cards.push(card);
+    cards.push({
+      cardId: id,
+      title,
+      ...(block !== undefined ? { block } : {}),
+      ...(notesToChat ? { savedToChat: true } : {}),
+    });
     activeCardIndex = cards.length - 1;
+    return { added: true, updated: false };
+  }
+
+  /** 卡片在 view_state 里的摘要口径：官方只认 task:<status> 与 chat_note。 */
+  function cardSummaryOf(card) {
+    const block = card && card.block && typeof card.block === 'object' ? card.block : null;
+    if (!block) return '';
+    if (block.type === 'task_card') return `task:${asText(block.status) || 'running'}`;
+    if (block.type === 'chat_note') return 'chat_note';
+    return '';
+  }
+
+  /**
+   * 把活跃审批摘要推给桌面端。
+   * 只动 view_state，不改 cards：手机端卡片叠不能被审批条污染。
+   */
+  function setApprovalSummaries(list) {
+    const next = Array.isArray(list)
+      ? list
+          .filter((item) => item && typeof item === 'object' && asText(item.cardId))
+          .map((item) => ({
+            cardId: asText(item.cardId).slice(0, 160),
+            title: (asText(item.title) || '审批').slice(0, 240),
+            summary: (asText(item.summary) || 'approval:pending').slice(0, 400),
+          }))
+      : [];
+    const same = next.length === approvalSummaries.length
+      && next.every((item, i) => item.cardId === approvalSummaries[i].cardId
+        && item.title === approvalSummaries[i].title
+        && item.summary === approvalSummaries[i].summary);
+    if (same) return false;
+    approvalSummaries = next;
+    if (phase === 'active') broadcastViewState();
     return true;
   }
 
   function broadcastViewState() {
     if (!socket) return false;
+    const viewCards = cards.map((card) => {
+      const summary = cardSummaryOf(card);
+      const base = {
+        cardId: String(card.cardId || '').slice(0, 160),
+        title: String(card.title || '').slice(0, 240),
+      };
+      return summary ? { ...base, summary } : base;
+    });
+    for (const item of approvalSummaries) {
+      if (!viewCards.some((c) => c.cardId === item.cardId)) viewCards.push({ ...item });
+    }
     return socket.sendViewState({
-      cards: cards.map((card) => ({ cardId: card.cardId, title: card.title })),
+      cards: viewCards,
       activeIndex: activeCardIndex,
       expanded: cardExpanded,
     });
@@ -416,11 +512,13 @@ export function createCallStore({
     // onCallEnded 可能触发两次。归零放在 teardown 之前是这条链路的唯一防线。
     phase = 'idle';
     callId = null;
+    dialAbort = null;
     agentState = 'listening';
     muted = false;
     captions = [];
     cards = [];
     activeCardIndex = 0;
+    approvalSummaries = [];
     cardExpanded = false;
     durationMs = 0;
     startedAt = 0;
@@ -592,11 +690,32 @@ export function createCallStore({
       }
 
       case 'card_push': {
-        const changed = appendCard(frame.card);
-        if (changed) {
+        const { added, updated } = appendCard(frame.card);
+        if (added) {
           broadcastViewState();
           emit();
+        } else if (updated) {
+          // 同 cardId 重推：内容变了就刷新，但不抢用户当前看的那一页
+          emit();
         }
+        break;
+      }
+
+      case 'card_update': {
+        // 后台任务进度/结果回传：不可变合并 block，状态变化会改写 view_state.summary。
+        const cardId = asText(frame.cardId);
+        const patch = frame.statePatch;
+        if (!cardId || !patch || typeof patch !== 'object' || Array.isArray(patch)) break;
+        const index = cards.findIndex((card) => card.cardId === cardId);
+        if (index < 0) break;
+        const prev = cards[index];
+        const prevBlock = prev.block && typeof prev.block === 'object' ? prev.block : {};
+        const nextBlock = { ...prevBlock, ...patch };
+        const patchTitle = typeof patch.title === 'string' ? patch.title.trim() : '';
+        const statusChanged = nextBlock.status !== prevBlock.status;
+        cards[index] = { ...prev, title: patchTitle || prev.title, block: nextBlock };
+        if (statusChanged) broadcastViewState();
+        emit();
         break;
       }
 
@@ -633,6 +752,17 @@ export function createCallStore({
 
   /* ---------------- 建连 ---------------- */
 
+  /**
+   * 这次拨号是不是已经作废。
+   *
+   * gen 管「有没有更新的一次拨号」，cancelAt 管「这一次是不是被挂断取消了」。两者都要对：
+   * 挂了又立刻重拨时，旧的 startCall 醒来会发现两者都变了，但它绝不能拿新一次拨号
+   * 的状态去收尾（那会把新通话的音频/连接拆掉）。
+   */
+  function isDialStale(gen, cancelAt) {
+    return gen !== callGen || cancelAt !== dialCancelSeq;
+  }
+
   async function checkCapability(targetAgentId) {
     const result = await client.loadCallCapability(targetAgentId);
     const missing = Array.isArray(result?.missing)
@@ -654,6 +784,46 @@ export function createCallStore({
     if (typeof nextAgentId !== 'string' || !nextAgentId) return { ok: false, reason: 'no_agent' };
 
     const gen = ++callGen;
+    const cancelAt = dialCancelSeq;
+    // 这一通自己的取消开关：挂断/切 agent 时 abort，正在跑的 WS 握手会被立即中止，
+    // 不用等它自己建好再靠 stale 检查去关。
+    dialAbort = typeof AbortController === 'function' ? new AbortController() : null;
+    /**
+     * 本通自己建出来的资源。
+     *
+     * 为什么不直接清模块级 audio/socket：挂断后立刻重拨时，旧的 startCall 还可能在
+     * await 里；它晚到后若去 teardown()，拆的就是新一通的音频和连接。资源必须跟着
+     * 创建它的那一通走，晚到的清理只能拆自己这一份。
+     */
+    let myAudio = null;
+    let mySocket = null;
+    const releaseMine = () => {
+      if (myAudio) {
+        const target = myAudio;
+        myAudio = null;
+        if (audio === target) audio = null;
+        try { target.dispose(); } catch { /* 释放失败也要继续往下清 */ }
+      }
+      if (mySocket) {
+        const target = mySocket;
+        mySocket = null;
+        if (socket === target) socket = null;
+        try { target.close(); } catch { /* 同上 */ }
+      }
+    };
+    /**
+     * 只有「没有新一通接手」时才能停原生保活服务。
+     * 新一通已经调过 startVoiceCall，旧拨号晚到再停一次会把它的通话从后台掐掉。
+     */
+    const releaseNativeVoice = () => {
+      if (callGen !== gen) return;
+      if (!nativeBridge || typeof nativeBridge.stopVoiceCall !== 'function') return;
+      try {
+        Promise.resolve(nativeBridge.stopVoiceCall()).catch(() => {});
+      } catch {
+        // 无壳 / 旧壳：不影响本地收尾
+      }
+    };
     agentId = nextAgentId;
     agentName = nextAgentName;
     avatarUrl = nextAvatarUrl;
@@ -661,6 +831,7 @@ export function createCallStore({
     captions = [];
     cards = [];
     activeCardIndex = 0;
+    approvalSummaries = [];
     cardExpanded = false;
     durationMs = 0;
     agentState = 'listening';
@@ -684,14 +855,14 @@ export function createCallStore({
     try {
       missing = await checkCapability(nextAgentId);
     } catch (cause) {
-      if (gen !== callGen) return { ok: false, reason: 'stale' };
+      if (isDialStale(gen, cancelAt)) return { ok: false, reason: 'stale' };
       error = `无法确认通话能力：${cause && cause.message ? cause.message : '网络异常'}`;
       phase = 'idle';
       emit();
       notice(error, 'warn');
       return { ok: false, reason: 'capability_failed' };
     }
-    if (gen !== callGen) return { ok: false, reason: 'stale' };
+    if (isDialStale(gen, cancelAt)) return { ok: false, reason: 'stale' };
     if (missing.length > 0) {
       missingCapabilities = missing;
       phase = 'idle';
@@ -707,7 +878,7 @@ export function createCallStore({
       } catch {
         status = 'unknown';
       }
-      if (gen !== callGen) return { ok: false, reason: 'stale' };
+      if (isDialStale(gen, cancelAt)) return { ok: false, reason: 'stale' };
       if (status === 'denied') {
         error = '未获得麦克风权限，请在系统设置中允许录音';
         phase = 'idle';
@@ -722,14 +893,14 @@ export function createCallStore({
     emit();
 
     try {
-      audio = createAudio({
+      myAudio = createAudio({
         targetSampleRate: DEFAULT_SAMPLE_RATE,
         onPcmChunk: (pcm) => {
-          if (gen !== callGen || phase !== 'active' || muted) return;
+          if (isDialStale(gen, cancelAt) || phase !== 'active' || muted) return;
           if (socket) socket.sendAudioPcm16(pcm);
         },
         onBargeIn: ({ utteranceId, playedMs }) => {
-          if (gen !== callGen || phase !== 'active') return;
+          if (isDialStale(gen, cancelAt) || phase !== 'active') return;
           if (socket) socket.sendBargeIn(utteranceId, playedMs);
           // 被掐断的那一句要立刻在字幕上体现，并回到「在听你说话」；
           // 只发 barge_in 不改本地状态，会让 UI 停在「正在说话」直到下一帧
@@ -740,11 +911,11 @@ export function createCallStore({
           emit();
         },
         onPlaybackProgress: (utteranceId, playedMs, totalMs) => {
-          if (gen !== callGen || phase !== 'active') return;
+          if (isDialStale(gen, cancelAt) || phase !== 'active') return;
           if (socket) socket.sendPlaybackProgress(utteranceId, playedMs, totalMs);
         },
         onError: (info) => {
-          if (gen !== callGen) return;
+          if (isDialStale(gen, cancelAt)) return;
           if (info && info.fatal) {
             error = asText(info.message) || '音频设备不可用';
             emit();
@@ -753,17 +924,22 @@ export function createCallStore({
           }
         },
       });
+      audio = myAudio;
       audio.setBargeInMode(bargeInMode);
       await audio.startCapture();
     } catch (cause) {
-      if (gen !== callGen) return { ok: false, reason: 'stale' };
+      if (isDialStale(gen, cancelAt)) {
+        releaseMine();
+        return { ok: false, reason: 'stale' };
+      }
       error = cause && cause.message ? cause.message : '无法启动麦克风';
       notice(error, 'warn');
       finishCall('audio_error', { keepError: true });
       return { ok: false, reason: 'audio_error' };
     }
-    if (gen !== callGen) {
-      teardown();
+    if (isDialStale(gen, cancelAt)) {
+      releaseMine();
+      releaseNativeVoice();
       return { ok: false, reason: 'stale' };
     }
 
@@ -773,19 +949,22 @@ export function createCallStore({
       } catch {
         // 保活起不来也要能通话（只是切后台可能被打断），不因此拒绝拨号
       }
-      if (gen !== callGen) {
-        teardown();
+      if (isDialStale(gen, cancelAt)) {
+        releaseMine();
+        releaseNativeVoice();
         return { ok: false, reason: 'stale' };
       }
     }
 
     try {
-      socket = await openSocket({
+      mySocket = await openSocket({
         agentId: nextAgentId,
         sampleRate: DEFAULT_SAMPLE_RATE,
+        // 挂断/切 agent 时这里会直接中止握手，不必等连接建好再靠 stale 检查丢
+        signal: dialAbort ? dialAbort.signal : null,
         onFrame: (frame) => handleFrame(frame, gen),
         onClose: (info) => {
-          if (gen !== callGen) return;
+          if (isDialStale(gen, cancelAt)) return;
           // 本端主动关的连接（挂断、重置、切 agent）不是掉线。client 的 close() 同步回调，
           // 不拦这一下，正常结束都会被报成「通话连接已断开」。
           if (info && (info.intentional === true || info.code === 'client_closed')) return;
@@ -798,7 +977,11 @@ export function createCallStore({
         },
       });
     } catch (cause) {
-      if (gen !== callGen) return { ok: false, reason: 'stale' };
+      if (isDialStale(gen, cancelAt) || (cause && cause.code === 'aborted')) {
+        releaseMine();
+        releaseNativeVoice();
+        return { ok: false, reason: 'stale' };
+      }
       error = cause && cause.message ? cause.message : '无法连接通话服务';
       const missingFromError = cause && Array.isArray(cause.missing)
         ? cause.missing.filter((entry) => CAPABILITY_GAPS.has(entry))
@@ -808,11 +991,13 @@ export function createCallStore({
       finishCall('connect_failed', { keepError: true });
       return { ok: false, reason: 'connect_failed' };
     }
-    if (gen !== callGen) {
-      teardown();
+    if (isDialStale(gen, cancelAt)) {
+      releaseMine();
+      releaseNativeVoice();
       return { ok: false, reason: 'stale' };
     }
 
+    socket = mySocket;
     callId = socket.callId || null;
     phase = 'active';
     agentState = 'listening';
@@ -827,8 +1012,20 @@ export function createCallStore({
    */
   async function hangup(reason = 'user') {
     if (phase === 'idle' || phase === 'ending') return false;
+    const wasDialing = phase === 'checking' || phase === 'connecting';
+    // 先让还在路上的拨号作废：能力探测、权限询问、开麦、建 WS 任何一步都可能在挂断
+    // 之后才返回。它们回来时若只对 callGen，会一路通过检查把 phase 覆写回 active——
+    // 用户点了挂断，电话反而接通了。
+    cancelDial();
     phase = 'ending';
     emit();
+
+    // 还在拨号：服务端连这通电话都不知道，没有 call_ended 可等。直接收尾，
+    // 麦克风与原生服务交给 teardown（它们可能已经被建出来了）。
+    if (wasDialing) {
+      finishCall(reason);
+      return true;
+    }
 
     if (socket) {
       try {
@@ -989,9 +1186,35 @@ export function createCallStore({
     return true;
   }
 
+  /**
+   * 只取消「本次拨号」：中止在途握手，并让晚到的检查一律失效。
+   *
+   * 挂断、换 Agent（reset）、页面销毁（dispose）必须走同一条路。以前取消写在
+   * hangup 里，另外两条只递增了代次——握手照样跑完，建出一条没人认领的活连接，
+   * 直到它自己回头发现「已经 stale」才关。那中间它一直是活的。
+   *
+   * @returns {boolean} 这次有没有真的中止一个在途拨号
+   */
+  function cancelDial() {
+    dialCancelSeq += 1;
+    const pending = dialAbort;
+    dialAbort = null;
+    if (!pending) return false;
+    try {
+      pending.abort();
+      return true;
+    } catch {
+      // 取消失败就退回 stale 检查兜底
+      return false;
+    }
+  }
+
   /** 换 Agent / 登出：强挂并清空（不等服务端回执）。 */
   function reset() {
     callGen += 1;
+    // 在途拨号也要真正取消：换 Agent 时旧通话的手已经按下去了，
+    // 不能等它自己回来发现过期。
+    cancelDial();
     if (phase !== 'idle') {
       teardown();
       phase = 'idle';
@@ -1007,6 +1230,7 @@ export function createCallStore({
     captions = [];
     cards = [];
     activeCardIndex = 0;
+    approvalSummaries = [];
     cardExpanded = false;
     missingCapabilities = null;
     error = null;
@@ -1016,6 +1240,8 @@ export function createCallStore({
   /** 释放（页面销毁）：等同 reset，但不再往 UI 发快照。 */
   function dispose() {
     callGen += 1;
+    // 页面都没了，在途握手更没有存在的理由；不等它落定。
+    cancelDial();
     if (phase !== 'idle') {
       teardown();
       phase = 'idle';
@@ -1034,6 +1260,7 @@ export function createCallStore({
     setAudioRoute,
     setCardNavigation,
     markCardSaved,
+    setApprovalSummaries,
     reset,
     dispose,
     handleFrame,

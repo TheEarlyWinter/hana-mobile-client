@@ -356,6 +356,12 @@ export function isWorkspaceContentPath(rawUrl) {
  * 网关自己附加了约束的精确路径：一旦用百分号编码别名命中这些路径，
  * 那套约束就会被绕过（强制下载头、logout 撤销令牌、owner 代办边界……）。
  */
+/**
+ * 闲聊主动发附件走的上传路径：二进制流可能持续很久，keep-alive 期间没有响应字节，
+ * 必须和 /api/upload-blob 一样拿上传超时，否则大文件传到一半就被 60s idle 掐断。
+ */
+const SESSION_FILE_UPLOAD_PATH = '/api/session-files/upload';
+
 const PROTECTED_EXACT_PATHS = new Set([
   ...WORKSPACE_CONTENT_PATHS,
   '/api/web-auth/session',
@@ -365,6 +371,7 @@ const PROTECTED_EXACT_PATHS = new Set([
   '/api/sessions/new-detached',
   '/api/card-host/tools/invoke',
   '/api/upload-blob',
+  SESSION_FILE_UPLOAD_PATH,
 ]);
 
 /**
@@ -397,13 +404,19 @@ export function isUploadBlobPath(rawUrl) {
   return typeof p === 'string' && withoutTrailingSlash(p) === UPLOAD_BLOB_PATH;
 }
 
+/** 闲聊附件上传走上传级超时；只看精确路径，不接受相邻路径借用。 */
+export function isSessionFileUploadPath(rawUrl) {
+  const p = pathnameOf(rawUrl);
+  return typeof p === 'string' && withoutTrailingSlash(p) === SESSION_FILE_UPLOAD_PATH;
+}
+
 /**
  * 只按精确路径选择上游 idle timeout；不接受调用方用其他路径借走长超时。
  * 默认值只作为策略参数，测试可注入短值。
  */
 export function upstreamIdleTimeoutFor(rawUrl, { defaultMs = 60_000, toolInvokeMs = 160_000, uploadMs = 300_000 } = {}) {
   const tool = isCardHostToolInvokePath(rawUrl);
-  const upload = !tool && isUploadBlobPath(rawUrl);
+  const upload = !tool && (isUploadBlobPath(rawUrl) || isSessionFileUploadPath(rawUrl));
   const selected = Number(tool ? toolInvokeMs : (upload ? uploadMs : defaultMs));
   if (Number.isFinite(selected) && selected > 0) return selected;
   return tool ? 160_000 : (upload ? 300_000 : 60_000);
@@ -453,6 +466,8 @@ const MOBILE_EXACT_API_ROUTES = new Map([
   ['/api/sessions/new-detached', API_POST],
   ['/api/sessions/rename', API_POST],
   ['/api/sessions/pin', API_POST],
+  // 1.6.30-beta 会话色标：只给 POST（手机端不做拖拽改置顶序，pin-order 刻意不放行）
+  ['/api/sessions/color-tag', API_POST],
   ['/api/sessions/archive', API_POST],
   ['/api/sessions/restore', API_POST],
   ['/api/sessions/archived/delete', API_POST],
@@ -694,9 +709,19 @@ export function isAllowedMobileApiRoute(method, rawUrl) {
       if (segments[2] === 'summary' || segments[2] === 'entries' || segments[2] === 'style') {
         return allowMethod(API_READ, upperMethod);
       }
-      if (segments[2] === 'messages' || segments[2] === 'read') {
+      if (segments[2] === 'messages' || segments[2] === 'read' || segments[2] === 'attachment-session') {
         return upperMethod === 'POST';
       }
+    }
+    // GET /api/casual/:agentId/previews/:entryId/:index：闲聊附件的缩略预览。
+    // 只有读；index 是非负十进制且不允许前导零（`01`、`-1`、`1.0` 一律不放）。
+    if (segments.length === 5 && segments[2] === 'previews') {
+      return (
+        isSafeToken(segments[1], ID_128_RE) &&
+        isSafeToken(segments[3], ID_128_RE) &&
+        /^(?:0|[1-9]\d*)$/.test(segments[4]) &&
+        allowMethod(API_READ, upperMethod)
+      );
     }
     return false;
   }

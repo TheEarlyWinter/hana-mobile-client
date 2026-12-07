@@ -12,7 +12,7 @@ import { createLightbox } from './lightbox.js';
 // 存图那一半（地址 → dataURL → 原生桥 → 提示）不挤在 lightbox 里，见模块头注释。
 import { createImageSaver } from './image-save.js';
 import { installCardHeightBridge } from './card.js';
-import { closeFilePreview } from './file-preview.js';
+import { closeFilePreview, openFilePreview } from './file-preview.js';
 import { createSessionFileUrls } from './file-urls.js';
 import { workspaceUrlForFile, matchWorkspaceByLabel, buildWorkspaceContentUrl } from './file-source.js';
 import { createStreamState } from './stream-state.js';
@@ -830,6 +830,8 @@ function resetAfterLogout() {
   // 旧用户在途的目录请求不能回填新登录；reset 只废弃在途结果，面板仍可用。
   // 筛选与新建按钮文案也一起回 Chat（原来是 tabs / label / currentNamespace 三处复位）。
   sessionPanel.reset();
+  // 上家的在途写操作、乐观覆写与串行队列都不能跨号生效（新身份的会话可能同名同路径）。
+  sessionActionsCore.reset();
   S.sessions = [];
   sessionPanel.paint([]);
   sessionPanel.closeDrawer();
@@ -1326,10 +1328,11 @@ const sessionActionsView = sessionActionsHost
     document,
     mount: sessionActionsHost,
     list: S.sessions,
-    onAction: async (/** @type {any} */ { type, session, title }) => {
+    onAction: async (/** @type {any} */ { type, session, title, colorTag }) => {
       if (type === 'rename') return await sessionActions.rename(session, title);
       if (type === 'pin') return await sessionActions.togglePin(session);
       if (type === 'archive') return await sessionActions.archive(session);
+      if (type === 'color-tag') return await sessionActions.setColorTag(session, colorTag ?? null);
       return null;
     },
   })
@@ -1404,6 +1407,10 @@ const sessionPanel = createSessionPanel({
     }
   },
   homeFolderOf: () => S.homeFolder,
+  // 防回跳（弱网 / 公网隧道下 GET /api/sessions 比写操作回得更晚是常态）：
+  // 刻度与合并都由会话操作执行器提供，面板只负责把它接到列表请求前后。
+  beginLoad: () => sessionActionsCore.beginListLoad(),
+  reconcileList: (list, meta) => sessionActionsCore.reconcileList(list, meta),
 });
 
 // mobile-lifecycle 在 pagehide 时对 controller 与 tabs 各调一次 dispose()：
@@ -2569,6 +2576,38 @@ featureRegistry.register({
       ensureSocket: () => {
         if (!S.wsReady && !sockets.isConnecting()) connectWS();
       },
+      copyText: copyTextToClipboard,
+      // task_card 的「查看会话」：先在已加载的会话列表里找，找不到再向后端要一份。
+      // conversation-controller 依赖 path/sessionPath，只有 sessionId 拉不出历史。
+      openSessionById: async (sessionId) => {
+        const wanted = String(sessionId || '');
+        if (!wanted) return false;
+        const match = (list) => (Array.isArray(list) ? list : []).find(
+          (item) => item && (item.sessionId === wanted || item.id === wanted),
+        );
+        let target = match(S.sessions);
+        // 1.6.25 GET /api/sessions 缺省只返回 home（Chat），通话里派给 Code 的后台任务
+        // 不在默认列表里，必须兜底再查一次 namespace=code。
+        if (!target) {
+          for (const endpoint of ['/api/sessions', '/api/sessions?namespace=code']) {
+            try {
+              const fresh = await api(endpoint);
+              target = match(fresh && fresh.sessions);
+              if (target) break;
+            } catch {
+              // 单个命名空间拉取失败不阻断另一个的兜底查询
+            }
+          }
+        }
+        if (!target) {
+          flash('暂时找不到对应的后台任务会话', { level: 'error' });
+          return false;
+        }
+        await conv.openSession(target);
+        return true;
+      },
+      openImageViewer: (items, index) => openImageSet(items, index),
+      openFilePreview: (opts) => openFilePreview(/** @type {any} */ ({ ...opts, renderMarkdown })),
       document,
     });
     feature.mount();

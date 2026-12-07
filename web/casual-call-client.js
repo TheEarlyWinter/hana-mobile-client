@@ -108,6 +108,8 @@ const BASE64_ALPHABET = 'ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz012
  * @property {number} [handshakeTimeoutMs] 默认 10000。
  * @property {CallLocationLike} [location] 默认取 `globalThis.location`，用于推导同源地址。
  * @property {number} [audioChunkBytes] 上行分片字节数，默认 3200，上限 4800 且强制偶字节对齐。
+ * @property {AbortSignal|null} [signal] 取消信号：abort 时立即关连接并以 `aborted` 失败。
+ *   拨号方挂断/切 agent 用它对在途握手做真正的取消，而不是等连接建好再丢。
  */
 
 /* ------------------------------------------------------------------ */
@@ -277,6 +279,7 @@ export function openCasualCallSocket(options = {}) {
     handshakeTimeoutMs = DEFAULT_HANDSHAKE_TIMEOUT_MS,
     location,
     audioChunkBytes: requestedChunkBytes,
+    signal = null,
   } = options || {};
 
   /** @type {CallSocketCtor | undefined} */
@@ -373,8 +376,42 @@ export function openCasualCallSocket(options = {}) {
       if (settled) return;
       settled = true;
       clearHandshakeTimer();
+      detachAbort();
       reject(callError(code, message, missing));
       shutdownSocket();
+    }
+
+    function detachAbort() {
+      if (!signal || typeof signal.removeEventListener !== 'function') return;
+      try {
+        signal.removeEventListener('abort', onAbort);
+      } catch {
+        // 取消订阅失败不影响已经定局的握手
+      }
+    }
+
+    /**
+     * 拨号方取消（挂断、切 agent）：立即关连接并让 Promise 以 aborted 失败。
+     *
+     * 不接这个信号的话，挂断只能让调用方的后续检查失效，WS 握手照样跑完；
+     * 建出来的那条连接要等调用方发现「已 stale」再去关，中间它是一条活连接。
+     */
+    function onAbort() {
+      failHandshake('aborted', '拨号已取消');
+    }
+
+    if (signal) {
+      if (signal.aborted) {
+        failHandshake('aborted', '拨号已取消');
+        return;
+      }
+      if (typeof signal.addEventListener === 'function') {
+        try {
+          signal.addEventListener('abort', onAbort, { once: true });
+        } catch {
+          // 拿不到 abort 能力就退回旧行为：靠调用方 stale 检查兜底
+        }
+      }
     }
 
     /** best-effort 发送：未 OPEN 或已请求关闭就丢弃，返回是否真的发出。 */
@@ -425,6 +462,7 @@ export function openCasualCallSocket(options = {}) {
       }
       settled = true;
       clearHandshakeTimer();
+      detachAbort();
       startedInfo = {
         callId,
         sampleRate: typeof frame.sampleRate === 'number' && Number.isFinite(frame.sampleRate) && frame.sampleRate > 0

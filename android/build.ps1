@@ -143,7 +143,21 @@ function Move-Replace {
   if (Test-Path -LiteralPath $Destination) {
     # PowerShell 会把 $null 强转成空字符串 "" 传给 .NET string 参数，导致 File.Replace 报
     # "The path is empty"；必须用 [NullString]::Value 传递真正的 null 才不生成备份文件。
-    [System.IO.File]::Replace($Source, $Destination, [NullString]::Value)
+    #
+    # 另：Windows 上目标文件刚被写过时，杀软 / 索引 / 目录同步会短暂持有句柄，
+    # File.Replace 报「无法删除要被替换的文件」——真机上就是「发版偶发失败，重跑就好」。
+    # 旧逻辑一次就倒，重跑才能过；这里退几次再放弃，退避总时长 < 1s。
+    $lastErr = $null
+    for ($attempt = 0; $attempt -lt 5; $attempt++) {
+      try {
+        [System.IO.File]::Replace($Source, $Destination, [NullString]::Value)
+        return
+      } catch {
+        $lastErr = $_
+        if ($attempt -lt 4) { Start-Sleep -Milliseconds (60 * ($attempt + 1)) }
+      }
+    }
+    throw $lastErr
   } else {
     [System.IO.File]::Move($Source, $Destination)
   }
@@ -307,16 +321,48 @@ try {
   $partialSize = (Get-Item -LiteralPath $partialApk).Length
   if ($partialSize -le 0) { throw "签名产物是 0 字节：$partialApk" }
 
-  # 先换 idsig（在场时）再换 apk：apk 那次 Move 是提交点，在它之前失败，正式 APK 仍是旧包。
-  # 两个文件都在同一个目录（同一卷），都是目录项改名，不存在「复制到一半」的中间态。
-  if (Test-Path -LiteralPath $partialSig) {
-    Move-Replace -Source $partialSig -Destination $outSig
+  # 提交点：先换 APK，再同步 idsig。
+  #
+  # 以前先换 idsig：idsig 换成功、APK 换失败（或者进程就在两步之间被杀了）会留下
+  # 「新 idsig + 旧 APK」，之后 adb --incremental / Android Studio 的 fastdeploy
+  # 会拿新增量补丁去接旧包，装上去的是谁也说不清的东西。
+  # 现在把 idsig 挂到提交点之后：
+  #   - APK 换成功且这次有 idsig → 新新配对；
+  #   - APK 换成功但这次没有 idsig → 旧的那份必须删掉，留着就是新包配旧副产物；
+  #   - APK 没换成 → 旧 idsig 原样还回去（下面 catch 里）。
+  $oldSigBackup = "$outSig.bak"
+  $hadOldSig = Test-Path -LiteralPath $outSig
+  if ($hadOldSig) {
+    if (Test-Path -LiteralPath $oldSigBackup) {
+      Remove-Item -LiteralPath $oldSigBackup -Force -ErrorAction SilentlyContinue
+    }
+    Move-Item -LiteralPath $outSig -Destination $oldSigBackup -Force
   }
 
   # 原子替换（提交点）：.NET 在 Windows 上落到 MoveFileEx(MOVEFILE_REPLACE_EXISTING)，同一卷上是
   # 一次目录项改名——读者要么看到旧包、要么看到新包，看不到半截。源和目标都在 dist 下，
   # 不会退化成「复制 + 删除」。
-  Move-Replace -Source $partialApk -Destination $outApk
+  $apkCommitted = $false
+  try {
+    Move-Replace -Source $partialApk -Destination $outApk
+    $apkCommitted = $true
+
+    if (Test-Path -LiteralPath $partialSig) {
+      Move-Replace -Source $partialSig -Destination $outSig
+    }
+  } finally {
+    if (-not $apkCommitted) {
+      # APK 没换成：把 idsig 还原成旧的那份（它从没变过）
+      if ($hadOldSig -and (Test-Path -LiteralPath $oldSigBackup)) {
+        Move-Item -LiteralPath $oldSigBackup -Destination $outSig -Force -ErrorAction SilentlyContinue
+      }
+    } else {
+      # APK 已经是新的了：旧 idsig 不管是「被换掉」还是「这次没新的」，备份都该丢
+      if (Test-Path -LiteralPath $oldSigBackup) {
+        Remove-Item -LiteralPath $oldSigBackup -Force -ErrorAction SilentlyContinue
+      }
+    }
+  }
 } catch {
   # 任何一步失败：自己弄出来的半成品（含 .idsig）清掉，正式文件名一个字节都不碰（旧包原样还在），再抛。
   foreach ($partial in @($partialApk, $partialSig)) {

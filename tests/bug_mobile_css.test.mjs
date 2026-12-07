@@ -282,6 +282,16 @@ test('每条 dvh 声明前面都有一份对应的 vh 回退', async () => {
   );
 });
 
+test('会话列表相邻有色标行保留 3px 间距，不上下死粘', async () => {
+  const styleCss = await readWeb('style.css');
+  const body = blockFor(styleCss, '.session-list');
+  assert.match(
+    body,
+    /gap:\s*3px\s*;/,
+    '会话行现在会铺 --row-bg 色块，.session-list 必须有轻量 gap，否则相邻两条有色标会话会 0px 贴死',
+  );
+});
+
 test('html/body 关闭文字自动放大（text-size-adjust: 100%）', async () => {
   const styleCss = await readWeb('style.css');
   const body = blockFor(styleCss, 'html, body');
@@ -295,4 +305,91 @@ test('html/body 关闭文字自动放大（text-size-adjust: 100%）', async () 
     /(?<!-webkit-)text-size-adjust:\s*100%\s*;/,
     'html, body 缺标准属性 text-size-adjust: 100%（非 WebKit 内核的兼容写法）',
   );
+});
+
+test('闲聊语音气泡：不再斜体占位，波形动画尊重 reduced-motion，深色走中性派生色', async () => {
+  const casualCss = await readWeb('casual.css');
+  const darkCss = await readWeb('themes/dark.css');
+
+  const voice = blockFor(casualCss, '.casual-voice');
+  assert.doesNotMatch(voice, /font-style:\s*italic/, '语音条已经是可播放组件，不能再沿用斜体占位');
+  assert.match(voice, /max-width:\s*100%/, '语音外壳不能锁死窄条，展开转文字要能舒展');
+  assert.match(voice, /width:\s*fit-content/, '收起时仍靠 fit-content 保持紧凑');
+
+  const playBtn = blockFor(casualCss, '.casual-voice-play');
+  assert.match(playBtn, /min-width:\s*88px/, '播放键最小宽度要够放声波与时长');
+  assert.match(playBtn, /max-width:\s*210px/, '播放键自身要有宽度上限，不撑满气泡');
+  assert.match(playBtn, /flex-shrink:\s*0/, '播放键不能被文字轨道挤扁');
+
+  const transcriptToggle = blockFor(casualCss, '.casual-voice-transcript-toggle');
+  assert.match(transcriptToggle, /white-space:\s*nowrap/, '「转文字/收起文字」与时长不允许折行');
+  assert.match(transcriptToggle, /flex-shrink:\s*0/, '转文字按钮不能被挤扁');
+
+  assert.match(
+    casualCss,
+    /\.casual-voice\.is-playing\s+\.casual-voice-waves\s+i\s*\{[\s\S]*?animation:\s*casual-voice-wave/,
+    '播放中三根声波必须律动',
+  );
+  assert.match(
+    casualCss,
+    /@media\s*\(prefers-reduced-motion:\s*reduce\)\s*\{[\s\S]*?\.casual-voice\.is-playing\s+\.casual-voice-waves\s+i\s*\{[\s\S]*?animation:\s*none/,
+    'prefers-reduced-motion 下必须停掉声波动画',
+  );
+  assert.match(darkCss, /:root\[data-theme='dark'\]\s+\.casual-voice-play\s*\{/, '深色主题要单独压深语音按钮底');
+});
+
+test('版块 3 CSS：单活跃段落光标、多步汇报段距/行高与窄屏行内代码断行', async () => {
+  const styleCss = await readWeb('style.css');
+
+  const textRule = blockFor(styleCss, '.turn-assistant-text');
+  assert.match(textRule, /line-height:\s*1\.68;/, '助手正文行高应为 1.68（桌面端可读性）');
+
+  assert.match(
+    styleCss,
+    /\.turn-assistant-text\s*\+\s*\.turn-assistant-text\s*\{\s*margin-top:\s*var\(--space-6,\s*6px\);\s*\}/,
+    '相邻助手正文段之间必须有正向段距',
+  );
+
+  // 光标只属于当前活跃段：旧的多段同闪写法不允许再出现。
+  assert.match(
+    styleCss,
+    /\.streaming\s+\.turn-assistant-text\.is-streaming-seg::after\s*\{/,
+    '流式光标必须挂在 .is-streaming-seg 上',
+  );
+  assert.doesNotMatch(
+    styleCss,
+    /\.streaming\s+\.turn-assistant-text::after\s*\{/,
+    '不能再用「整轮所有段落都闪光标」的旧选择器',
+  );
+
+  const inlineRule = /行内代码[\s\S]*?\{([^}]*)\}/.exec(styleCss);
+  assert.ok(inlineRule, '应存在以 .md-p code 开头的行内代码规则');
+  const inlineCode = inlineRule[1];
+  assert.match(inlineCode, /padding:\s*0\.08em 0\.35em;/, '行内代码要轻薄贴行');
+  assert.match(inlineCode, /line-height:\s*1\.4;/);
+  assert.match(inlineCode, /overflow-wrap:\s*break-word;/);
+  assert.match(inlineCode, /word-break:\s*break-word;/);
+
+  const blockCode = blockFor(styleCss, '.md-code code');
+  assert.match(blockCode, /white-space:\s*pre;/, '代码块必须保留横向滚动');
+  assert.match(blockCode, /word-break:\s*normal;/, '行内断行规则不得污染代码块');
+  assert.match(blockCode, /overflow-wrap:\s*normal;/);
+});
+
+test('闲聊表情包：casual-stickers.css 只限定 img.casual-sticker，不把外层 div 撑成 160px 方块', async () => {
+  const stickersCss = await readWeb('casual-stickers.css');
+  const casualCss = await readWeb('casual.css');
+
+  assert.doesNotMatch(
+    stickersCss,
+    /(?:^|\n)\.casual-sticker\s*\{/,
+    'casual-stickers.css 排在 casual.css 之后，裸 .casual-sticker { aspect-ratio: 1 } 会把外层 div 撑成 160px 方块导致横图下方空出一大截、头像掉到底下',
+  );
+  assert.match(
+    stickersCss,
+    /(?:^|\n)img\.casual-sticker\s*\{/,
+    '旧工具函数直接产出的 <img> 仍通过 img.casual-sticker 保留样式',
+  );
+  const stickerImg = blockFor(casualCss, '.casual-sticker-img');
+  assert.match(stickerImg, /display:\s*block\s*;/, '.casual-sticker-img 需 display: block 消除行内基线缝隙');
 });

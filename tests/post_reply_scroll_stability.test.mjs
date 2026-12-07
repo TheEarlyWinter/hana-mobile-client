@@ -495,6 +495,120 @@ await t('7. showPending→clearPending→startAssistantTurn→startThinking→�
   assert.equal(box.scrollTop, 1960, 'finishTurn 后 scrollTop 应贴到最新回复底部');
 });
 
+
+/* =========================================================================
+ * 10. 流式多步工具调用自动拆段（版块 3）
+ *
+ * 真机现象：工具/思考/卡片隔断后，后续正文继续拼进同一个 state.streamingRaw，
+ * 最后变成一整面文字墙；同时每个旧段落都挂着流式光标。
+ * ========================================================================= */
+
+function bootRendererForSegments() {
+  const h = createHarness({ debug: false });
+  const box = h.getEl('transcript');
+  box.scrollHeight = 1000;
+  box.clientHeight = 500;
+  box.scrollTop = 500;
+  const renderer = createChatRenderer({
+    state: { session: null, agentName: 'Hana', replaying: false },
+    getElement: (id) => h.getEl(id),
+    getHistoryView: () => null,
+    paintAvatar: () => {},
+    agentAvatarUrlById: () => null,
+    userAvatarUrl: () => null,
+  });
+  return { h, box, renderer };
+}
+
+const streamingSegs = (box) => box.querySelectorAll('.is-streaming-seg');
+
+await t('10. text → tool → text → tool → text：拆成 3 个独立段落，仅活跃段带光标', () => {
+  const { box, renderer } = bootRendererForSegments();
+
+  renderer.startAssistantTurn();
+  renderer.addAssistantText('第一段');
+  assert.equal(box.querySelectorAll('.turn-assistant-text').length, 1);
+  assert.equal(streamingSegs(box).length, 1, '正在吐字的段落应带光标标记');
+
+  renderer.addTool('Read', undefined, '运行中', 'call-1');
+  assert.equal(streamingSegs(box).length, 0, '工具运行期间不允许任何段落挂残留光标');
+  renderer.finishTool('call-1', true);
+
+  renderer.addAssistantText('第二段');
+  assert.equal(box.querySelectorAll('.turn-assistant-text').length, 2, '工具隔断后应另起一段');
+  assert.equal(streamingSegs(box).length, 1, '只有第二个活跃段带光标');
+
+  renderer.addTool('Bash', undefined, '运行中', 'call-2');
+  assert.equal(streamingSegs(box).length, 0);
+  renderer.finishTool('call-2', true);
+
+  renderer.addAssistantText('第三段');
+  assert.equal(box.querySelectorAll('.turn-assistant-text').length, 3, '第二个工具隔断后应再另起一段');
+  renderer.finishTurn();
+
+  const segs = box.querySelectorAll('.turn-assistant-text');
+  assert.equal(segs.length, 3, '整轮结束后仍应是 3 个独立段落');
+  const texts = segs.map((node) => String(node.textContent).replace(/\s+/g, ''));
+  assert.deepEqual(texts, ['第一段', '第二段', '第三段'], '每段内容不得互相粘连');
+  assert.equal(streamingSegs(box).length, 0, 'finishTurn 后所有段落都不能再带光标');
+  assert.equal(segs[0].querySelector('.md-stream-stable'), null, '已封口的段落必须已 finalize 解包');
+  assert.equal(segs[0].querySelector('.md-stream-tail'), null, '已封口的段落必须已 finalize 解包');
+
+  const snap = renderer.lastFinishedTurnSnapshot();
+  assert.ok(snap, 'finishTurn 应留下快照');
+  assert.equal(snap.text, '第一段第二段第三段', '快照必须仍由三段原文完整拼出（与静默同步同一口径）');
+});
+
+await t('11. 末段工具后没有新正文：快照仍由已封口段落完整拼出', () => {
+  const { box, renderer } = bootRendererForSegments();
+
+  renderer.startAssistantTurn();
+  renderer.addAssistantText('前半句');
+  renderer.addTool('Read', undefined, '运行中', 'call-a');
+  renderer.finishTool('call-a', true);
+  renderer.addAssistantText('后半句');
+  renderer.addTool('Bash', undefined, '运行中', 'call-b');
+  // 工具结束后直接整轮收尾：没有第三段正文。
+  renderer.finishTurn();
+
+  const snap = renderer.lastFinishedTurnSnapshot();
+  assert.ok(snap, 'finishTurn 应留下快照');
+  assert.equal(snap.text, '前半句后半句', '最后一段工具后无正文时，快照也必须取到已封口的全部原文');
+  assert.equal(box.querySelectorAll('.turn-assistant-text').length, 2, '只有两段正文');
+});
+
+await t('12. 思考隔断同样拆段：段A / 思考 / 段B 不合并', () => {
+  const { box, renderer } = bootRendererForSegments();
+
+  renderer.startAssistantTurn();
+  renderer.addAssistantText('段A');
+  renderer.addThinking('想一下');
+  assert.equal(streamingSegs(box).length, 0, '思考开始时旧段落的光标必须摘掉');
+  renderer.addAssistantText('段B');
+  assert.equal(box.querySelectorAll('.turn-assistant-text').length, 2, '思考隔断后应另起一段');
+  assert.equal(streamingSegs(box).length, 1);
+  renderer.finishTurn();
+
+  const texts = box.querySelectorAll('.turn-assistant-text')
+    .map((node) => String(node.textContent).replace(/\s+/g, ''));
+  assert.deepEqual(texts, ['段A', '段B']);
+});
+
+await t('13. 连续纯 text_delta 无隔断：仍合并在同一个段落里（增量复用零回归）', () => {
+  const { box, renderer } = bootRendererForSegments();
+
+  renderer.startAssistantTurn();
+  renderer.addAssistantText('甲');
+  renderer.addAssistantText('乙');
+  renderer.finishTurn();
+
+  const segs = box.querySelectorAll('.turn-assistant-text');
+  assert.equal(segs.length, 1, '纯连续流式必须保持单节点增量复用');
+  assert.equal(String(segs[0].textContent).replace(/\s+/g, ''), '甲乙');
+  assert.equal(renderer.lastFinishedTurnSnapshot().text, '甲乙');
+});
+
+
 if (bad > 0) {
   console.error(`\nFAILED: ${bad} test(s) failed.`);
   process.exit(1);

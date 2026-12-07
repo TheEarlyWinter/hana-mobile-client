@@ -370,6 +370,71 @@ t('dispose 之后 loadSessions 变成空操作（生命周期收尾）', async (
   assert.deepEqual(api.calls, [], 'dispose 后不再发列表请求');
 });
 
+t('beginLoad / reconcileList 透传给 list controller：loadMark 采集在发请求前', async () => {
+  const api = makeApi();
+  const doc = makeDoc();
+  const viewCalls = { rendered: [], loading: 0, errors: [] };
+  const view = {
+    render: (list) => viewCalls.rendered.push(list),
+    row: () => makeEl('div'),
+    showLoading: () => { viewCalls.loading += 1; },
+    showError: (error) => viewCalls.errors.push(error),
+  };
+  const actionLists = [];
+  const loaded = [];
+  const marks = [];
+  const reconcileCalls = [];
+  let mark = 0;
+
+  const panel = createSessionPanel({
+    document: doc,
+    getElement: doc.getElementById,
+    api: api.api,
+    sessionListView: view,
+    sessionActionsView: { setList: (list) => actionLists.push(list) },
+    onSessionsLoaded: (list, meta) => loaded.push({ list, meta }),
+    beginLoad: () => {
+      marks.push(api.calls.length);
+      mark += 1;
+      return mark;
+    },
+    reconcileList: (list, meta) => {
+      reconcileCalls.push({ list, meta });
+      return [...list, { path: 'patched', namespace: meta.namespace }];
+    },
+    homeFolderOf: () => '',
+  });
+
+  const pending = panel.loadSessions();
+  assert.deepEqual(marks, [0], 'beginLoad 必须在 api 调用之前');
+
+  api.pending.shift().resolve({ sessions: [{ path: 'home-1', namespace: 'home' }] });
+  const list = await pending;
+
+  assert.equal(reconcileCalls.length, 1);
+  assert.equal(reconcileCalls[0].meta.loadMark, 1, 'loadMark 原样透传');
+  assert.equal(reconcileCalls[0].meta.namespace, 'home');
+  assert.deepEqual(pathsOf(list), ['home-1', 'patched']);
+  assert.equal(viewCalls.rendered.at(-1), list, 'render 拿到覆写后的列表');
+  assert.equal(actionLists.at(-1), list, 'setList 拿到覆写后的列表');
+  assert.equal(loaded.at(-1).list, list, 'onSessionsLoaded 拿到覆写后的列表');
+
+  panel.dispose();
+});
+
+t('不传 beginLoad / reconcileList 时面板行为与原来一致', async () => {
+  const api = makeApi();
+  const { panel, viewCalls, state } = makeHarness({ api: api.api });
+
+  const pending = panel.loadSessions();
+  api.pending.shift().resolve({ sessions: [{ path: 'home-1', namespace: 'home' }] });
+  const list = await pending;
+
+  assert.deepEqual(pathsOf(list), ['home-1']);
+  assert.deepEqual(pathsOf(state.sessions), ['home-1']);
+  assert.equal(viewCalls.rendered.at(-1), list);
+});
+
 /* ------------------------------------------------------------------ */
 
 let failed = 0;

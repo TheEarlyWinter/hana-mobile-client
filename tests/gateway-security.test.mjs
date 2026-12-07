@@ -419,6 +419,42 @@ t('allows_exact_session_branch_routes_only', async () => {
   }
 });
 
+t('allows_session_color_tag_post_only', () => {
+  // 1.6.30-beta 会话色标：只放行 POST /api/sessions/color-tag
+  assert.equal(isAllowedMobileApiRoute('POST', '/api/sessions/color-tag'), true);
+  assert.equal(isAllowedMobileApiRoute('post', '/api/sessions/color-tag'), true, '方法判定应大小写不敏感');
+  assert.equal(isAllowedMobileApiRoute('POST', '/api/sessions/color-tag?sessionId=s1'), true, 'query 不影响精确路由判定');
+
+  // 非 POST 一律拒绝（写权限的最小授权面）
+  for (const m of ['GET', 'HEAD', 'PUT', 'PATCH', 'DELETE', 'OPTIONS']) {
+    assert.equal(
+      isAllowedMobileApiRoute(m, '/api/sessions/color-tag'),
+      false,
+      `${m} /api/sessions/color-tag 必须拒绝`,
+    );
+  }
+
+  // 手机端不做拖拽改置顶序：pin-order 任何方法都保持拒绝
+  for (const m of ['GET', 'HEAD', 'POST', 'PUT', 'PATCH', 'DELETE', 'OPTIONS']) {
+    assert.equal(
+      isAllowedMobileApiRoute(m, '/api/sessions/pin-order'),
+      false,
+      `${m} /api/sessions/pin-order 必须拒绝`,
+    );
+  }
+
+  // 相似路径、越界路径不得被放行
+  for (const p of [
+    '/api/sessions/color-tag/extra',
+    '/api/sessions/color-tags',
+    '/api/sessions/color',
+    '/api/sessions/color-tag/../pin-order',
+    '/api/sessions/../sessions/color-tag',
+  ]) {
+    assert.equal(isAllowedMobileApiRoute('POST', p), false, `POST ${p} 必须拒绝`);
+  }
+});
+
 t('allows_call_capability_and_call_card_save_routes_only', async () => {
   // 能力查询：只有 GET / HEAD
   assert.equal(isAllowedMobileApiRoute('GET', '/api/casual/call-capability'), true);
@@ -487,6 +523,64 @@ t('allows_casual_sticker_file_read_routes_only', () => {
     ['GET', '/api/casual/stickers/file/../secret.webp'],
     ['GET', '/api/casual/stickers/file/pack/a/b/c.webp'],
     ['GET', '/api/casual/stickers/other/pack/a.webp'],
+  ]) {
+    assert.equal(isAllowedMobileApiRoute(m, p), false, `${m} ${p} 必须拒绝`);
+  }
+});
+
+t('allows_casual_attachment_session_and_previews_routes_only', () => {
+  // 1.6.25 闲聊主动发附件：先建附件会话（只有 POST）
+  assert.equal(isAllowedMobileApiRoute('POST', '/api/casual/hanako/attachment-session'), true);
+  assert.equal(
+    isAllowedMobileApiRoute('POST', '/api/casual/a-1.b:c/attachment-session?x=1'),
+    true,
+  );
+  for (const m of ['GET', 'HEAD', 'PUT', 'PATCH', 'DELETE', 'OPTIONS']) {
+    assert.equal(
+      isAllowedMobileApiRoute(m, '/api/casual/hanako/attachment-session'),
+      false,
+      `${m} /api/casual/:agentId/attachment-session 必须拒绝`,
+    );
+  }
+  for (const p of [
+    '/api/casual/../attachment-session',
+    '/api/casual/%2e%2e/attachment-session',
+    '/api/casual/a%2fb/attachment-session',
+    '/api/casual/hanako/attachment-session/extra',
+  ]) {
+    assert.equal(isAllowedMobileApiRoute('POST', p), false, `POST ${p} 必须拒绝`);
+  }
+
+  // 闲聊附件预览：只有 GET / HEAD；index 必须是非负十进制且无前导零
+  assert.equal(isAllowedMobileApiRoute('GET', '/api/casual/hanako/previews/e1/0'), true);
+  assert.equal(isAllowedMobileApiRoute('HEAD', '/api/casual/hanako/previews/e1/12'), true);
+  assert.equal(isAllowedMobileApiRoute('GET', '/api/casual/hanako/previews/a-1.b:c/0?x=1'), true);
+  for (const m of ['POST', 'PUT', 'PATCH', 'DELETE', 'OPTIONS']) {
+    assert.equal(
+      isAllowedMobileApiRoute(m, '/api/casual/hanako/previews/e1/0'),
+      false,
+      `${m} /api/casual/:agentId/previews/:entryId/:index 必须拒绝`,
+    );
+  }
+  for (const p of [
+    '/api/casual/hanako/previews/e1/-1',
+    '/api/casual/hanako/previews/e1/01',
+    '/api/casual/hanako/previews/e1/abc',
+    '/api/casual/hanako/previews/e1/1.0',
+    '/api/casual/hanako/previews/../0',
+    '/api/casual/hanako/previews/e1',
+    '/api/casual/hanako/previews/e1/0/extra',
+  ]) {
+    assert.equal(isAllowedMobileApiRoute('GET', p), false, `GET ${p} 必须拒绝`);
+  }
+
+  // 需要 studio.owner 的内容路由、以及录音/偏好/贴纸导入，一律不放行
+  for (const [m, p] of [
+    ['GET', '/api/casual/hanako/attachments/e1/0/content'],
+    ['HEAD', '/api/casual/hanako/attachments/e1/0/content'],
+    ['POST', '/api/casual/hanako/dictation'],
+    ['POST', '/api/casual/hanako/preference-schedule/suggest'],
+    ['POST', '/api/casual/hanako/stickers/import'],
   ]) {
     assert.equal(isAllowedMobileApiRoute(m, p), false, `${m} ${p} 必须拒绝`);
   }

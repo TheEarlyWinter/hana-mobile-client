@@ -750,12 +750,12 @@ export function createComposer({
   function addFileDocuments(files, trayName = 'chat') {
     const tray = attachTray(trayName);
     const list = Array.from(files || []).filter(Boolean);
-    if (!list.length) return;
+    if (!list.length) return [];
 
     const room = Math.max(0, MAX_FILES - countFiles(trayName));
     if (room <= 0) {
       reportAttach(`一次最多发 ${MAX_FILES} 个文件`, trayName);
-      return;
+      return [];
     }
     const take = list.slice(0, room);
     if (list.length > room) reportAttach(`只取了前 ${room} 个文件，一次最多 ${MAX_FILES} 个`, trayName);
@@ -787,10 +787,11 @@ export function createComposer({
       });
     }
 
-    if (!added.length) return;
+    if (!added.length) return [];
     tray.replace([...(tray.items() || []), ...added]);
     renderAttachBar(trayName);
     syncSendButton();
+    return added;
   }
 
   /**
@@ -869,16 +870,23 @@ export function createComposer({
 
   async function addFiles(files, trayName = 'chat') {
     const list = Array.from(files || []).filter(Boolean);
-    if (!list.length) return;
-    // 文件同步占位（不 await），图片接着走原来的压缩管线（那里的原子预留不能动）
-    addFileDocuments(list.filter((f) => !looksLikeImage(f)), trayName);
-    await addImageFiles(list.filter(looksLikeImage), trayName);
+    if (!list.length) return { requested: 0, accepted: 0, items: [] };
+    // 按「本批真正收下的条目」计数，不按托盘总数差。
+    //
+    // 总数差是两个时刻的全局快照：并发分享（两批同时在跑）或用户同时增删都能把它
+    // 搅乱——别批加进来的会被算到这一批头上，自己加进来又被用户删摸掉的则会被少算。
+    // 两条子管线各自知道自己收下了哪些（文件同步 push、图片处理成功后替换占位），
+    // 把那个身份集合汇总就行。
+    const docs = addFileDocuments(list.filter((f) => !looksLikeImage(f)), trayName) || [];
+    const images = (await addImageFiles(list.filter(looksLikeImage), trayName)) || [];
+    const items = [...docs, ...images];
+    return { requested: list.length, accepted: items.length, items };
   }
 
   async function addImageFiles(files, trayName = 'chat') {
     const tray = attachTray(trayName);
     const list = Array.from(files || []).filter(Boolean);
-    if (!list.length) return;
+    if (!list.length) return [];
 
     // 容量必须原子预留：先把本批要占的槽位同步 push 进托盘，再逐个 await 处理。
     // 以前 room 只在函数开头算一次，两次并发调用会各自按旧数量通过检查，合起来突破
@@ -887,7 +895,7 @@ export function createComposer({
     const room = Math.max(0, MAX_IMAGES - countImages(trayName));
     if (room <= 0) {
       reportAttach(`一次最多发 ${MAX_IMAGES} 张图片`, trayName);
-      return;
+      return [];
     }
     const take = list.slice(0, room);
     if (list.length > room) reportAttach(`只取了前 ${room} 张，一次最多 ${MAX_IMAGES} 张`, trayName);
@@ -904,6 +912,8 @@ export function createComposer({
 
     const button = tray.button();
     if (button) button.classList.add('busy');
+    // 真正变成附件的那些：处理失败会被移除，处理期间被用户拿掉的也不算。
+    const succeeded = [];
     try {
       for (const slot of slots) {
         try {
@@ -914,6 +924,7 @@ export function createComposer({
           const next = items.slice();
           next[idx] = att;
           tray.replace(next);
+          succeeded.push(att);
         } catch (err) {
           tray.replace((tray.items() || []).filter((item) => item !== slot));
           reportAttach(`「${slot.name || '图片'}」加不了：${err.message}`, trayName);
@@ -926,6 +937,7 @@ export function createComposer({
     }
 
     if (trayName === 'chat') renderer.scrollToBottom();
+    return succeeded;
   }
 
   // 同一个图片来源选择面板服务两个入口；点谁就记下这一批图该进哪个托盘。

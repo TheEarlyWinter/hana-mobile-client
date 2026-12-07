@@ -19,7 +19,7 @@
  *   }
  *
  * 本地乐观条目在 Entry 形状上额外带：local:true / pending / failed / confirmed / error / payload。
- * 合并规则：按 sourceEntryId 去重、按 occurredAt 再按 id 排序、服务端条目优先于本地 pending。
+ * 合并规则：按 id（缺失时回退 sourceEntryId）去重、按 occurredAt 再按 id 排序、服务端条目优先于本地 pending。
  */
 
 const POLL_ERROR_THRESHOLD = 3;
@@ -90,7 +90,7 @@ export function createCasualStore({
   let agentId = client.getAgentId() || null;
   let entries = []; // 合并后的对内外条目
   let serverEntries = []; // 服务端条目（服务端返回顺序仅作插入顺序）
-  const serverIndex = new Map(); // sourceEntryId → serverEntries 下标
+  const serverIndex = new Map(); // id（回退 sourceEntryId）→ serverEntries 下标
   const localEntries = new Map(); // clientMessageId → 本地乐观条目
   const sending = new Map(); // clientMessageId → 发送状态
 
@@ -233,7 +233,9 @@ export function createCasualStore({
   /* ---------------- 合并 ---------------- */
 
   /**
-   * 把服务端条目并入列表：按 sourceEntryId 去重，同 key 用新对象覆盖（审批状态等会变）。
+   * 把服务端条目并入列表：按 id（缺失时回退 sourceEntryId）去重，同 key 用新对象覆盖。
+   * 1.6.25 同一条用户消息的文字 / 多附件 / 贴纸共享 sourceEntryId，各自拥有唯一 id
+   * （如 `<id>` / `<id>:attachment:00` / `<id>:attachment:01`），绝不能按 sourceEntryId 合并吞掉。
    * 返回是否真的发生了合并。
    */
   function mergeServerEntries(list) {
@@ -242,10 +244,10 @@ export function createCasualStore({
     for (const entry of list) {
       if (!entry || typeof entry !== 'object') throw new Error('闲聊条目格式不正确');
       const key =
-        typeof entry.sourceEntryId === 'string' && entry.sourceEntryId
-          ? entry.sourceEntryId
-          : typeof entry.id === 'string' && entry.id
-            ? entry.id
+        typeof entry.id === 'string' && entry.id
+          ? entry.id
+          : typeof entry.sourceEntryId === 'string' && entry.sourceEntryId
+            ? entry.sourceEntryId
             : null;
       if (!key) throw new Error('闲聊条目缺少 id / sourceEntryId');
 
@@ -490,6 +492,8 @@ export function createCasualStore({
     if (input.attachments != null) {
       if (!Array.isArray(input.attachments)) throw new Error('send 的 attachments 必须是数组');
       if (input.attachments.length > 0) {
+        // 本地完整收一份（带预览图 / size / kind），真正的网络载荷在 dispatch 里清洗。
+        // 分开的理由：乐观气泡要有图，发出去的字节里只能有服务端白名单认的字段。
         payload.attachments = input.attachments.map((att) => ({ ...att }));
       }
     }
@@ -499,6 +503,21 @@ export function createCasualStore({
     );
     if (!hasContent) throw new Error('发送内容为空：文本、贴纸与附件至少要有一项');
     return payload;
+  }
+
+  /**
+   * 网络载荷里的附件只能有 { fileId, mime, name? }。
+   *
+   * 宿主对 attachments 是严格白名单：多一个 previewUrl / size 就是 400
+   * “Unknown attachment field”。本地留多少字段都行，发出去前必须剥干净。
+   */
+  function cleanAttachments(list) {
+    if (!Array.isArray(list)) return undefined;
+    return list.map((att) => {
+      const out = { fileId: String(att.fileId), mime: String(att.mime) };
+      if (typeof att.name === 'string' && att.name) out.name = att.name;
+      return out;
+    });
   }
 
   /** 乐观条目先给界面一个可渲染的 item；真实内容以服务端回显为准。 */
@@ -513,17 +532,42 @@ export function createCasualStore({
     if (payload.text && payload.text.trim() !== '') {
       return { kind: 'text', text: payload.text };
     }
-    const first = Array.isArray(payload.attachments) ? payload.attachments[0] : null;
-    if (first) {
+    const list = Array.isArray(payload.attachments) ? payload.attachments : [];
+    const first = list[0];
+    if (!first) return { kind: 'text', text: '' };
+
+    // 单张图：直接用本地预览图铺满气泡，上传完之前也能看到自己发了什么。
+    if (list.length === 1) {
+      const isImage = first.kind === 'image' || String(first.mime || '').startsWith('image/');
+      const preview = first.previewUrl || first.url || '';
+      if (isImage && preview) {
+        return {
+          kind: 'image',
+          url: preview,
+          name: first.name || '',
+          mime: first.mime,
+          size: first.size,
+          localPreview: true,
+        };
+      }
       return {
         kind: 'file',
         fileId: first.fileId,
         name: first.name || '附件',
         mime: first.mime,
-        attachments: payload.attachments.map((att) => ({ ...att })),
+        size: first.size,
+        status: first.status,
+        isDirectory: first.isDirectory === true,
       };
     }
-    return { kind: 'text', text: '' };
+
+    // 多附件：先给一个合并气泡（列表由服务端回显拆开成多条）。
+    return {
+      kind: 'file',
+      name: `${list.length} 个附件`,
+      mime: '',
+      attachments: list.map((att) => ({ ...att })),
+    };
   }
 
   function createLocalEntry(payload, clientMessageId) {
@@ -602,7 +646,11 @@ export function createCasualStore({
     const agentAtSend = agentId;
     const epochAtSend = contextEpoch;
     try {
-      const result = await client.send({ ...payload, clientMessageId });
+      const result = await client.send({
+        ...payload,
+        attachments: cleanAttachments(payload.attachments),
+        clientMessageId,
+      });
       if (epochAtSend !== contextEpoch || agentAtSend !== agentId) {
         return {
           ok: false,
@@ -612,7 +660,8 @@ export function createCasualStore({
         };
       }
 
-      if (result && result.reset === true) applyReset();
+      const isReset = Boolean(result && result.reset === true);
+      if (isReset) applyReset();
       if (result && Array.isArray(result.entries)) mergeServerEntries(result.entries);
 
       sending.delete(clientMessageId);
@@ -630,10 +679,16 @@ export function createCasualStore({
       }
       rebuild();
       emit();
+      // 1.6.25-beta /reset 回执只给 { reset: true }，若 WS 先到会被 applyReset 清掉；
+      // 此时顺手异步拉一页把「会话已重置」同步回来，不留空白屏。
+      if (isReset && (!result.entries || result.entries.length === 0) && opened) {
+        void refresh();
+      }
       return {
         ok: true,
         clientMessageId,
         entryId: result && result.entryId ? result.entryId : null,
+        ...(result && result.reset === true ? { reset: true } : {}),
       };
     } catch (cause) {
       if (epochAtSend !== contextEpoch || agentAtSend !== agentId) {

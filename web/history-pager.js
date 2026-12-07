@@ -323,9 +323,9 @@ export function createHistoryPager({
    * 'open' 是整页替换、保护最严，把缺省当 'open' 不会让旧调用方的语义变宽。
    * 返回值按真值判断，和改动前的 `!canLoad()` 完全一致。
    */
-  function allowsLoad(kind) {
+  function allowsLoad(kind, forced = false) {
     // 一次性放行只覆盖整页路径：『加载更早』照旧只看调用方给的口径。
-    if (forcedOpen && kind !== KIND_OLDER) return true;
+    if (forced && kind !== KIND_OLDER) return true;
     return Boolean(canLoad(kind === KIND_OLDER ? KIND_OLDER : KIND_OPEN));
   }
 
@@ -334,6 +334,19 @@ export function createHistoryPager({
     return prepend ? KIND_OLDER : KIND_OPEN;
   }
 
+  /**
+   * 一次 open 派生请求的上下文。
+   *
+   * 为什么不放模块级变量：open 可以在上一次还没结束时再来一次（后台对账、切会话、
+   * 前台 recon），两个请求各自的 bypassBusy / extra 如果共享，先结束的那个 finally
+   * 会把后开始的那个的标记清掉——后者在退避重试时复核 allowsLoad 就突然不再放行，
+   * 或者拿到别人的 query。所属权必须跟着请求走。
+   * @typedef {{ forced: boolean, extra: Record<string, any>|null }} RequestContext
+   */
+  /** 普通请求（加载更早、没要放行与额外参数的 open）：不借用任何一次性标记。 */
+  /** @type {RequestContext} */
+  const NO_CONTEXT = Object.freeze({ forced: false, extra: null });
+
   let epoch = 0;
   let disposed = false;
   let identity = null;
@@ -341,16 +354,6 @@ export function createHistoryPager({
   let hasMore = false;
   let loading = false;
   let error = null;
-  /**
-   * 一次性 busy 放行（open 的 bypassBusy）。
-   *
-   * 只放开整页 'open'，且只对「这一次 open 派生出来的请求」有效：open 返回的 Promise
-   * 一结束就收回。所以它既不能粘到下一次 open（每次 open 都会重设），也不能在
-   * 退避重试期间被别的路径借用（'older' 显式排除）。
-   */
-  let forcedOpen = false;
-  /** 只给下一次 open 用的额外 query；每段请求结束时清空。 */
-  let oneShotExtra = null;
   // 最近一次请求的来源。reset/dispose 不归零：契约要求「无请求时沿用最近一次」，
   // 而且视图只在 error 非空时才读 phase。
   /** @type {'initial'|'older'} */
@@ -366,15 +369,16 @@ export function createHistoryPager({
     onState({ loading, hasMore, error, phase });
   }
 
-  function buildUrl(before) {
+  function buildUrl(before, extra = null) {
     const query = new URLSearchParams();
     if (identity.sessionId) query.set('sessionId', identity.sessionId);
     if (identity.path) query.set('path', identity.path);
     if (before != null) query.set('before', String(before));
     query.set('limit', String(limit));
-    // 一次性旁路：只给这一次 open 用，绝不粘到翻历史或下一次打开上。
-    if (before == null && oneShotExtra && typeof oneShotExtra === 'object') {
-      for (const [name, value] of Object.entries(oneShotExtra)) {
+    // 一次性旁路：只给这一次 open 用。参数从请求自带的上下文来，不读模块级变量——
+    // 否则两次并发 open 会互相拿到对方的 query。
+    if (before == null && extra && typeof extra === 'object') {
+      for (const [name, value] of Object.entries(extra)) {
         if (value === undefined || value === null) continue;
         query.set(name, String(value));
       }
@@ -405,7 +409,7 @@ export function createHistoryPager({
    * probe=true 是「探测」：只产出 entries 交给 onPage，不读写游标、去重集与 error——
    * pager 保存的状态仍然描述屏上已有的那几页，不能被这一页重置。
    */
-  function commit(myEpoch, raw, prepend, probe = false) {
+  function commit(myEpoch, raw, prepend, probe = false, forced = false) {
     if (!isCurrent(myEpoch)) return false;
 
     let parsed;
@@ -416,8 +420,9 @@ export function createHistoryPager({
     }
 
     // 响应已回来，但用户可能刚进入生成态：整页丢弃，不 render、不推进游标。
-    // 复核必须沿用本页的类型（更早页用 'older'），否则生成中 prepend 会被自己拦掉。
-    if (!allowsLoad(kindOf(prepend))) return busyStop(myEpoch);
+    // 复核必须沿用本页的类型（更早页用 'older'）与本次请求自己的放行标记，
+    // 否则生成中 prepend 会被自己拦掉，或者借用别人 open 的 bypassBusy。
+    if (!allowsLoad(kindOf(prepend), forced)) return busyStop(myEpoch);
 
     const entries = [];
     const messages = parsed.messages;
@@ -553,10 +558,10 @@ export function createHistoryPager({
   }
 
   /** 发一次请求；api 同步抛错也折成 { error }，调用方统一判断要不要重试。 */
-  function requestOnce(before) {
+  function requestOnce(before, extra = null) {
     let pending;
     try {
-      pending = api(buildUrl(before));
+      pending = api(buildUrl(before, extra));
     } catch (err) {
       return Promise.resolve({ raw: undefined, error: err });
     }
@@ -573,17 +578,17 @@ export function createHistoryPager({
    * 每次请求前、退避等待后都重新核对 epoch：切走/重置就立刻放弃，旧会话的结果
    * 不能落进新会话。重试用尽才把最后一次的原始错误交给 onState（不包装、不改码）。
    */
-  async function request(myEpoch, before, prepend, probe = false) {
+  async function request(myEpoch, before, prepend, probe = false, ctx = NO_CONTEXT) {
     for (let attempt = 0; ; attempt += 1) {
       if (!isCurrent(myEpoch)) return false;
       // 每次真正发 GET 之前都重新核对一次（首试 + 每次退避之后）：退避的几百毫秒里
       // 用户可能刚好开始生成，这时不能再打宿主的消息接口。复核带上本次请求的类型
-      // （open 走 'open'、加载更早走 'older'），退避期间的类型不会被换成另一条路径。
-      if (!allowsLoad(kindOf(prepend))) return busyStop(myEpoch);
+      // （open 走 'open'、加载更早走 'older'）与它自己的放行标记。
+      if (!allowsLoad(kindOf(prepend), ctx.forced)) return busyStop(myEpoch);
 
-      const result = await requestOnce(before);
+      const result = await requestOnce(before, ctx.extra);
       if (!isCurrent(myEpoch)) return false;
-      if (!result.error) return commit(myEpoch, result.raw, prepend, probe);
+      if (!result.error) return commit(myEpoch, result.raw, prepend, probe, ctx.forced);
 
       if (!isRetryableError(result.error) || attempt >= retryPlan.attempts) {
         return fail(myEpoch, result.error);
@@ -613,14 +618,14 @@ export function createHistoryPager({
     // 直接按普通 open 走（该清就清），不让两个语义混在半途。
     const probing = Boolean(probe) && Boolean(identity) && sameTarget;
 
-    // 一次性放行要在所有 busy 早退之前就位；无论这次 open 成功、失败还是被后续复核拦下，
-    // 都由下面返回的 Promise 统一收回，绝不留给下一次 open 或其它路径。
-    forcedOpen = Boolean(bypassBusy);
+    // 一次性放行要在所有 busy 早退之前就位：无论这次 open 成功、失败还是被后续复核拦下，
+    // 都只作用于它自己派生出来的请求，绝不留给下一次 open 或其它路径。
+    const forcedThisOpen = Boolean(bypassBusy);
 
     // 生成中后台补拉被 busy 拦下时，不能顺手把已加载页的游标清掉：
     // 目标没变就只是「这次不重载」，已翻过的页要能继续往前翻；
     // 目标变了才必须清干净（旧页属于别的会话，迟到的响应一律作废）。
-    if (sameTarget && !allowsLoad(KIND_OPEN)) {
+    if (sameTarget && !allowsLoad(KIND_OPEN, forcedThisOpen)) {
       error = busyError();
       emitState();
       return Promise.resolve(false);
@@ -641,7 +646,7 @@ export function createHistoryPager({
     if (!probing) error = null;
 
     // open 是整页替换：仍按 'open' 问调用方（生成中默认不放行，避免顶掉实时轮）。
-    if (!allowsLoad(KIND_OPEN)) {
+    if (!allowsLoad(KIND_OPEN, forcedThisOpen)) {
       error = busyError();
       emitState();
       return Promise.resolve(false);
@@ -651,16 +656,12 @@ export function createHistoryPager({
     emitState();
     // 这一次 open 的额外参数：bypassBusy（前台对账）、fresh（活跃或后台同步补拉）或
     // 调用方声明的脏标记，三者都会让网关绕过尾部快照，去上游拿真数据。
+    // 参数跟着本次请求走，不再写回模块级变量。
     const callerExtra = typeof extraQuery === 'function' ? extraQuery() : null;
-    oneShotExtra = (bypassBusy || fresh)
+    const extraThisOpen = (bypassBusy || fresh)
       ? { ...(callerExtra && typeof callerExtra === 'object' ? callerExtra : {}), _nc: String(Date.now()) }
       : callerExtra;
-    const pending = request(myEpoch, null, false, probing);
-    // finally 同时也覆盖「同步抛错后折成失败」与退避重试：一次 open 只放行一次。
-    return pending.finally(() => {
-      forcedOpen = false;
-      oneShotExtra = null;
-    });
+    return request(myEpoch, null, false, probing, { forced: forcedThisOpen, extra: extraThisOpen });
   }
 
   function loadOlder() {
@@ -691,7 +692,6 @@ export function createHistoryPager({
   function reset() {
     if (disposed) return;
     epoch += 1;
-    forcedOpen = false;
     identity = null;
     seen.clear();
     seenBlocks.clear();
@@ -706,7 +706,6 @@ export function createHistoryPager({
     if (disposed) return;
     disposed = true;
     epoch += 1;
-    forcedOpen = false;
     identity = null;
     seen.clear();
     seenBlocks.clear();

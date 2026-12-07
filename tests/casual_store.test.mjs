@@ -1392,5 +1392,207 @@ await t('client 没有 saveCallCard（旧 mock / 旧版本）时返回可读错�
   assert.match(String(result.error?.message || result.error), /不支持/);
 });
 
+
+/* ---- 附件发送：乐观态与网络载荷（1.6.25 闲聊附件） ---- */
+
+await t('纯图片附件：乐观气泡用本地预览图，网络载荷只留 fileId/mime/name', async () => {
+  const client = createFakeClient();
+  const clock = createClock();
+  const { store } = createStore(client, clock);
+
+  let duringSend = null;
+  client.onSend = async () => {
+    duringSend = store.getState();
+    return { entryId: 'srv-img', entries: [], reset: false };
+  };
+
+  const result = await store.send({
+    attachments: [{
+      fileId: 'f-img',
+      mime: 'image/png',
+      name: 'a.png',
+      size: 2048,
+      previewUrl: 'blob:local-preview',
+      url: '/api/casual/agent-1/entries/e1/attachments/0/content',
+      kind: 'image',
+    }],
+  });
+  assert.equal(result.ok, true);
+
+  assert.equal(client.sendCalls.length, 1);
+  assert.deepEqual(
+    client.sendCalls[0].attachments,
+    [{ fileId: 'f-img', mime: 'image/png', name: 'a.png' }],
+    '多带 previewUrl/url/size/kind 任何一个，宿主都会 400',
+  );
+
+  assert.ok(duringSend, '发送途中要看一眼本地状态');
+  const optimistic = duringSend.entries[0];
+  assert.equal(optimistic.item.kind, 'image', '单张图按图显示，不是文件条');
+  assert.equal(optimistic.item.url, 'blob:local-preview');
+  assert.equal(optimistic.pending, true);
+});
+
+await t('纯文件附件：乐观条目带名字、大小与状态', async () => {
+  const client = createFakeClient();
+  const clock = createClock();
+  const { store } = createStore(client, clock);
+
+  let optimistic = null;
+  client.onSend = async () => {
+    optimistic = store.getState().entries[0];
+    return { entryId: 'srv-doc', entries: [], reset: false };
+  };
+
+  await store.send({
+    attachments: [{ fileId: 'f-doc', mime: 'application/pdf', name: '方案.pdf', size: 10240, kind: 'file' }],
+  });
+
+  assert.equal(optimistic.item.kind, 'file');
+  assert.equal(optimistic.item.name, '方案.pdf');
+  assert.equal(optimistic.item.size, 10240);
+  assert.deepEqual(client.sendCalls[0].attachments, [
+    { fileId: 'f-doc', mime: 'application/pdf', name: '方案.pdf' },
+  ]);
+});
+
+await t('文字 + 多附件：文字照发，附件逐个剥干净', async () => {
+  const client = createFakeClient();
+  const clock = createClock();
+  const { store } = createStore(client, clock);
+  await store.send({
+    text: '看这个',
+    attachments: [
+      { fileId: 'f1', mime: 'image/png', name: '1.png', previewUrl: 'blob:1', size: 10, kind: 'image' },
+      { fileId: 'f2', mime: 'text/markdown', name: 'n.md', size: 20, kind: 'file' },
+    ],
+  });
+  assert.equal(client.sendCalls[0].text, '看这个');
+  assert.deepEqual(client.sendCalls[0].attachments, [
+    { fileId: 'f1', mime: 'image/png', name: '1.png' },
+    { fileId: 'f2', mime: 'text/markdown', name: 'n.md' },
+  ]);
+});
+
+await t('附件发送失败后重试：复用同一批 fileId，不重新上传', async () => {
+  const client = createFakeClient();
+  const clock = createClock();
+  const { store } = createStore(client, clock);
+
+  client.onSend = async () => { throw new Error('上传后的发送失败'); };
+  const first = await store.send({
+    attachments: [{ fileId: 'f-r', mime: 'image/png', name: 'r.png', previewUrl: 'blob:r', size: 5, kind: 'image' }],
+  });
+  assert.equal(first.ok, false);
+
+  const failedEntry = store.getState().entries.find((e) => e.failed);
+  assert.ok(failedEntry, '失败条目要能被看见');
+
+  client.onSend = async () => ({
+    entryId: 'srv-r',
+    entries: [serverEntry({
+      id: 'srv-r',
+      sourceEntryId: 'src-r',
+      actor: 'user',
+      item: { kind: 'image', url: '/api/casual/agent-1/entries/srv-r/attachments/0/content' },
+    })],
+    reset: false,
+  });
+
+  const second = await store.retry(failedEntry.id);
+  assert.equal(second.ok, true);
+  assert.equal(client.sendCalls.length, 2);
+  assert.equal(client.sendCalls[1].clientMessageId, client.sendCalls[0].clientMessageId);
+  assert.deepEqual(client.sendCalls[1].attachments, [{ fileId: 'f-r', mime: 'image/png', name: 'r.png' }]);
+});
+
+await t('同 sourceEntryId 展开出的文字与多附件 DTO 各自保留，不互相覆盖', async () => {
+  const client = createFakeClient();
+  const clock = createClock();
+  const ts = '2026-12-06T11:07:33.000Z';
+  const sharedSource = 'ent_multi_1';
+  client.page.entries = [
+    serverEntry({
+      id: sharedSource,
+      sourceEntryId: sharedSource,
+      actor: 'user',
+      occurredAt: ts,
+      item: { kind: 'text', text: '带图带文件' },
+    }),
+    serverEntry({
+      id: `${sharedSource}:attachment:00`,
+      sourceEntryId: sharedSource,
+      actor: 'user',
+      occurredAt: ts,
+      item: { kind: 'image', name: '1000011419.jpg', mime: 'image/png', url: '/api/resources/res_img/content' },
+    }),
+    serverEntry({
+      id: `${sharedSource}:attachment:01`,
+      sourceEntryId: sharedSource,
+      actor: 'user',
+      occurredAt: ts,
+      item: { kind: 'file', name: 'hana_qa_bin_1625.tar', mime: 'application/x-tar', url: '/api/resources/res_tar/content' },
+    }),
+  ];
+  const { store } = createStore(client, clock);
+  await store.open();
+
+  const list = store.getState().entries;
+  assert.equal(list.length, 3, '文字 + 图片 + 文件三条 DTO 必须全部保留');
+  assert.deepEqual(list.map((e) => e.id), [
+    sharedSource,
+    `${sharedSource}:attachment:00`,
+    `${sharedSource}:attachment:01`,
+  ]);
+  assert.deepEqual(list.map((e) => e.item.kind), ['text', 'image', 'file']);
+
+  // 同 id 的后续 WS 推送仍原地更新，不新增第四条
+  store.applyEvent({
+    type: 'casual_entry',
+    agentId: 'agent-1',
+    entry: serverEntry({
+      id: `${sharedSource}:attachment:00`,
+      sourceEntryId: sharedSource,
+      actor: 'user',
+      occurredAt: ts,
+      item: { kind: 'image', name: '1000011419.jpg', mime: 'image/png', url: '/api/resources/res_img_v2/content' },
+    }),
+  });
+  const after = store.getState().entries;
+  assert.equal(after.length, 3);
+  assert.equal(after[1].item.url, '/api/resources/res_img_v2/content');
+  store.close();
+});
+
+await t('1.6.25 /reset 精简回执 { reset: true, entries: [] }：不标红失败，清空发送队列并异步拉新页', async () => {
+  const clock = createClock();
+  const resetRow = serverEntry({
+    id: 'sys-reset-1',
+    sourceEntryId: 'sys-reset-1',
+    actor: 'system',
+    occurredAt: '2026-12-06T11:21:46.000Z',
+    item: { kind: 'reset' },
+  });
+  const client = createFakeClient({ summary: summary1, page: page1 });
+  const { store } = createStore(client, clock);
+  await store.open();
+
+  client.onSend = async () => ({ entryId: '', entries: [], reset: true });
+  client.page = { entries: [resetRow], hasMore: false, typing: false };
+  const pageCallsBefore = client.pageCalls.length;
+
+  const result = await store.send('/reset');
+  assert.equal(result.ok, true);
+  assert.equal(result.reset, true);
+  assert.equal(store.getState().sending.size, 0, '不能残留失败的 /reset 乐观条目');
+  // 等触发的 refresh 微任务跑完
+  await Promise.resolve();
+  await Promise.resolve();
+  assert.ok(client.pageCalls.length > pageCallsBefore, '精简 reset 回执应触发 refresh 补回分隔条');
+  assert.equal(store.getState().entries.some((e) => e.id === 'sys-reset-1' && e.item.kind === 'reset'), true);
+  assert.equal(store.getState().entries.some((e) => e.failed), false, '界面上不能出现红感叹号');
+  store.close();
+});
+
 console.log(bad === 0 ? '\nALL PASS' : `\n${bad} FAILED`);
 process.exit(bad === 0 ? 0 : 1);

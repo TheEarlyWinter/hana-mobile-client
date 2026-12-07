@@ -529,6 +529,8 @@ export function createSessionExportWiring(options) {
       }
 
       if (activeMode === 'markdown') {
+        // fetched 里已经带着 truncated / truncatedReason，整份传给格式化：
+        // 少导了内容就得在文件里写清楚「少在哪一步」。
         currentMarkdown = exportMod.formatSessionMarkdown(fetched);
         renderMarkdownPreview(exportMod);
         return true;

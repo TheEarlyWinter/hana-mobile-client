@@ -97,6 +97,10 @@ export function normalizeSessionsForNamespace(raw, namespace) {
  * @param {(list: object[], namespace: string) => void} [options.onLoaded] 获胜请求成功
  * @param {(error: Error, namespace: string) => void} [options.onError] 当前请求失败/响应非法
  * @param {(namespace: string) => void} [options.onNamespaceChange] 筛选发生改变
+ * @param {(() => number)|null} [options.beginLoad] 可选：请求发出前采集一个刷新刻度
+ *   （写操作与列表刷新共用同一支单调时钟，用来判断「这条 GET 发起时乐观覆写落地了没有」）
+ * @param {((list: object[], meta: { loadMark: number, namespace: string }) => object[])|null} [options.reconcileList]
+ *   可选：把服务端列表与在途乐观覆写合并后再交给 onLoaded
  * @returns {{ load: (namespace?: string) => Promise<object[]|undefined>, getNamespace: () => string, reset: () => void, dispose: () => void }}
  */
 export function createSessionListController({
@@ -106,6 +110,8 @@ export function createSessionListController({
   onLoaded = () => {},
   onError = () => {},
   onNamespaceChange = () => {},
+  beginLoad = null,
+  reconcileList = null,
 } = {}) {
   if (typeof api !== 'function') {
     throw new TypeError('createSessionListController requires { api }');
@@ -139,6 +145,10 @@ export function createSessionListController({
     // onLoading 内可能 dispose 或触发下一次 load：此次请求已过期，不再发出。
     if (disposed || seq !== requestSeq) return Promise.resolve();
 
+    // 刻度必须在请求发出前采集：写操作落地时会推进同一个计数器，
+    // 这样「这条 GET 是写操作落地之前还是之后发起的」才有确定答案。
+    const loadMark = typeof beginLoad === 'function' ? beginLoad() : 0;
+
     let pending;
     try {
       pending = api(`/api/sessions?namespace=${target}`);
@@ -157,8 +167,13 @@ export function createSessionListController({
           onError(error, target);
           return undefined;
         }
-        onLoaded(list, target);
-        return list;
+        // 规范化之后、交给宿主之前合并乐观覆写：弱网下写操作比这次 GET 回得更晚时，
+        // 服务端还在返回旧值，直接落地会让抽屉里的新色标/新置顶「回跳」。
+        const reconciled = typeof reconcileList === 'function'
+          ? reconcileList(list, { loadMark, namespace: target })
+          : list;
+        onLoaded(reconciled, target);
+        return reconciled;
       },
       (error) => {
         if (!isLatest(seq)) return undefined;

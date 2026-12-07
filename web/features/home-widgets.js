@@ -8,6 +8,7 @@
 
 import { createRecentSessions } from '../recent-sessions.js';
 import { resolveCompanionMeta } from '../home-companion-meta.js';
+import { colorTagOf } from '../session-actions.js';
 
 function clearChildren(node) {
   if (!node) return;
@@ -169,6 +170,17 @@ export function createHomeWidgetsFeature({
 
       const meta = doc.createElement('div');
       meta.className = 'home-recent-meta';
+
+      // 会话色标（1.6.30-beta）：7px 圆点摆在命名空间标签左侧，只用 --tag-*-bg 上色，
+      // 首页继续清爽；没有色标的卡片一点都不变。
+      const tag = colorTagOf(item.session);
+      if (tag) {
+        const dot = doc.createElement('span');
+        dot.className = 'home-recent-tag';
+        dot.setAttribute('data-color-tag', tag);
+        dot.setAttribute('aria-hidden', 'true');
+        meta.appendChild(dot);
+      }
 
       const ns = doc.createElement('span');
       ns.className = item.namespace === 'home' ? 'home-recent-ns is-home' : 'home-recent-ns';

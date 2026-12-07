@@ -334,6 +334,26 @@ export function createLocalAuth({
 
   /** @type {Map<string, { username: string, role: 'owner'|'member', createdAt: number, expiresAt: number }>} */
   const sessions = new Map();
+  /**
+   * 会话被撤销时的订阅者（已建立的 WS 靠它收尾）。
+   *
+   * 只传 tokenHash：它是会话令牌的 sha256 十六进制摘要，不可逆；原始 Cookie 值不进
+   * 这个通道，也不会进日志。登记和撤销都以它为主键。
+   * @type {Set<(tokenHash: string) => void>}
+   */
+  const sessionRevokers = new Set();
+
+  function notifySessionRevoked(tokenHash) {
+    if (!tokenHash) return;
+    // 先拷一份：订阅者在回调里退订是合法的，遍历中的 Set 变动会跳过元素。
+    for (const fn of [...sessionRevokers]) {
+      try {
+        fn(tokenHash);
+      } catch {
+        // 某个订阅者炸了不能拦住登出 / 过期清理本身
+      }
+    }
+  }
   /** @type {Map<string, { count: number, resetAt: number }>} */
   const failureBuckets = new Map();
 
@@ -362,11 +382,15 @@ export function createLocalAuth({
     }
   }
 
+  /** 会话过期扫描器：startExpirySweeper 起的定时器句柄。 */
+  let sweeperStop = null;
+
   function pruneExpiredSessions(at = now()) {
     let changed = false;
     for (const [tokenHash, entry] of sessions) {
       if (!(entry.expiresAt > at) || !findUser(entry.username)) {
         sessions.delete(tokenHash);
+        notifySessionRevoked(tokenHash);
         changed = true;
       }
     }
@@ -374,6 +398,7 @@ export function createLocalAuth({
       const oldest = sessions.keys().next();
       if (oldest.done) break;
       sessions.delete(oldest.value);
+      notifySessionRevoked(oldest.value);
       changed = true;
     }
     if (changed) persistSessions();
@@ -444,6 +469,7 @@ export function createLocalAuth({
       const next = nextUsers.get(lower);
       if (!next || !prev || next.hash !== prev.hash || next.role !== prev.role) {
         sessions.delete(tokenHash);
+        notifySessionRevoked(tokenHash);
         evicted = true;
       }
     }
@@ -543,7 +569,7 @@ export function createLocalAuth({
    * 校验当前 HTTP/WS 请求是否持有合法的网关会话 Cookie。
    *
    * @param {{ headers?: Record<string, any> }} req
-   * @returns {{ ok: boolean, status?: number, reason?: string, principal?: object, session?: object }}
+   * @returns {{ ok: boolean, status?: number, reason?: string, principal?: object, session?: object, sessionKey?: string }}
    */
   function authenticateRequest(req) {
     maybeReloadAuthConfig();
@@ -559,6 +585,7 @@ export function createLocalAuth({
     if (!entry || !(entry.expiresAt > at)) {
       if (entry) {
         sessions.delete(tokenHash);
+        notifySessionRevoked(tokenHash);
         persistSessions();
       }
       return { ok: false, status: 401, reason: 'unauthenticated' };
@@ -567,6 +594,7 @@ export function createLocalAuth({
     const user = findUser(entry.username);
     if (!user) {
       sessions.delete(tokenHash);
+      notifySessionRevoked(tokenHash);
       persistSessions();
       return { ok: false, status: 401, reason: 'unauthenticated' };
     }
@@ -574,6 +602,8 @@ export function createLocalAuth({
     return {
       ok: true,
       principal: buildPrincipal(entry),
+      // 稳定内部会话标识（不是 Cookie 原文）：WS 登记与销撤销靠它对应
+      sessionKey: tokenHash,
       session: {
         username: entry.username,
         role: entry.role,
@@ -708,6 +738,7 @@ export function createLocalAuth({
       if (token) {
         const tokenHash = sha256Hex(token);
         if (sessions.delete(tokenHash)) {
+          notifySessionRevoked(tokenHash);
           persistSessions();
         }
       }
@@ -731,8 +762,64 @@ export function createLocalAuth({
     sendJson(res, 404, { error: 'not_found' });
   }
 
+  /**
+   * 定期扫描过期会话并主动回收。
+   *
+   * 为什么必须要它：pruneExpiredSessions 原先只在 authenticateRequest 里调用。用户关掉
+   * 页面、手机锁屏之后就没有新请求了，于是过期的会话一直留在表里；更要紧的是已建立的
+   * WebSocket 不会重新鉴权，它会一直活到客户端自己断开——过期只对「新请求」生效，
+   * 对「已经握过手的连接」完全没作用。
+   *
+   * 间隔取 min(max(30s, TTL/10), 10min)：默认 30 天 TTL 下是 10 分钟；上限是为了不让
+   * 一个超长 TTL 把扫描拖到几乎不跑。
+   *
+   * @param {{ intervalMs?: number }} [options]
+   * @returns {() => void} 停止函数；重复调用无害
+   */
+  function startExpirySweeper({ intervalMs = 0 } = {}) {
+    if (typeof sweeperStop === 'function') return sweeperStop;
+    const every = Number.isFinite(intervalMs) && intervalMs > 0
+      ? intervalMs
+      : Math.min(Math.max(30_000, Math.floor(sessionTtlMs / 10)), 10 * 60_000);
+    const timer = setInterval(() => {
+      try {
+        pruneExpiredSessions(now());
+      } catch {
+        // 扫描本身不该把进程带下去；下一拍再试
+      }
+    }, every);
+    if (timer && typeof timer.unref === 'function') timer.unref();
+    const stop = () => {
+      clearInterval(timer);
+      sweeperStop = null;
+    };
+    sweeperStop = stop;
+    return stop;
+  }
+
   return {
     authenticateRequest,
     handleRequest,
+    /**
+     * 订阅「会话被撤销」：登出、过期、密码/角色变更、条目淘汰都会触发。
+     *
+     * 回调参数是不可逆的 tokenHash，与 authenticateRequest 返回的 sessionKey 同源。
+     * 返回退订函数；重复退订无害。
+     *
+     * @param {(sessionKey: string) => void} fn
+     * @returns {() => void}
+     */
+    onSessionRevoked(fn) {
+      if (typeof fn !== 'function') return () => {};
+      sessionRevokers.add(fn);
+      return () => {
+        sessionRevokers.delete(fn);
+      };
+    },
+    /**
+     * 启动/停止过期会话的主动回收。不调也不会错（行为同改动前），
+     * 但那样自然过期就只能靠下一个请求或下一次登录来发现。
+     */
+    startExpirySweeper,
   };
 }

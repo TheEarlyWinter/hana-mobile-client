@@ -147,23 +147,30 @@ export function createTurnState({
     if (!event || typeof event !== 'object') return false;
     // 只认真正的布尔：'true' / 1 这类字段当成「没说」，不推断。
     const streaming = event.streaming === true ? true : event.streaming === false ? false : null;
-    const phase = classifyTurnSignal(event.type, streaming);
-    if (!phase) return false;
     const keys = keysOf(event);
     if (!keys.length) return false;
 
+    const phase = classifyTurnSignal(event.type, streaming);
+
     const at = now();
     sweep(at);
+
+    // 先记「这个会话还活着」：**任何**帧都算证据，包括下面认不出阶段的那种。
+    // 分段结束后的静默兜底要看它：一次跑三分钟的工具调用期间没有可识别帧，
+    // 只按 segmentEndedAt 算静默的话 60 秒后就会被当成整轮完成，壳提前发完成通知。
+    const existing = latest(keys);
+    if (existing) existing.lastFrameAt = at;
+    if (!phase) return false;
+
     const signal = STREAMING_FLAG_EVENTS.has(event.type)
       ? `${event.type}:${streaming}`
       : String(event.type);
 
     // 分段结束不新建记录：没见过「在跑」的话它什么也没说明。
     // 它也不把 busy 打成 false，只留一个「疑似结束」的时间戳，让 read() 在静默窗口后自己判。
-    const existing = latest(keys);
     if (phase === 'segment-end' && !existing) return false;
 
-    const entry = existing || { busy: false, updatedAt: at, signal, segmentEndedAt: 0, revision: 0 };
+    const entry = existing || { busy: false, updatedAt: at, signal, segmentEndedAt: 0, lastFrameAt: at, revision: 0 };
     if (phase !== 'segment-end') entry.busy = phase === 'busy';
     entry.updatedAt = at;
     entry.signal = signal;
@@ -182,19 +189,34 @@ export function createTurnState({
    * @param {string} key 会话 id 或会话路径
    * @param {string} [path] 同一个会话的另一个坐标：真机 status 帧常常只带 sessionPath，
    *   而页面手上是 sessionId（或反过来）。两个都给，命中哪个算哪个。
-   * @returns {{busy: boolean, updatedAt?: number, signal?: string}}
+   * @returns {{busy: boolean, explicit: boolean, updatedAt?: number, signal?: string}}
+   *   `explicit` 表示这个「不忙」是**收到了整轮终态帧**得出的。分段之后一直没新帧
+   *   的静默只是「推断空闲」，不能当成整轮完成——长工具调用跑三分钟就是那个形状。
    */
   function read(key, path) {
     const clean = cleanKey(key);
     const alt = cleanKey(path);
-    if (!clean && !alt) return { busy: false };
+    if (!clean && !alt) return { busy: false, explicit: false };
     sweep(now());
     // 两条坐标尚未在同一帧出现时也能并存，不能让旧 ID 遮住较新的路径状态。
     const entry = latest(alt ? [clean, 'path:' + clean, 'path:' + alt] : [clean, 'path:' + clean]);
-    if (!entry) return { busy: false };
+    if (!entry) return { busy: false, explicit: false };
     const at = now();
-    const settled = entry.segmentEndedAt > 0 && at - entry.segmentEndedAt >= segmentSettleMs;
-    return { busy: entry.busy && !settled, updatedAt: entry.updatedAt, signal: entry.signal };
+    // 静默要从「最后一次任何帧」算，不是从「最后一段结束」算：
+    // 分段之间的几十秒静默里可能有 block_update / agent_activity 这类帧，
+    // 也可能完全没有（工具调用在跑）。只拿 segmentEndedAt 算窗口，会把
+    // 「还在跑但暂时没话说」和「真的跑完了」混成一件事。
+    const quietSince = Math.max(entry.segmentEndedAt, entry.lastFrameAt || 0);
+    const inferredIdle = entry.segmentEndedAt > 0 && at - quietSince >= segmentSettleMs;
+    // 明确终态 = 最后一条把它置成不忙的信号是「整轮结束」类帧（此时 segmentEndedAt 已被清 0）。
+    // 推断空闲不是明确终态：它只说「这段时间没动静」，没说这一轮完了。
+    const explicit = !entry.busy && entry.segmentEndedAt === 0;
+    return {
+      busy: entry.busy && !inferredIdle,
+      explicit,
+      updatedAt: entry.updatedAt,
+      signal: entry.signal,
+    };
   }
 
   /** 查询串里的 `session` 与 `path`。解不出来当没给（不把异常抛进请求主流程）。 */

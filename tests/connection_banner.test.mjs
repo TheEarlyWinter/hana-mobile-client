@@ -16,6 +16,7 @@
  */
 
 import assert from 'node:assert/strict';
+import fs from 'node:fs';
 import { createHarness } from './support/app_harness.mjs';
 import { createConnectionBanner } from '../web/connection-banner.js';
 
@@ -289,6 +290,15 @@ test('文案可覆盖（labels），默认仍是父代理定的两句', () => {
   assert.equal(custom.bar.textContent, '网络断了');
   custom.banner.update('connected');
   assert.equal(custom.bar.textContent, '回来了');
+});
+
+test('样式定位避让顶栏高度（--head-h + --safe-top），不拦腰遮住闲聊/聊天标题', () => {
+  const css = fs.readFileSync(new URL('../web/connection-banner.css', import.meta.url), 'utf8');
+  const ruleMatch = css.match(/\.connection-banner\s*\{([^}]+)\}/);
+  assert.ok(ruleMatch, '找不到 .connection-banner 主规则');
+  const body = ruleMatch[1];
+  assert.match(body, /top:\s*calc\([^;]*--head-h[^;]*--safe-top[^;]*\)/, 'top 必须避开 --head-h 与 --safe-top');
+  assert.doesNotMatch(body, /top:\s*0\s*;/, '不能再贴 top: 0 拦腰盖住顶栏');
 });
 
 console.log(failed === 0 ? '\nALL PASS' : `\n${failed} FAILED`);

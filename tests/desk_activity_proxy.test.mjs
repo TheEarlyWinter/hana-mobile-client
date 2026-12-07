@@ -2,6 +2,7 @@
 
 import assert from 'node:assert/strict';
 import http from 'node:http';
+import zlib from 'node:zlib';
 import fsp from 'node:fs/promises';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -94,6 +95,12 @@ const upstream = http.createServer((req, res) => {
   if (upstreamMode === 'not_found_path') {
     res.writeHead(404, { 'content-type': 'application/json' });
     res.end(JSON.stringify({ error: 'C:\\secret\\path\\missing' }));
+    return;
+  }
+  if (upstreamMode === 'gzip_body') {
+    // 模拟上游（或中间代理/CDN）不理会 identity，仍然回压缩体。
+    res.writeHead(200, { 'content-type': 'application/json', 'content-encoding': 'gzip' });
+    res.end(zlib.gzipSync(JSON.stringify({ activities: [{ id: 'gz', status: 'done' }] })));
     return;
   }
   if (upstreamMode === 'too_large') {
@@ -354,6 +361,34 @@ try {
     });
     await new Promise((r) => setTimeout(r, 80));
     assert.ok(upstreamCloseEvents > beforeClose, '客户端断开后应销毁在途上游请求');
+  });
+
+  await t('转发的请求强制明文：页面带来的 accept-encoding 不传到上游', async () => {
+    currentPrincipal = VALID_PRINCIPAL;
+    upstreamMode = 'ok';
+    upstreamHits.length = 0;
+
+    // 手机 WebView 的 fetch 必带 accept-encoding，而且它是 forbidden header，页面关不掉。
+    // 原样转发就会拿到 gzip/br 的字节，再按 utf8 解——必然 502。
+    const res = await sendHttp(gwPort, 'GET', '/api/desk/activities', {
+      'accept-encoding': 'gzip, deflate, br',
+    });
+    assert.equal(res.status, 200);
+    assert.equal(upstreamHits.length, 1);
+    assert.equal(
+      upstreamHits[0].headers['accept-encoding'],
+      'identity',
+      '上游收到的必须是 identity（要的是明文 JSON，不是压缩体）',
+    );
+  });
+
+  await t('上游仍然压缩时给可诊断的错码，不是静默的 invalid_upstream_response', async () => {
+    currentPrincipal = VALID_PRINCIPAL;
+    upstreamMode = 'gzip_body';
+
+    const res = await sendHttp(gwPort, 'GET', '/api/desk/activities');
+    assert.equal(res.status, 502);
+    assert.deepEqual(JSON.parse(res.body), { error: 'upstream_encoding_unsupported' });
   });
 } finally {
   gwServer.close();

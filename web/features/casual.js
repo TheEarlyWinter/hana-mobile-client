@@ -14,7 +14,13 @@ import { createCasualView } from '../casual-view.js';
 import { createStickerPanel } from '../casual-stickers.js';
 import { createCasualApprovalStore } from '../casual-approvals.js';
 import { renderCard, renderCardByPath } from '../card.js';
-import { createCasualCardRenderer } from '../casual-card-renderer.js';
+import { createCasualCardRenderer, isSaveableCallCard } from '../casual-card-renderer.js';
+import {
+  MAX_CASUAL_ATTACHMENTS,
+  MAX_CASUAL_FILE_BYTES,
+  uploadCasualFile,
+  createAttachmentSessionCache,
+} from '../casual-attach.js';
 
 /** WS 连着时的轮询间隔：只做兜底校正，不靠它拿新消息。 */
 const POLL_MS_LIVE = 30000;
@@ -34,7 +40,14 @@ function loadCallModules() {
       import('../casual-call-store.js'),
       import('../casual-call-view.js'),
       import('../ui-icons.js'),
-    ]).then(([audio, socket, store, view, icons]) => ({ audio, socket, store, view, icons }));
+    ])
+      .then(([audio, socket, store, view, icons]) => ({ audio, socket, store, view, icons }))
+      .catch((err) => {
+        // 失败不缓存：否则这一页里点多少次「重试」都拿的是同一个 rejected Promise，
+        // 网络恢复了也打不出去。「失败不缓存」是同仓 code-folder-picker / pdf-preview 的约定。
+        callModulesPromise = null;
+        throw err;
+      });
   }
   return callModulesPromise;
 }
@@ -78,8 +91,12 @@ function agentNameOf(agent) {
  * @param {() => Promise<{audio: any, socket: any, store: any, view: any, icons: any}>} [deps.loadCall] 通话模块加载器（测试注入用，缺省走动态 import）
  * @param {Function} [deps.renderCardImpl] 卡片渲染器（测试注入真实现用，缺省 card.js 的 renderCard）
  * @param {Function} [deps.renderCardByPathImpl] 按同源 URL 渲染的卡片渲染器（缺省 card.js 的 renderCardByPath）
+ * @param {(text: string) => void} [deps.copyText] 复制结果 / 便签内容（原生卡片用）
+ * @param {(sessionId: string) => (boolean | Promise<boolean>)} [deps.openSessionById] task_card 的「查看会话」
+ * @param {(items: Array<{src: string, caption?: string}>, index: number) => void} [deps.openImageViewer] 多图灯箱
+ * @param {(opts: object) => void} [deps.openFilePreview] 文件预览层
  */
-export function createCasualFeature({ state, getElement, api, flash, avatarUrl, cardBridge = null, nativeBridge = null, ensureSocket = null, document: doc, loadCall = loadCallModules, renderCardImpl = renderCard, renderCardByPathImpl = renderCardByPath }) {
+export function createCasualFeature({ state, getElement, api, flash, avatarUrl, cardBridge = null, nativeBridge = null, ensureSocket = null, document: doc, loadCall = loadCallModules, renderCardImpl = renderCard, renderCardByPathImpl = renderCardByPath, copyText = null, openSessionById = null, openImageViewer = null, openFilePreview = null }) {
   /** 通话与闲聊共用的卡片挂载器（懒建：没人看卡片就不装）。 */
   /** @type {ReturnType<typeof createCasualCardRenderer> | null} */
   let cardRenderer = null;
@@ -136,6 +153,19 @@ export function createCasualFeature({ state, getElement, api, flash, avatarUrl, 
     } catch {
       // 视图已销毁：忽略
     }
+    // 同时把活跃审批的摘要报给桌面端（view_state.cards），手机端卡片叠不受影响。
+    try {
+      const summaries = snapshot.items
+        .filter((item) => item && (item.status || 'pending') === 'pending')
+        .map((item) => ({
+          cardId: `approval:${item.id}`,
+          title: item.title || '待你确认',
+          summary: `approval:${item.status || 'pending'}`,
+        }));
+      call.store?.setApprovalSummaries?.(summaries);
+    } catch {
+      // 状态机未建立：忽略
+    }
   }
 
   /**
@@ -186,7 +216,20 @@ export function createCasualFeature({ state, getElement, api, flash, avatarUrl, 
 
   const view = createCasualView({
     document: doc,
-    onSend: (text) => { void store.send(text); },
+    onSend: (text, attachments) => {
+      const ready = Array.isArray(attachments) ? attachments : [];
+      const handleReset = (res) => {
+        if (res && res.reset === true) attachmentSessions.reset();
+      };
+      if (ready.length === 0) {
+        void Promise.resolve(store.send(text)).then(handleReset);
+        return;
+      }
+      const payload = { attachments: ready.map(toAttachmentPayload) };
+      if (text) payload.text = text;
+      void Promise.resolve(store.send(payload)).then(handleReset);
+      drainAttachments(ready);
+    },
     onLoadEarlier: () => { void store.loadEarlier(); },
     // 视图传的是条目 id（服务端条目是 sourceEntryId），store 两种都认。
     // 必须把 Promise 递回去：View 要等结果才记账，失败才能重试。
@@ -205,7 +248,222 @@ export function createCasualFeature({ state, getElement, api, flash, avatarUrl, 
     // 闲聊里的审批卡片：拿活体决策（带选项）并把点击交给同一个审批队列。
     getPendingDecision: (approvalId) => approvals.get(approvalId),
     onAnswerApproval: (decisionId, optionId) => { void approvals.answer(decisionId, optionId); },
+    // 闲聊里的图：交给主聊天的多图灯箱（左右翻图 + 原生保存到相册）。
+    onOpenImage: (items, index) => {
+      if (typeof openImageViewer === 'function') openImageViewer(items, index);
+      else flash('当前环境不支持看图', { level: 'error' });
+    },
+    // 闲聊里的文件：走预览层。downloadUrl 固定 null —— Android 壳的下载入口只放行
+    // workspace content 路径，给个假的下地址就是让用户点一下必报错。
+    onOpenFile: (item) => {
+      const url = typeof item?.url === 'string' ? item.url : '';
+      if (!url || !url.startsWith('/api/')) {
+        flash('该文件已失效或不在本机，无法预览', { level: 'error' });
+        return;
+      }
+      if (typeof openFilePreview !== 'function') {
+        flash('当前环境不支持预览文件', { level: 'error' });
+        return;
+      }
+      openFilePreview({
+        file: { name: item.name, label: item.name, filePath: item.filePath, size: item.size },
+        readUrl: url,
+        downloadUrl: null,
+      });
+    },
+    // 底栏选完图 / 文件：校验 → 入托 → 并行上传。
+    onAttachmentsPicked: (files, kind) => { void handleAttachmentsPicked(files, kind); },
+    onRemoveAttachment: (id) => { removeAttachment(id); },
+    onNotice: (text) => { flash(text); },
   });
+
+  /* ------------------------------------------------------------------ */
+  /* 待发附件：选文件 → 上传 → 入托 → 随消息发出                          */
+  /* ------------------------------------------------------------------ */
+
+  /** 附件会话缓存：同一段闲聊只开一个会话，换助手/重置后失效。 */
+  const attachmentSessions = createAttachmentSessionCache({
+    ensureSession: () => client.ensureAttachmentSession(),
+  });
+
+  /** 上传代次：换助手 / reset 时 +1，旧代次的回包一律安静丢弃。 */
+  let attachEpoch = 0;
+  let attachSeq = 0;
+  /** @type {Array<{id: string, name: string, size: number, kind: string, previewUrl: string, status: string, progress: number, error?: string, fileId?: string, mime?: string}>} */
+  let tray = [];
+  /** id → AbortController | */
+  const trayAborts = new Map();
+  /** 本地预览 URL：移除/换人必须 revoke，否则进程里全是散不掉的 Blob。 */
+  const trayUrls = new Set();
+  /** 已发图片延迟释放的定时器集合：换助手/登出立即清掉，并 .unref() 避免拖住 Node 进程退出。 */
+  const urlReleaseTimers = new Set();
+
+  function syncTray() {
+    view.setAttachments(tray.map((item) => ({ ...item })));
+  }
+
+  function releaseUrl(url) {
+    if (!url || !trayUrls.has(url)) return;
+    trayUrls.delete(url);
+    try {
+      globalThis.URL?.revokeObjectURL?.(url);
+    } catch {
+      // 环境不支持就算了，不影响功能
+    }
+  }
+
+  /** 给 store 的附件：带本地预览字段（乐观气泡要用），网络载荷由 store 再洗。 */
+  function toAttachmentPayload(item) {
+    return {
+      fileId: item.fileId,
+      mime: item.mime || 'application/octet-stream',
+      name: item.name,
+      size: item.size,
+      kind: item.kind,
+      previewUrl: item.previewUrl,
+      url: item.previewUrl,
+    };
+  }
+
+  /** 发出去之后从托盘摘掉；预览图等一会儿再 revoke（乐观气泡靠它显示）。 */
+  function drainAttachments(sent) {
+    const ids = new Set(sent.map((one) => one.id));
+    tray = tray.filter((one) => !ids.has(one.id));
+    syncTray();
+    for (const one of sent) {
+      const url = one.previewUrl;
+      if (!url) continue;
+      const timer = /** @type {number & { unref?: () => void }} */ (setTimeout(() => {
+        urlReleaseTimers.delete(timer);
+        releaseUrl(url);
+      }, 15000));
+      if (timer && typeof timer.unref === 'function') timer.unref();
+      urlReleaseTimers.add(timer);
+    }
+  }
+
+  function removeAttachment(id) {
+    const item = tray.find((one) => one.id === id);
+    if (!item) return;
+    const controller = trayAborts.get(id);
+    if (controller) {
+      controller.abort();
+      trayAborts.delete(id);
+    }
+    tray = tray.filter((one) => one.id !== id);
+    releaseUrl(item.previewUrl);
+    syncTray();
+  }
+
+  /** 换助手 / 登出 / reset：在途上传全断，托盘清空，预览图释放。 */
+  function resetAttachments() {
+    attachEpoch += 1;
+    for (const controller of trayAborts.values()) {
+      try {
+        controller.abort();
+      } catch {
+        // 已结束的上传 abort 不报错也正常
+      }
+    }
+    trayAborts.clear();
+    for (const timer of urlReleaseTimers) clearTimeout(timer);
+    urlReleaseTimers.clear();
+    // 不仅清当前 tray，还要把已发出但仍在 15s 延迟窗口内的全部预览 URL 一并回收。
+    for (const url of [...trayUrls]) releaseUrl(url);
+    tray = [];
+    attachmentSessions.reset();
+    syncTray();
+  }
+
+  async function handleAttachmentsPicked(files, kind) {
+    const list = Array.isArray(files) ? files : [];
+    if (list.length === 0) return;
+
+    const room = MAX_CASUAL_ATTACHMENTS - tray.length;
+    if (room <= 0) {
+      flash(`一条消息最多 ${MAX_CASUAL_ATTACHMENTS} 个附件`, { level: 'error' });
+      return;
+    }
+    if (list.length > room) {
+      flash(`最多 ${MAX_CASUAL_ATTACHMENTS} 个附件，多出的已忽略`, { level: 'error' });
+    }
+
+    const batch = list.slice(0, room);
+    const epochAtPick = attachEpoch;
+
+    for (const file of batch) {
+      const size = Number(file?.size);
+      if (!Number.isFinite(size) || size <= 0) {
+        flash(`${file?.name || '文件'} 是空文件，已跳过`, { level: 'error' });
+        continue;
+      }
+      if (size > MAX_CASUAL_FILE_BYTES) {
+        flash(`${file?.name || '文件'} 超过 50 MB，已跳过`, { level: 'error' });
+        continue;
+      }
+      const isImage = kind === 'image' || String(file?.type || '').startsWith('image/');
+      let previewUrl = '';
+      if (isImage) {
+        try {
+          previewUrl = globalThis.URL?.createObjectURL?.(file) || '';
+          if (previewUrl) trayUrls.add(previewUrl);
+        } catch {
+          previewUrl = '';
+        }
+      }
+      attachSeq += 1;
+      const item = {
+        id: `att-${attachSeq}`,
+        name: file?.name || '附件',
+        size,
+        kind: isImage ? 'image' : 'file',
+        previewUrl,
+        status: 'uploading',
+        progress: 0,
+      };
+      tray.push(item);
+      syncTray();
+      void uploadOne(item, file, epochAtPick);
+    }
+  }
+
+  async function uploadOne(item, file, epoch) {
+    const controller = new AbortController();
+    trayAborts.set(item.id, controller);
+    try {
+      const out = await uploadCasualFile({
+        file,
+        ensureSession: () => attachmentSessions.get(),
+        signal: controller.signal,
+        onProgress: (fraction) => {
+          if (epoch !== attachEpoch) return;
+          const live = tray.find((one) => one.id === item.id);
+          if (!live) return;
+          live.progress = fraction;
+          syncTray();
+        },
+      });
+      if (epoch !== attachEpoch) return;
+      const live = tray.find((one) => one.id === item.id);
+      if (!live) return;
+      live.status = 'done';
+      live.fileId = out.fileId;
+      live.mime = out.mime;
+      live.size = out.size;
+      if (out.kind === 'image') live.kind = 'image';
+      if (!live.previewUrl && out.previewUrl) live.previewUrl = out.previewUrl;
+      syncTray();
+    } catch (err) {
+      if (epoch !== attachEpoch) return;
+      const live = tray.find((one) => one.id === item.id);
+      if (!live) return;
+      live.status = 'failed';
+      live.error = err?.message || '上传失败';
+      syncTray();
+    } finally {
+      if (trayAborts.get(item.id) === controller) trayAborts.delete(item.id);
+    }
+  }
 
   const stickers = createStickerPanel({
     document: doc,
@@ -274,6 +532,15 @@ export function createCasualFeature({ state, getElement, api, flash, avatarUrl, 
   /** @type {{view: any, store: any, dispose: () => void} | null} */
   let call = null;
   let callStarting = false;
+  /**
+   * 拨号意图代次：每次点电话、切助手、销毁都推进。
+   *
+   * 拨号要跨过模块懒加载、建视图、能力探测、握手几段 await。这些窗口里用户完全可能
+   * 切走助手——旧的那次必须自己醒来时发现「已经不属于当前界面」，而不是靠外层补一条 if。
+   */
+  let callEpoch = 0;
+  /** 当前持有 callStarting 锁的那次拨号；只有它自己有权解锁。 */
+  let callStartingEpoch = 0;
 
   /** cardId → 卡片渲染器的释放函数（hostBridge 解绑、卡片内部定时器都在里面）。 */
   const callCardDisposers = new Map();
@@ -318,8 +585,34 @@ export function createCasualFeature({ state, getElement, api, flash, avatarUrl, 
       cardBridge,
       renderCard: /** @type {any} */ (renderCardImpl),
       renderCardByPath: /** @type {any} */ (renderCardByPathImpl),
+      copyText: typeof copyText === 'function' ? copyText : null,
+      onOpenSession: handleOpenSessionFromCard,
+      onNotice: (text) => flash(text, { level: 'info' }),
     });
     return cardRenderer;
+  }
+
+  /**
+   * task_card 的「查看会话」：收起通话为胶囊，关掉闲聊面板，再跳会话。
+   * 不挂断电话：用户只是去看那个任务的结果，回来还要能继续聊。
+   */
+  async function handleOpenSessionFromCard(sessionId) {
+    if (!sessionId) return;
+    if (isCallActive()) {
+      try {
+        call.store.setCollapsed(true);
+      } catch {
+        // 状态机已销毁：忽略
+      }
+    }
+    try {
+      close();
+    } catch {
+      // 面板已关闭：忽略
+    }
+    if (typeof openSessionById === 'function') {
+      await openSessionById(sessionId);
+    }
   }
 
   /**
@@ -333,6 +626,8 @@ export function createCasualFeature({ state, getElement, api, flash, avatarUrl, 
   function renderCallCard(card, mount) {
     const handle = getCardRenderer().mountCard(card, mount);
     if (card && card.cardId) callCardDisposers.set(card.cardId, handle.dispose);
+    // 把 { dispose, update } 交回视图层：card_update 到达时 casual-call-view 靠 handle.update 原地刷新。
+    return handle;
   }
 
   /** 原生桥下行事件：通知栏挂断与音频焦点丢失。返回取消订阅函数。 */
@@ -454,6 +749,11 @@ export function createCasualFeature({ state, getElement, api, flash, avatarUrl, 
     const ctx = call;
     if (!ctx) return;
     const snapshot = ctx.store.getState();
+    const targetCard = Array.isArray(snapshot.cards)
+      ? snapshot.cards.find((one) => one && one.cardId === cardId)
+      : null;
+    // 防卫：task_card / chat_note 绝不能打 /save（服务端会把它改写成空白 interactive_card）。
+    if (targetCard && !isSaveableCallCard(targetCard)) return;
     ctx.view.setCardSaving(cardId, true);
     try {
       const result = await store.saveCallCard({
@@ -491,19 +791,32 @@ export function createCasualFeature({ state, getElement, api, flash, avatarUrl, 
   /** 顶栏拨号：懒加载 → 状态机拨号 → 缺口弹窗。 */
   async function startCall() {
     if (callStarting) return;
-    const agentId = agentIdOf(state.currentAgent);
+    // 目标 ID 与显示身份在同一个瞬间取。分两次读（先取 id，await 之后再取名字头像）
+    // 会让屏幕上是 B、实际拨给 A：首次拨号要懒加载五个模块，这段窗口够用户切一次助手。
+    const agent = state.currentAgent;
+    const agentId = agentIdOf(agent);
     if (!agentId) {
       flash('还没选好助手，稍等再试');
       return;
     }
+    const target = {
+      agentId,
+      agentName: agentNameOf(agent) || state.agentName || '助手',
+      avatarUrl: avatarUrl(agent) || '',
+    };
+    const epoch = ++callEpoch;
     callStarting = true;
+    callStartingEpoch = epoch;
     try {
       const ctx = await ensureCall();
-      const result = await ctx.store.startCall({
-        agentId,
-        agentName: agentNameOf(state.currentAgent) || state.agentName || '助手',
-        avatarUrl: avatarUrl(state.currentAgent) || '',
-      });
+      // 懒加载期间切了助手 / 关掉面板 / 重新进入：这次拨号不再属于当前界面。
+      if (epoch !== callEpoch) return;
+      const result = await ctx.store.startCall(target);
+      if (epoch !== callEpoch) {
+        // 建连途中被切走：这一通要收掉，不能留着占麦克风与前台服务。
+        void ctx.store.hangup('user');
+        return;
+      }
       if (result.ok) {
         // 确保主 /ws 已建连：实时 pending_decision_upserted 走 /ws，不走 /ws/call
         if (typeof ensureSocket === 'function') ensureSocket();
@@ -521,9 +834,11 @@ export function createCasualFeature({ state, getElement, api, flash, avatarUrl, 
       }
       // 其余失败已由状态机的 onNotice 报过一次，这里再 flash 就成了连报两道
     } catch {
-      flash('通话模块加载失败，请检查网络后重试');
+      // 只有仍是当前这次拨号才提示：旧拨号的失败不该在新界面上闪一条
+      if (epoch === callEpoch) flash('通话模块加载失败，请检查网络后重试');
     } finally {
-      callStarting = false;
+      // 只解自己的锁：新一次拨号已经接手时，不能把它的锁解掉。
+      if (callStartingEpoch === epoch) callStarting = false;
     }
   }
 
@@ -564,6 +879,8 @@ export function createCasualFeature({ state, getElement, api, flash, avatarUrl, 
 
   /** 挂断并拆掉通话上下文：换 Agent / 登出时调，麦克风与原生服务必须释放。 */
   function disposeCall() {
+    // 先作废在途的拨号意图：一个卡在懒加载里的 startCall 醒来后不能接着建通话。
+    callEpoch += 1;
     const ctx = call;
     call = null;
     if (!ctx) return;
@@ -654,6 +971,10 @@ export function createCasualFeature({ state, getElement, api, flash, avatarUrl, 
    */
   function handleSocketMessage(ev) {
     if (!ev || typeof ev.type !== 'string' || !ev.type.startsWith('casual_')) return false;
+    // 桌面端或其他端触发了 /reset：服务端已切新 segment，必须失效旧附件会话缓存。
+    if (ev.type === 'casual_entry' && ev.entry?.item?.kind === 'reset') {
+      attachmentSessions.reset();
+    }
     store.applyEvent(ev);
     return true;
   }
@@ -691,12 +1012,14 @@ export function createCasualFeature({ state, getElement, api, flash, avatarUrl, 
   /** 换助手：视图和轮询先收掉，角标按新助手重拉。 */
   function setAgent() {
     // 通话先挂断并拆掉：旧助手的麦克风与前台服务不能带到新会话。
+    // disposeCall 同时推进拨号代次，在途的拨号不会跟着跨到新助手。
     disposeCall();
     // 旧助手的待决审批也不能带到新会话里
     syncedPendingIds.clear();
     approvals.reset();
     view.close();
-    // 旧草稿是写给旧助手的，不能带到新会话里。
+    // 旧草稿是写给旧助手的，不能带到新会话里。托盘与在途上传一起清掉。
+    resetAttachments();
     view.reset();
     store.close();
     const agentId = agentIdOf(state.currentAgent);
@@ -750,6 +1073,10 @@ export function createCasualFeature({ state, getElement, api, flash, avatarUrl, 
       stickers.close();
       return true;
     }
+    if (view && typeof view.isAttachMenuOpen === 'function' && view.isAttachMenuOpen()) {
+      view.closeAttachMenu();
+      return true;
+    }
     // 通话记录抽屉比闲聊面板更内层：先关抽屉，不能一下子退出闲聊。
     if (view && typeof view.isCallDrawerOpen === 'function' && view.isCallDrawerOpen()) {
       view.closeCallDrawer();
@@ -777,7 +1104,8 @@ export function createCasualFeature({ state, getElement, api, flash, avatarUrl, 
     close();
     hideBadge();
     store.reset?.();
-    // 登出后输入框、已读去重、节流都不属于下一段会话。
+    // 登出后输入框、附件托盘、已读去重、节流都不属于下一段会话。
+    resetAttachments();
     view.reset();
   }
 

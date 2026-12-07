@@ -395,6 +395,179 @@ await t('返回键优先关通话记录抽屉，不退出闲聊', async () => {
   assert.equal(root.hidden, true);
 });
 
+
+/* ---- 附件只读交互（装配层）：点文件真的去读预览地址 ---- */
+
+const prevFetchAttach = h.fetchHandler;
+let previewReads = 0;
+h.setFetch(async (url, init = {}) => {
+  const path = String(url).split('?')[0];
+  if (path === '/api/casual/agent-2/entries') {
+    return h.jsonRes({
+      entries: [{
+        id: 'e-file',
+        sourceEntryId: 'e-file',
+        actor: 'agent',
+        occurredAt: '2026-11-04T03:00:00.000Z',
+        item: {
+          kind: 'file',
+          name: 'note.md',
+          mime: 'text/markdown',
+          size: 5,
+          url: '/api/casual/agent-2/previews/e-file/0',
+        },
+      }],
+      hasMore: false,
+    });
+  }
+  if (path === '/api/casual/agent-2/previews/e-file/0') {
+    previewReads += 1;
+    return new Response('hello', { status: 200, headers: { 'content-type': 'text/markdown' } });
+  }
+  return prevFetchAttach(url, init);
+});
+
+await t('闲聊里点普通文件：走预览读取，地址是条目自带的可读地址', async () => {
+  // file-preview 用全局 document 建浮层，这里补上（装配层用例里只有假 DOM）。
+  globalThis.document = h.doc;
+
+  const root = nodeByClass('casual-view');
+  if (!root.hidden) hana.casual.back();
+  await h.waitFor(() => root.hidden === true, '先关掉面板');
+
+  nodeById('btnCasual').dispatchEvent('click');
+  await h.waitFor(() => root.hidden === false, '面板应重新打开');
+  await h.waitFor(() => h.findAll(root, '.casual-file').length > 0, '应渲染出文件气泡');
+
+  const box = h.findAll(root, '.casual-file')[0];
+  assert.equal(box.tagName, 'BUTTON', '能预览的文件必须是按钮');
+  assert.ok(box.className.includes('is-clickable'), '要有可点态');
+
+  box.click();
+  await h.waitFor(() => previewReads > 0, '点击后应去读预览地址', 1500);
+  assert.equal(previewReads, 1, '只读一次，不许重试放大');
+});
+
+
+/* ---- 待发附件（装配层）：选文件 → 上传，换助手清空托盘 ---- */
+
+const prevFetchUpload = h.fetchHandler;
+const uploads = [];
+let attachmentSessionCalls = 0;
+h.setFetch(async (url, init = {}) => {
+  const raw = String(url);
+  const path = raw.split('?')[0];
+  if (path === '/api/casual/agent-2/attachment-session' || path === '/api/casual/agent-1/attachment-session') {
+    attachmentSessionCalls += 1;
+    return h.jsonRes({ sessionId: `sess-${attachmentSessionCalls}`, sessionPath: `/vault/sess-${attachmentSessionCalls}` });
+  }
+  if (path === '/api/session-files/upload') {
+    uploads.push({ url: raw, init });
+    return h.jsonRes({ fileId: `file-uploaded-${uploads.length}`, mime: 'text/markdown', name: 'note.md' });
+  }
+  return prevFetchUpload(url, init);
+});
+
+await t('底栏选文件：先开附件会话再传二进制，成功后入托', async () => {
+  globalThis.document = h.doc;
+  const root = nodeByClass('casual-view');
+  if (root.hidden) nodeById('btnCasual').dispatchEvent('click');
+  await h.waitFor(() => root.hidden === false, '面板应打开');
+
+  const fileInputs = h.findAll(root, '.casual-attach-input');
+  assert.equal(fileInputs.length, 2, '选图与选文件是分开的两个 input');
+
+  // 第二个是不带 accept 的文件选择器
+  const target = fileInputs[1];
+  target.files = [new File(['# hi'], 'note.md', { type: '' })];
+  target.dispatchEvent({ type: 'change' });
+
+  await h.waitFor(() => uploads.length > 0, '应发起一次上传', 2000);
+  const uploadUrl = new URL(uploads[0].url, 'http://localhost');
+  assert.equal(uploadUrl.searchParams.get('sessionId'), 'sess-1');
+  assert.equal(uploadUrl.searchParams.get('name'), 'note.md');
+  assert.equal(uploadUrl.searchParams.get('type'), 'text/markdown', '空 MIME 要按扩展名判成 markdown');
+  assert.equal(uploadUrl.searchParams.get('size'), '4');
+
+  await h.waitFor(
+    () => {
+      const items = h.findAll(root, '.casual-attach-item');
+      return items.length === 1 && items[0].dataset && items[0].dataset.status === 'done';
+    },
+    '上传完成后托盘里要变成已就绪',
+  );
+});
+
+await t('附件菜单打开时按返回键先收菜单，不直接退出闲聊', () => {
+  const root = nodeByClass('casual-view');
+  const attachBtn = root.querySelector('.casual-composer-attach');
+  const menu = root.querySelector('.casual-attach-menu');
+  attachBtn.dispatchEvent('click');
+  assert.equal(menu.hidden, false);
+
+  assert.equal(hana.casual.back(), true);
+  assert.equal(menu.hidden, true, '菜单必须先收起');
+  assert.equal(root.hidden, false, '闲聊面板不能一起被关掉');
+});
+
+await t('WS 收到 reset 条目后，附件会话缓存失效，下次上传重新申请 sessionId', async () => {
+  const root = nodeByClass('casual-view');
+  const beforeSessions = attachmentSessionCalls;
+  const beforeUploads = uploads.length;
+  hana.casual.handleSocketMessage({
+    type: 'casual_entry',
+    agentId: 'agent-2',
+    entry: {
+      id: 'e-reset-1',
+      sourceEntryId: 'e-reset-1',
+      actor: 'system',
+      occurredAt: new Date().toISOString(),
+      item: { kind: 'reset' },
+    },
+  });
+
+  const target = h.findAll(root, '.casual-attach-input')[1];
+  target.files = [new File(['ok'], 'after-reset.md', { type: '' })];
+  target.dispatchEvent({ type: 'change' });
+
+  await h.waitFor(() => uploads.length > beforeUploads, '应再次发起上传', 2000);
+  assert.equal(attachmentSessionCalls, beforeSessions + 1, 'reset 后必须重新申请 attachment-session');
+});
+
+await t('换助手会清空托盘并立即回收已发送图片的预览 objectURL', async () => {
+  const root = nodeByClass('casual-view');
+  assert.equal(root.querySelector('.casual-attach-tray').hidden, false, '先确认托盘里有东西');
+
+  const prevCreate = URL.createObjectURL;
+  const prevRevoke = URL.revokeObjectURL;
+  const revoked = [];
+  URL.createObjectURL = () => 'blob:casual-test-preview';
+  URL.revokeObjectURL = (u) => revoked.push(u);
+  try {
+    const imgInput = h.findAll(root, '.casual-attach-input')[0];
+    imgInput.files = [new File(['png'], 'pic.png', { type: 'image/png' })];
+    imgInput.dispatchEvent({ type: 'change' });
+    await h.waitFor(
+      () => h.findAll(root, '.casual-attach-item').some((el) => el.dataset?.status === 'done' && el.textContent.includes('pic.png')),
+      '图片上传完成后入托',
+    );
+    // 发送后预览 URL 进入 15 秒延迟回收窗口
+    root.querySelector('.casual-send-btn').dispatchEvent('click');
+
+    S.currentAgent = { id: 'agent-1', name: '小鲸鱼' };
+    hana.casual.setAgent();
+
+    await h.waitFor(
+      () => nodeByClass('casual-view').querySelector('.casual-attach-tray').hidden === true,
+      '换助手后托盘必须清空',
+    );
+    assert.ok(revoked.includes('blob:casual-test-preview'), '换助手必须立刻回收 15s 窗口内的预览 objectURL');
+  } finally {
+    URL.createObjectURL = prevCreate;
+    URL.revokeObjectURL = prevRevoke;
+  }
+});
+
 console.log(bad === 0 ? '\nALL PASS' : `\n${bad} FAILED`);
 process.exit(bad === 0 ? 0 : 1);
 

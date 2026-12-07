@@ -18,7 +18,7 @@
  * @param {Document} [options.document]
  * @param {Window & { ResizeObserver?: typeof ResizeObserver, MutationObserver?: typeof MutationObserver }} [options.window]
  * @param {(id: string) => HTMLElement|null} [options.getElement]
- * @param {{ nearBottom: () => boolean, scrollToBottom: (force?: boolean) => void, container?: () => Element|null }} [options.renderer] chat-renderer 实例
+ * @param {{ nearBottom: () => boolean, isPinned?: () => boolean, scrollToBottom: (force?: boolean) => void, container?: () => Element|null }} [options.renderer] chat-renderer 实例
  * @param {() => void} [options.connectWS] 重连（app 的薄入口）
  * @param {(() => boolean)|null} [options.isConnectInFlight]
  *   是否已有一个刚发起、仍在握手的连接。为真时前台恢复不重建连接（旧行为会把在途握手
@@ -178,7 +178,10 @@ export function createMobileLifecycle({
     let pinned = true;
 
     const trackPinned = () => {
-      pinned = renderer.nearBottom();
+      // 用滚动意图，不是几何距离：用户上滑 10px 时位置仍在 160px 阈值内，
+      // 纯几何的 nearBottom() 会把他当成「贴着底」，键盘一弹一收就把他拽回底部。
+      // isPinned 带着手势脱钩的粘性，重置到底之前不会自己变回 true。
+      pinned = typeof renderer.isPinned === 'function' ? renderer.isPinned() : renderer.nearBottom();
     };
 
     // 滚动事件不冒泡，但会经过捕获阶段；挂在 document 上能兜住任何滚动容器。

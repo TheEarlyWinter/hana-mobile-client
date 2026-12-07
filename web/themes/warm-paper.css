@@ -79,6 +79,21 @@
     --input-card-active-border-color: rgba(0, 0, 0, 0.16);
     --overlay-strong: rgba(0, 0, 0, 0.15);
 
+    /* 会话色标（HanaAgent 1.6.30-beta）：6 色两支，bg 铺会话行底、ink 是行内文字色。
+       色值核自官方桌面渲染器发行产物，组件里只用 var(--tag-*-bg) / var(--tag-*-ink)，不裸写颜色。 */
+    --tag-mist-bg:  #50738A;
+    --tag-sage-bg:  #59775F;
+    --tag-wheat-bg: #82703F;
+    --tag-clay-bg:  #93604E;
+    --tag-rose-bg:  #8E636C;
+    --tag-lilac-bg: #6E6584;
+    --tag-mist-ink:  #FCFAF5;
+    --tag-sage-ink:  #FCFAF5;
+    --tag-wheat-ink: #FCFAF5;
+    --tag-clay-ink:  #FCFAF5;
+    --tag-rose-ink:  #FCFAF5;
+    --tag-lilac-ink: #FCFAF5;
+
     /* 终端调色：xterm 从这些变量读色。容器用 var(--term-bg) 画出终端块底色，xterm 自身绘制保持透明；
        浅色主题为 accent 底 + 卡白字，暗色主题为深色底 + 浅字。 */
     --term-bg:                 #456A80;   /* = --accent-hover（原 #537D96 上白字仅 4.3:1） */

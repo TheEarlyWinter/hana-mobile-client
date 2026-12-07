@@ -63,7 +63,7 @@ npm run probe:upstream -- --json
 `npm ci` 必须成功。随后读探针 JSON 的 `status` 字段：
 
 - 全部 `pass` / `warn`（`skip` 仅表示该项在本机无从验证）→ 继续；
-- 出现 `fail` → **立刻停下**，把 JSON 摘要（不是原始 token、不是完整响应体）报告给用户，并说明本项目已验证的上游区间是 **HanaAgent 1.6.2-beta ~ 1.6.22-beta**。宿主版本超出这个区间时，断口通常就在这里。
+- 出现 `fail` → **立刻停下**，把 JSON 摘要（不是原始 token、不是完整响应体）报告给用户，并说明本项目已验证的上游区间是 **HanaAgent 1.6.2-beta ~ 1.6.30-beta**。宿主版本超出这个区间时，断口通常就在这里。
 
 > 探针只读、只连回环、不输出凭据。它不需要网关在跑。
 
@@ -238,6 +238,6 @@ node gateway/set-password.mjs --delete <名>                    # 删账号
 
 ### 已验证与未验证的边界
 
-- 上游兼容区间：**HanaAgent 1.6.2-beta ~ 1.6.22-beta**。
+- 上游兼容区间：**HanaAgent 1.6.2-beta ~ 1.6.30-beta**。
 - 部署链路（Windows + Node ≥ 20.9 + PowerShell 5.1/7）：**已在本机（Node v25）实跑验证，CI 目标环境为 Node 22**。
 - 多品牌 Android 真机安装、系统字体/显示大小的真机表现、真机语音通话：**未做系统性真机验收**。布局相关的自动化用例覆盖了窄屏与安全区，但不能替代真机。
